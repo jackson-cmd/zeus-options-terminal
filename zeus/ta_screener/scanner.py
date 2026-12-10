@@ -97,8 +97,8 @@ def run_scan(log=print) -> dict:
 
     # 1.5) 大盘(早算)。SPY 年化波动常低于专属池 20% 的门槛,不在 hist 里 → 单独取它的历史(走缓存),
     #      只用来判断大盘,不当作一只票打分。
-    #      熊市 = SPY 收盘在 200 日均线下方(和开单前体检同一个标准,checkup/regime.py):
-    #      只有熊市才算 bear 一侧的分,其他时候评分 bull-only。
+    #      熊市 = SPY 在**下行的** 200 日均线下方(和趋势栏「长期 ▼」同一个标准,engine._trend_state:
+    #      均线 20 天跌了至少 0.3%);均线还在上行时跌破只是回调。只有熊市才算 bear 一侧的分,其他时候 bull-only。
     try:
         from . import spreads as _SP0
     except ImportError:
@@ -116,9 +116,9 @@ def run_scan(log=print) -> dict:
     except Exception as e:
         log(f"[ta_screener] market_regime 失败: {e}")
         mkt = {"regime": "neutral", "ret5": None, "down_days": None, "label": "大盘状态未知 → 默认"}
-    bear_mkt = _SP0.spy_below_sma200(spy_closes)
+    bear_mkt = _SP0.spy_bear_market(spy_closes)
     allow_bear = bear_mkt is True
-    spy_vs = {True: "SPY<200日均线", False: "SPY≥200日均线", None: "SPY 数据不足"}[bear_mkt]
+    spy_vs = {True: "熊市(SPY 在下行的 200 日均线下方)", False: "非熊市", None: "SPY 数据不足"}[bear_mkt]
     log(f"[ta_screener] regime={mkt.get('regime')} · {spy_vs} → {'允许 bear' if allow_bear else 'bull-only(不推荐 bear)'}")
 
     # 2) 引擎分析(55→85%)
