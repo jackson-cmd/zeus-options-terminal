@@ -81,10 +81,9 @@ ZEUS 是一个 PWA。在 Chrome 或 Edge 地址栏里点「安装 ZEUS Terminal�
 
 ```bash
 git pull
-.venv/bin/python -m pip install -r requirements.txt
 ```
 
-Windows 上第二条命令是 `.venv\Scripts\python -m pip install -r requirements.txt`。直接删掉 `.venv` 也行，下次启动会自动重建。更新后按 Cmd+Shift+R（Windows 上 Ctrl+Shift+R）强制刷新，装成应用的版本才会用上新页面。
+然后照常启动。`requirements.txt` 变了的话，启动脚本（`start.sh`、`start.command` 或 `start.bat`）会先装好新依赖再启动；装不上（比如没网）就用已装的照常启动，下次启动再试。如果你用别的方式启动服务器，就自己装一下：`.venv/bin/python -m pip install -r requirements.txt`（Windows 上是 `.venv\Scripts\python -m pip install -r requirements.txt`）。直接删掉 `.venv` 也行，下次启动会自动重建。更新后按 Cmd+Shift+R（Windows 上 Ctrl+Shift+R）强制刷新，装成应用的版本才会用上新页面。
 
 ### 1.6 卸载
 

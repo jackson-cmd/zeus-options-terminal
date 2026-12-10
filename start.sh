@@ -3,12 +3,30 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 PY="${PYTHON:-python3}"
+FRESH=""
 if [ ! -d .venv ]; then
   echo "▶ creating virtual environment (.venv)…"
   "$PY" -m venv .venv
   .venv/bin/python -m pip install --upgrade pip >/dev/null
-  echo "▶ installing requirements (first run takes a minute)…"
-  .venv/bin/python -m pip install -r requirements.txt
+  FRESH=1
+fi
+# Install again whenever requirements.txt differs from the copy kept after the last good install,
+# so a `git pull` that adds or raises a requirement takes effect on the next start.
+STAMP=.venv/zeus-requirements.txt
+if ! cmp -s requirements.txt "$STAMP"; then
+  if [ -n "$FRESH" ]; then
+    echo "▶ installing requirements (first run takes a minute)…"
+  else
+    echo "▶ requirements.txt changed, installing the new requirements…"
+  fi
+  if .venv/bin/python -m pip install -r requirements.txt; then
+    cp requirements.txt "$STAMP"
+  elif [ -n "$FRESH" ]; then
+    echo "✗ could not install the requirements; fix the error above and run ./start.sh again" >&2
+    exit 1
+  else
+    echo "⚠ could not install the new requirements; starting with the installed ones (the next start tries again)" >&2
+  fi
 fi
 export ZEUS_PYTHON="$(pwd)/.venv/bin/python"
 if [ -z "${PORT:-}" ]; then   # the port set in ⚙ Settings, else 8765

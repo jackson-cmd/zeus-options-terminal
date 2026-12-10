@@ -133,11 +133,11 @@ def test_ta_score_card_matches_the_engine(registry):
     for piece in ("最多 40", "得 16", "+10", "+5", "+3", "最多 +9", "最多 20", "得 12", "+8", "最多 25",
                   "+12", "MACD（15）", "60%", "10 个百分点", "支撑 12 次", "均线信号 20 次"):
         assert piece in zh, piece
-    # the bear side can't switch on: market_regime never returns 'bear'
-    from ta_screener import spreads
-    regimes = {spreads.market_regime([100.0 + i * d for i in range(30)])["regime"] for d in (-2, -0.05, 0, 0.05, 2)}
-    assert "bear" not in regimes
-    assert "allow_bear = (mkt.get(\"regime\") == \"bear\")" in (ROOT / "ta_screener" / "scanner.py").read_text(encoding="utf-8")
+    # the bearish side counts below SPY's 200-day average, and the card says so in both languages
+    use_zh, use_en = score["zh"][3], score["en"][3]
+    assert "200 日均线下方" in use_zh and "只算看涨一边" in use_zh and "永远不会成立" not in use_zh
+    assert "below its 200-day average" in use_en and "only the bullish side counts" in use_en
+    assert "can never be true" not in use_en
 
 
 def test_zeus_js_loads_the_help_and_styles_exist():

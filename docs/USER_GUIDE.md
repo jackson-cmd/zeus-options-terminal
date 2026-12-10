@@ -81,10 +81,9 @@ ZEUS is a progressive web app. In Chrome or Edge, click "Install ZEUS Terminal" 
 
 ```bash
 git pull
-.venv/bin/python -m pip install -r requirements.txt
 ```
 
-On Windows the second command is `.venv\Scripts\python -m pip install -r requirements.txt`. Deleting `.venv` also works; the next start rebuilds it. After updating, reload the page with Cmd+Shift+R (Ctrl+Shift+R on Windows) so the installed app picks up the new pages.
+Then start ZEUS as usual. When `requirements.txt` has changed, the launcher (`start.sh`, `start.command` or `start.bat`) installs the new requirements before it starts; if that fails, for example with no network, it starts with what is installed and tries again next time. If you start the server some other way, install them yourself with `.venv/bin/python -m pip install -r requirements.txt` (on Windows `.venv\Scripts\python -m pip install -r requirements.txt`). Deleting `.venv` also works; the next start rebuilds it. After updating, reload the page with Cmd+Shift+R (Ctrl+Shift+R on Windows) so the installed app picks up the new pages.
 
 ### 1.6 Uninstall
 
