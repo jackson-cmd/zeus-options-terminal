@@ -137,6 +137,7 @@ def test_ta_score_card_matches_the_engine(registry):
     use_zh, use_en = score["zh"][3], score["en"][3]
     assert "200 日均线下方" in use_zh and "只算看涨一边" in use_zh and "永远不会成立" not in use_zh
     assert "below its 200-day average" in use_en and "only the bullish side counts" in use_en
+    assert "这条均线在往下走" in use_zh and "that average is falling" in use_en
     assert "can never be true" not in use_en
 
 

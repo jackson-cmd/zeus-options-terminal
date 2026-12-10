@@ -87,7 +87,7 @@ Each phone logs in once with an access code, Settings open only on the computer,
 
 ## 🆕 What's new
 
-<sub>Latest release **0.9.2** (2026-12-10). The full history is in the [changelog](CHANGELOG.md).</sub>
+<sub>Latest release **0.9.3** (2026-12-10). The full history is in the [changelog](CHANGELOG.md).</sub>
 
 | | New in 0.9.x, 0.8.0, 0.7.x, 0.6.0, 0.5.x, 0.4.x, 0.3.x and 0.2.x |
 |---|---|

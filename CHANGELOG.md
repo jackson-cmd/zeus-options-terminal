@@ -4,6 +4,12 @@
 
 What changed in each version of ZEUS Terminal. New features carry the <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> badge. Numbers in parentheses are the pull requests.
 
+## 0.9.3 — 2026-12-10
+
+### Changes
+
+- The TA score's bear market now also needs SPY's 200-day average to be falling: SPY closes below the average and the average is down at least 0.3% over 20 days, the rule behind a ▼ long-term trend. In 0.9.2 a close under the average was enough, so a dip under a still-rising average turned about half the scan bearish, as on 2026-12-09. On SPY's history the new rule marks 2008–09, early 2016 and 2022 as bear markets and leaves out the short drops of December 2018, March 2020 and April 2025. (#90)
+
 ## 0.9.2 — 2026-12-10
 
 ### Fixes

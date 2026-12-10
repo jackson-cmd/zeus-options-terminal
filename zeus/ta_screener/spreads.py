@@ -74,15 +74,24 @@ def market_regime(spy_closes) -> dict:
     return {"regime": reg, "ret5": round(r5p, 2), "down_days": down_days, "label": label}
 
 
-def spy_below_sma200(spy_closes) -> Optional[bool]:
-    """Bear market for the TA score: SPY's last close under its 200-day simple average, the same
-    test the pre-trade checkup and the strike advice use (options_analyzer/checkup/regime.py).
-    None when there are fewer than 200 closes."""
+def spy_bear_market(spy_closes) -> Optional[bool]:
+    """Bear market for the TA score: SPY's last close under a *falling* 200-day simple average, the
+    rule behind a ▼ long-term trend in the trend column (engine._trend_state with its parameters:
+    the average down at least 0.3% over 20 days). A dip under a still-rising average is not one.
+    None when there is too little history."""
+    try:
+        from . import engine as _E
+    except ImportError:
+        import engine as _E  # type: ignore
+    p = _E.PARAMS
     seq = [] if spy_closes is None else list(spy_closes)
     c = [float(x) for x in seq if x == x]
-    if len(c) < 200:
+    if len(c) < p["trend_long_ma"] + p["trend_long_slope_win"]:
         return None
-    return c[-1] < sum(c[-200:]) / 200.0
+    import numpy as _np
+    avg = _E.sma(_np.asarray(c, dtype=float), p["trend_long_ma"])
+    state = _E._trend_state(c[-1], avg, p["trend_long_slope_win"], p["trend_flat"])
+    return None if state is None else state == "bear"
 
 # ── 方向投票(纯函数)────────────────────────────────────────────────────
 def direction_of(row: dict) -> Optional[str]:
