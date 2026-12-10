@@ -74,6 +74,16 @@ def market_regime(spy_closes) -> dict:
     return {"regime": reg, "ret5": round(r5p, 2), "down_days": down_days, "label": label}
 
 
+def spy_below_sma200(spy_closes) -> Optional[bool]:
+    """Bear market for the TA score: SPY's last close under its 200-day simple average, the same
+    test the pre-trade checkup and the strike advice use (options_analyzer/checkup/regime.py).
+    None when there are fewer than 200 closes."""
+    seq = [] if spy_closes is None else list(spy_closes)
+    c = [float(x) for x in seq if x == x]
+    if len(c) < 200:
+        return None
+    return c[-1] < sum(c[-200:]) / 200.0
+
 # ── 方向投票(纯函数)────────────────────────────────────────────────────
 def direction_of(row: dict) -> Optional[str]:
     bull = bear = 0

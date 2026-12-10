@@ -290,4 +290,4 @@ These parts exist in the code but are hidden or incomplete in the public version
 - **Signal backtest**: an automatic paper backtest of screener signals (stop-loss / take-profit modes). It needs SSP1 screener signals and a page, so its daily job is off.
 - **History news search panel**: the search API works; the panel has no entry point.
 - **Alerts on Windows**: desktop notifications are macOS only and e-mail alerts run on macOS and Linux; Windows has neither yet.
-- **More brokers** for live positions: today only tastytrade connects live; any other broker works through CSV.
+- **More brokers** for live positions: today tastytrade, Alpaca and Public connect live; any other broker works through CSV.

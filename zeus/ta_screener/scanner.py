@@ -95,19 +95,31 @@ def run_scan(log=print) -> dict:
     failed = [t for t in tickers if t not in hist]
     log(f"[ta_screener] history ok={len(hist)} failed={len(failed)}")
 
-    # 1.5) 大盘 regime(早算):bull/neutral → 评分 bull-only;只有 bear 市才允许 bear 方向。
+    # 1.5) 大盘(早算)。SPY 年化波动常低于专属池 20% 的门槛,不在 hist 里 → 单独取它的历史(走缓存),
+    #      只用来判断大盘,不当作一只票打分。
+    #      熊市 = SPY 收盘在 200 日均线下方(和开单前体检同一个标准,checkup/regime.py):
+    #      只有熊市才算 bear 一侧的分,其他时候评分 bull-only。
     try:
         from . import spreads as _SP0
     except ImportError:
         import spreads as _SP0  # type: ignore
+    spy_closes = None
     try:
         _spy0 = hist.get("SPY")
-        mkt = _SP0.market_regime(_spy0["Close"].to_numpy() if _spy0 is not None else None)
+        if _spy0 is None:
+            _spy0 = D.download_history(["SPY"]).get("SPY")
+        spy_closes = _spy0["Close"].to_numpy() if _spy0 is not None else None
+    except Exception as e:
+        log(f"[ta_screener] SPY 历史获取失败: {e}")
+    try:
+        mkt = _SP0.market_regime(spy_closes)
     except Exception as e:
         log(f"[ta_screener] market_regime 失败: {e}")
         mkt = {"regime": "neutral", "ret5": None, "down_days": None, "label": "大盘状态未知 → 默认"}
-    allow_bear = (mkt.get("regime") == "bear")
-    log(f"[ta_screener] regime={mkt.get('regime')} → {'允许 bear' if allow_bear else 'bull-only(不推荐 bear)'}")
+    bear_mkt = _SP0.spy_below_sma200(spy_closes)
+    allow_bear = bear_mkt is True
+    spy_vs = {True: "SPY<200日均线", False: "SPY≥200日均线", None: "SPY 数据不足"}[bear_mkt]
+    log(f"[ta_screener] regime={mkt.get('regime')} · {spy_vs} → {'允许 bear' if allow_bear else 'bull-only(不推荐 bear)'}")
 
     # 2) 引擎分析(55→85%)
     rows = []

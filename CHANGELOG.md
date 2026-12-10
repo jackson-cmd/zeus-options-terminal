@@ -4,6 +4,13 @@
 
 What changed in each version of ZEUS Terminal. New features carry the <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> badge. Numbers in parentheses are the pull requests.
 
+## 0.9.2 — 2026-12-10
+
+### Fixes
+
+- After `git pull`, starting ZEUS with `start.sh`, `start.command` or `start.bat` installs whatever `requirements.txt` added or raised. Before, the launchers installed only when they first created `.venv`, so an install set up before 0.8.0 and updated with git kept yfinance 0.2 (Yahoo news errors, earnings dates stuck in April 2025) and had no `segno` (a blank QR code under ⚙ Settings → Phone access). When the install fails, for example with no network, ZEUS starts with what is installed and tries again next start. pipx and Docker installs were not affected. (#87)
+- In a bear market, when SPY closes below its 200-day average (the pre-trade checkup's test), the TA score also counts the bearish side and can show a bearish direction. Before, its bear-market test could never be true, so the score was always bullish only. The scan also reads SPY's history for its market check when the pool leaves SPY out for low volatility, which it usually does. (#88)
+
 ## 0.9.1 — 2026-11-26
 
 ### Security
