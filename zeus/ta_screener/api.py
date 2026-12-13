@@ -20,7 +20,6 @@ except ImportError:
 import datetime as _dt
 import json as _json
 import math as _math
-import subprocess as _subprocess
 import threading as _threading
 import time as _time
 from pathlib import Path as _Path
@@ -45,18 +44,26 @@ def _json_safe(obj):
 # --- EOD「现在盘后爬取」: 起子进程跑 crawl_server.py --once,累积 EOD 期权链历史库 ---
 _EOD_DIR = _Path(__file__).resolve().parent.parent / "eod_crawler"
 _EOD_PROGRESS_FILE = _EOD_DIR / "data_eod" / "CRAWL_PROGRESS.json"
-# 和 launchd / run_eod.sh 同一个 system python,保证依赖与定时任务完全一致
-_EOD_PY = "/usr/bin/python3"
 
-# 本进程内的爬取任务状态(单一写者 = _eod_crawl_job 线程)
-EOD_CRAWL: dict = {"running": False, "phase": None, "pct": 0, "msg": "",
-                   "error": None, "done": None, "total": None, "current": None}
+
+def _chain_archive():
+    """zeus_chain_archive: the tickers, source and longest expiration chosen in Settings → Option chain
+    archive, and the one crawl job that this button and the daily schedule share."""
+    import zeus_chain_archive
+    return zeus_chain_archive
+
+
+try:
+    EOD_CRAWL: dict = _chain_archive().JOB      # the same dict the settings page reads
+except Exception:  # noqa: BLE001 — router loaded outside the server (tests)
+    EOD_CRAWL = {"running": False, "phase": None, "pct": 0, "msg": "",
+                 "error": None, "done": None, "total": None, "current": None}
 
 
 def _read_eod_progress() -> dict | None:
     """读 crawl_server 写的实时进度 JSON(零网络,fail-soft)。"""
     try:
-        return _json.loads(_EOD_PROGRESS_FILE.read_text())
+        return _json.loads(_EOD_PROGRESS_FILE.read_text(encoding="utf-8"))
     except Exception:
         return None
 
@@ -71,33 +78,8 @@ def _eod_progress_fresh(prog: dict, secs: int = 120) -> bool:
 
 
 def _eod_crawl_job() -> None:
-    """后台线程:起 crawl_server.py --once 子进程 → 读进度文件喂进度条。
-    只爬取(累积 EOD 期权链历史库),不再接 paper 管线。"""
-    try:
-        EOD_CRAWL.update(running=True, phase="crawl", pct=0, msg="启动爬取…",
-                         error=None, done=None, total=None, current=None)
-        py = _EOD_PY if _Path(_EOD_PY).exists() else _sys_executable()
-        proc = _subprocess.Popen([py, "crawl_server.py", "--once"], cwd=str(_EOD_DIR),
-                                 stdout=_subprocess.DEVNULL, stderr=_subprocess.DEVNULL)
-        # 子进程跑期间轮询进度文件,把爬取映射到进度条 0–100%
-        while proc.poll() is None:
-            prog = _read_eod_progress()
-            if prog and prog.get("phase") == "crawl":
-                done, total = prog.get("done") or 0, prog.get("total") or 0
-                EOD_CRAWL.update(phase="crawl", pct=int(prog.get("pct") or 0),
-                                 done=done, total=total, current=prog.get("current"),
-                                 msg=f"爬取中 {done}/{total} · {prog.get('current') or '…'}")
-            _time.sleep(2)
-        rc = proc.returncode
-        prog = _read_eod_progress() or {}
-        if rc != 0:
-            err = prog.get("error") or f"爬取进程退出 rc={rc}"
-            EOD_CRAWL.update(running=False, phase="error", error=err, msg=f"爬取失败: {err}")
-            return
-        # rc==0:真正爬完 或 今日已爬/休市跳过
-        EOD_CRAWL.update(running=False, phase="done", pct=100, msg="完成")
-    except Exception as e:  # noqa: BLE001 — 后台线程兜底,绝不抛
-        EOD_CRAWL.update(running=False, phase="error", error=str(e), msg=f"失败: {e}")
+    """Start today's crawl with the Settings choice (kept for callers of the old name)."""
+    _chain_archive().start("ta")
 
 
 def _sys_executable() -> str:
@@ -434,7 +416,7 @@ def _eod_status() -> dict:
             pass
         latest, summary = None, []
         if last_file.exists():
-            lines = [ln.rstrip() for ln in last_file.read_text().splitlines()]
+            lines = [ln.rstrip() for ln in last_file.read_text(encoding="utf-8", errors="replace").splitlines()]
             latest = lines[0].strip() if lines else None
             summary = [ln.strip() for ln in lines[1:] if ln.strip()]
         mtime = None
@@ -497,14 +479,10 @@ def ta_ticker(sym: str):
 def ta_eod_crawl_run():
     """「现在盘后爬取」:起子进程爬今天的 EOD 链(累积历史库,后台线程)。
     已有爬取在跑(本按钮起的 或 定时任务起的)→ 不再起第二个,直接让前端挂进度。"""
-    if EOD_CRAWL.get("running"):
-        return JSONResponse({"ok": True, "attached": True, "msg": "已有爬取在跑"})
-    prog = _read_eod_progress()
-    if prog and prog.get("running") and _eod_progress_fresh(prog):
-        return JSONResponse({"ok": True, "attached": True,
-                             "msg": "已有爬取在跑(可能是定时任务),已挂上进度"})
-    _threading.Thread(target=_eod_crawl_job, daemon=True, name="ta_eod_crawl").start()
-    return JSONResponse({"ok": True})
+    out = _chain_archive().start("ta")
+    if out.get("attached"):
+        out["msg"] = "已有爬取在跑(可能是定时任务),已挂上进度" if out.get("external") else "已有爬取在跑"
+    return JSONResponse(out)
 
 
 @router.get("/api/ta/eod_crawl/status")

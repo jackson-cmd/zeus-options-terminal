@@ -36,6 +36,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -70,7 +71,10 @@ def _account_broker():
 
 def _market_broker():
     """The Alpaca / Public connector when it serves quotes, else None (free sources).
-    After a rate-limit answer (429) the broker rests for a minute and the free sources answer."""
+    After a rate-limit answer (429) the broker rests for a minute and the free sources answer.
+    ZEUS_FREE_QUOTES=1 (the option-chain archive with its source set to free) skips the broker."""
+    if os.environ.get("ZEUS_FREE_QUOTES") == "1":
+        return None
     src = hc.market_source()
     if src not in ("alpaca", "public"):
         return None
@@ -950,8 +954,8 @@ def option_quote(occ: str) -> dict:
         out.update(bq)
         if not out.get("last"):
             out["last"] = out.get("prev_close") or 0.0
-        if not out.get("prev_close") or not out.get("iv") or "delta" not in out:
-            row = _cboe_row(p)          # fill what the broker left out (prior close, IV, Greeks) from Cboe
+        if not out.get("prev_close") or not out.get("iv") or "delta" not in out or not out.get("oi"):
+            row = _cboe_row(p)          # fill what the broker left out (prior close, IV, Greeks, OI) from Cboe
             if row:
                 bid, ask, last, prev, iv, vol, oi, delta, gamma, theta, vega = row
                 out["prev_close"] = out.get("prev_close") or prev

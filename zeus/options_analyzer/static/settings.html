@@ -75,6 +75,37 @@ table.cmp th,table.cmp td{white-space:normal;vertical-align:top}
 .qr svg{flex-shrink:0;border-radius:6px}
 .qr p{margin:6px 0 0}
 .code{font:700 26px/1.3 ui-monospace,Menlo,monospace;letter-spacing:4px;color:var(--gold);margin:2px 0 4px}
+.arstat{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:0 0 14px}
+.arstat>div{background:var(--bg);border:1px solid #21262d;border-radius:8px;padding:8px 10px}
+.arstat .k{color:var(--text2);font-size:11px}
+.arstat .v{font-weight:700;font-size:13.5px;margin-top:2px}
+.arstat .v small{display:block;font-weight:500;font-size:11.5px;color:var(--text2)}
+.arsum{position:sticky;top:58px;z-index:2;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:8px 12px;margin:6px 0 10px}
+.arsum b{font-size:15px;color:var(--gold)}
+.arsum span{color:var(--text2);font-size:12px}
+.arpick{margin:12px 0 0;padding:10px 0 0;border-top:1px solid #21262d}
+.arpick h3{font-size:13px;margin:0 0 6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arpick h3 .help{font-weight:400;color:var(--muted);font-size:11.5px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:12px;padding:3px 9px;border-radius:14px;background:#21262d;border:1px solid var(--border);color:var(--text);cursor:pointer;line-height:1.5}
+.chip .n{color:var(--text2);margin-left:4px;font-variant-numeric:tabular-nums}
+.chip.on{background:#1f6feb33;border-color:var(--accent);color:#fff}
+.chip.on .n{color:#c9d1d9}
+.chip.tk{cursor:default;font:12px ui-monospace,Menlo,monospace}
+.chip.tk button{border:none;background:none;color:var(--text2);padding:0 0 0 4px;cursor:pointer}
+.chip.tk button:hover{color:var(--red)}
+.argroups{max-height:340px;overflow:auto;padding:2px}
+.artools{display:flex;gap:6px;align-items:center;margin:0 0 8px;flex-wrap:wrap}
+.artools input{max-width:260px}
+.artools button{padding:4px 10px;font-size:12px}
+.arform{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 14px;margin:4px 0 6px}
+.arform label{display:block;font-size:12px;font-weight:600;margin-bottom:3px}
+.arform .help{color:var(--muted);font-size:11.5px;margin-top:3px}
+.switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:600}
+.switch input{width:auto;margin:0;transform:scale(1.25)}
+.prog{height:8px;background:#21262d;border-radius:5px;overflow:hidden;margin:8px 0 4px}
+.prog i{display:block;height:100%;width:0;background:linear-gradient(90deg,#1f6feb,#3fb950);transition:width .4s}
+.arlist{font:12px/1.7 ui-monospace,Menlo,monospace;color:var(--text2);word-break:break-word;margin-top:6px}
 @media (max-width:720px){.row{grid-template-columns:1fr}header .tag{display:none}}
 </style>
 </head>
@@ -154,6 +185,52 @@ const T = {
   c_gemini_json: ['Gemini CLI：把这段并进 ~/.gemini/settings.json', 'Gemini CLI: merge this into ~/.gemini/settings.json'],
   c_check: ['检查连接：在终端里运行，会列出全部工具', 'Check the connection: run this in a terminal, it lists the tools'],
   phone_card: ['手机访问', 'Phone access'], on: ['开启', 'on'],
+  ar_card: ['期权链存档', 'Option chain archive'],
+  ar_intro: ['每个交易日收盘后，把你选的股票的整条期权链（买卖价、成交量、未平仓量、IV、希腊值和股价）存进这台电脑上的一个文件，一天一天往后加。期权链只能在当天存，过了这一天就再也拿不到了：以后想做回测、看 IV 和未平仓量的历史，就要从现在开始存。期权情绪、EOD 看跌看涨比和 TA 回测读的就是这个文件。',
+             'After every close, ZEUS saves the whole option chain (bid, ask, volume, open interest, IV, Greeks and the stock price) of the tickers you pick into one file on this computer, one day after another. A chain can only be saved on its own day; after that it is gone. To have the history for backtests, IV and open interest later, start saving now. Options sentiment, the EOD put/call ratio and the TA backtest read this file.'],
+  ar_on: ['每个交易日自动存', 'Save every trading day'],
+  ar_on_help: ['关掉时只在你点「现在存今天的」时存。', 'When off, it saves only when you press Save today now.'],
+  ar_time: ['时间（美东）', 'Time (US Eastern)'],
+  ar_time_help: ['收盘 16:00 之后。电脑那时在睡眠，当晚醒来后补存。', 'After the 16:00 close. If the computer is asleep then, the day is saved when it wakes that evening.'],
+  ar_dte: ['最远到期', 'Longest expiration'], ar_days: ['天以内', 'days out'],
+  ar_dte_help: ['越远合约越多，文件越大。', 'Further out means more contracts and a bigger file.'],
+  ar_src: ['数据来源', 'Data source'],
+  ar_src_auto: ['自动：用券商，没有就用免费源', 'Auto: your broker, otherwise free'],
+  ar_src_free: ['免费：Cboe 收盘数据，Yahoo Finance 兜底', 'Free: Cboe closing data, Yahoo Finance as fallback'],
+  ar_src_now: ['现在会用：', 'Will use: '],
+  ar_free_label: ['免费源（Cboe 收盘数据，带希腊值；拿不到时用 Yahoo Finance）', 'the free sources (Cboe closing data with Greeks; Yahoo Finance when Cboe has none)'],
+  ar_pick: ['存哪些股票', 'Which tickers'],
+  ar_held: ['我的持仓', 'My positions'], ar_held_none: ['现在没有持仓', 'no open positions right now'],
+  ar_held_help: ['每天按当天的持仓取，新开的仓自动加进来。', 'Taken from that day\'s positions, so new positions join by themselves.'],
+  ar_custom: ['自己输入', 'Type tickers'],
+  ar_custom_ph: ['例如 SPY QQQ NVDA，空格或逗号隔开，回车添加', 'e.g. SPY QQQ NVDA, spaces or commas, Enter to add'],
+  ar_add: ['添加', 'Add'], ar_clear_tk: ['全部移除', 'Remove all'],
+  ar_groups: ['行业分组', 'Industry groups'],
+  ar_groups_help: ['点一下选中整组，再点取消。分组来自 data/industry_universe.txt，可以自己改。', 'Click a group to add all its tickers, click again to remove it. The groups come from data/industry_universe.txt, which you can edit.'],
+  ar_search: ['搜分组或代码', 'Search groups or tickers'],
+  ar_all: ['全选', 'All'], ar_none: ['清空', 'None'], ar_sel_only: ['只看已选', 'Selected only'],
+  ar_total: ['共 {n} 只', '{n} tickers'],
+  ar_est: ['每天约 {m} 分钟、{mb} MB，一年约 {gb} GB', 'about {m} min and {mb} MB a day, about {gb} GB a year'],
+  ar_list: ['看全部代码', 'Show every ticker'],
+  ar_save: ['保存', 'Save'], ar_run: ['现在存今天的', 'Save today now'],
+  ar_unsaved: ['有改动还没保存', 'Unsaved changes'],
+  ar_status: ['状态', 'Status'], ar_st_on: ['每个交易日 {t} 自动存', 'Saves at {t} every trading day'], ar_st_off: ['自动存已关闭', 'Daily save is off'],
+  ar_last: ['上次存档', 'Last saved'], ar_never: ['还没存过', 'Nothing saved yet'],
+  ar_saved_days: ['共 {n} 天 · {size}', '{n} days · {size}'], ar_saved_day: ['共 1 天 · {size}', '1 day · {size}'],
+  ar_next: ['下次', 'Next'], ar_next_off: ['只在你点按钮时存', 'Only when you press the button'],
+  ar_running: ['正在存 {d}/{n} · {cur}', 'Saving {d}/{n} · {cur}'],
+  ar_recent: ['最近存的几天', 'Recent days'],
+  ar_c_date: ['日期', 'Date'], ar_c_tk: ['股票', 'Tickers'], ar_c_res: ['成功 / 无期权 / 失败', 'OK / no options / failed'],
+  ar_c_rows: ['行数', 'Rows'], ar_c_min: ['分钟', 'Min'], ar_c_src: ['来源', 'Source'], ar_c_dte: ['最远', 'Out to'],
+  ar_file: ['文件', 'File'],
+  ar_notes: ['终端开着才会存；电脑一整晚都没开，那一天就补不回来。数据只存在这台电脑上，不会上传。一只股票 90 天以内的整条链一般有几百到几千个合约。',
+             'The terminal has to be running; if the computer stays off all evening, that day cannot be made up. The data stays on this computer and is never uploaded. A ticker\'s chain up to 90 days out usually has a few hundred to a few thousand contracts.'],
+  ar_before_close: ['还没收盘（美东 16:00）。现在存的是盘中价格，会当成今天的收盘数据存下来，今天的自动存档就不会再跑。确定现在存？',
+                    'The market has not closed yet (16:00 US Eastern). Saving now stores intraday prices as today\'s close, and today\'s automatic save will not run again. Save now anyway?'],
+  ar_no_tickers: ['先选至少一只股票。', 'Pick at least one ticker first.'],
+  ar_done: ['已存好：{ok} 只成功，{empty} 只没有期权，{fail} 只失败，共 {rows} 行，用时 {min} 分钟。', 'Saved: {ok} OK, {empty} without options, {fail} failed, {rows} rows in {min} min.'],
+  ar_skipped: ['今天已经存过，或者今天休市。', 'Today is already saved, or the market is closed today.'],
+  ar_err: ['没存成：', 'Not saved: '],
   phone_intro: ['ZEUS 照常在这台电脑上运行，手机通过 Tailscale 连回来：在家、在外用流量都行。地址只有你自己的设备能打开，走 HTTPS 加密。手机上用访问码登录一次，再添加到主屏幕，用起来就像一个 App。',
                 'ZEUS keeps running on this computer and your phone connects back through Tailscale, at home or away on mobile data. Only your own devices can open the address, and the connection is HTTPS. Log in once on the phone with the access code, add it to the home screen, and it works like an app.'],
   ph_connect: ['连接你的手机', 'Connect your phone'],
@@ -250,6 +327,7 @@ function renderCards() {
   h += card(t('news'), 'Finviz' + (s.finviz_elite ? ' Elite' : '') + ' · WSJ · MarketWatch', 'ok');
   h += card(t('agents_card'), s.mcp ? '● MCP /mcp' + (s.mcp_paper_trades ? ' · ' + t('paper_on') : '') : '○ ' + t('off'), s.mcp ? 'ok' : '');
   h += card(t('phone_card'), s.phone_access ? '● ' + t('on') : '○ ' + t('off'), s.phone_access ? 'ok' : '');
+  h += card(t('ar_card'), s.chain_archive ? '● ' + t('on') : '○ ' + t('off'), s.chain_archive ? 'ok' : '');
   $('#cards').innerHTML = h;
   // the number of manual trades (shown here since the top bar no longer carries a mode badge)
   if (s.broker_mode === 'manual') api('/api/zeus/status').then(st => {
@@ -334,6 +412,7 @@ const TEST_KEYS = { account: ['账户', 'account'], positions: ['持仓', 'posit
 const TEST_LABEL = { email: 'testmail', agents: 'testmcp' };
 function renderSection() {
   const g = (VIEW.groups || []).find(x => x[0] === ACTIVE) || VIEW.groups[0];
+  if (g[0] === 'archive') { renderArchive(g); return; }
   const keys = Object.keys(VIEW.settings).filter(k => VIEW.settings[k].group === g[0]);
   let h = '<section class="on"><h2>' + esc(pick(g[2], g[1])) + '</h2>';
   if (g[0] === 'news') h += '<p class="intro">' + pickBlock('Benzinga Pro 负责实时 Digest、盘前、市场事件和信号。不填也能用:Digest 自动切到免费双语新闻源 Finviz + WSJ + MarketWatch。', 'Benzinga Pro powers the live digest, pre-market, market events and signals. Without it, the Digest runs on the free bilingual wire: Finviz + WSJ + MarketWatch.') + '</p>';
@@ -505,6 +584,189 @@ function runTest(what, btn, msgEl) {
     if (m) m.innerHTML = (r.ok ? '<span class="ok">✓ OK</span> ' : '<span class="bad">✗</span> ') + esc(detail);
   }).catch(e => { const m = out(); if (m) m.innerHTML = '<span class="bad">✗ ' + esc(e) + '</span>'; })
     .finally(() => { btn.disabled = false; btn.textContent = old; });
+}
+// ---------------------------------------------------------------- option chain archive
+// The tab draws its own panel from /api/zeus/chain_archive; the choice is saved as the five
+// chain_archive* settings (the tickers as JSON: positions, groups, typed tickers).
+let AR = null, ARD = null, AR_POLL = null, AR_LIST = false, AR_SEL_ONLY = false;
+const fmtT = (k, o) => Object.keys(o).reduce((s, x) => s.split('{' + x + '}').join(o[x]), t(k));
+function renderArchive(g) {
+  $('#sections').innerHTML = '<section class="on"><h2>' + esc(pick(g[2], g[1])) + '</h2><p class="intro">' + tb('ar_intro') + '</p>'
+    + '<div id="arBody"><span class="msg">…</span></div>'
+    + '<div class="actions"><button class="primary" id="arSave">' + t('ar_save') + '</button><button id="arRun">' + t('ar_run') + '</button>'
+    + '<span class="msg" id="msg"></span></div><div id="arProg"></div><div id="arDays"></div>'
+    + '<div class="note">' + tb('ar_notes') + '</div></section>';
+  $('#arSave').onclick = arSave;
+  $('#arRun').onclick = arRun;
+  arLoad(false);
+}
+function arLoad(keepDraft) {
+  return api('/api/zeus/chain_archive').then(v => {
+    AR = v;
+    if (!keepDraft || !ARD) {
+      const s = v.settings;
+      ARD = { enabled: s.enabled, time: s.time, max_dte: s.max_dte, source: s.source, positions: s.spec.positions,
+              groups: new Set(s.spec.groups), tickers: s.spec.tickers.slice(), q: '' };
+    }
+    arDraw(); arDrawProg(); arDrawDays();
+  }).catch(e => { const b = $('#arBody'); if (b) b.innerHTML = '<span class="bad">✗ ' + esc(e) + '</span>'; });
+}
+function arSpecJson() {
+  // groups in file order, as the server crawls them
+  const groups = AR.groups.filter(x => ARD.groups.has(x.name)).map(x => x.name);
+  return JSON.stringify({ positions: !!ARD.positions, groups: groups, tickers: ARD.tickers });
+}
+function arDirty() {
+  const s = AR.settings;
+  return ARD.enabled !== s.enabled || ARD.time !== s.time || +ARD.max_dte !== +s.max_dte || ARD.source !== s.source
+    || arSpecJson() !== JSON.stringify({ positions: !!s.spec.positions, groups: AR.groups.filter(x => s.spec.groups.includes(x.name)).map(x => x.name), tickers: s.spec.tickers });
+}
+function arTickers() {
+  const out = [], seen = new Set();
+  const add = xs => xs.forEach(x => { if (!seen.has(x)) { seen.add(x); out.push(x); } });
+  if (ARD.positions) add(AR.held);
+  add(ARD.tickers);
+  AR.groups.forEach(x => { if (ARD.groups.has(x.name)) add(x.tickers); });
+  return out;
+}
+function arClean(text) {
+  return String(text || '').toUpperCase().split(/[\s,;]+/).map(x => x.replace(/^[$^]/, '').replace(/\./g, '-'))
+    .filter(x => /^[A-Z][A-Z0-9]{0,5}([-][A-Z0-9]{1,2})?$/.test(x));
+}
+function arSize(b) { return b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB'; }
+function arSrcName(x) { return { tastytrade: 'tastytrade', alpaca: 'Alpaca', public: 'Public' }[x] || t('ar_free_label'); }
+function arGroupName(x) { return LANG === 'en' ? x.name_en : x.name; }
+function arDraw() {
+  const st = AR.store, d = ARD, n = arTickers().length, est = AR.estimate;
+  let h = '<div class="arstat">'
+    + '<div><div class="k">' + t('ar_status') + '</div><div class="v ' + (AR.settings.enabled ? 'ok' : '') + '">'
+    + (AR.settings.enabled ? '● ' + esc(fmtT('ar_st_on', { t: AR.settings.time + ' ET' })) : '○ ' + t('ar_st_off')) + '</div></div>'
+    + '<div><div class="k">' + t('ar_last') + '</div><div class="v">' + (st.last_saved ? esc(st.last_saved) : t('ar_never'))
+    + (st.bytes ? '<small>' + esc(fmtT(st.days === 1 ? 'ar_saved_day' : 'ar_saved_days', { n: st.days || '—', size: arSize(st.bytes) })) + '</small>' : '') + '</div></div>'
+    + '<div><div class="k">' + t('ar_next') + '</div><div class="v">' + (AR.next_run ? esc(AR.next_run) + ' ET' : '<small>' + t('ar_next_off') + '</small>') + '</div></div>'
+    + '<div><div class="k">' + t('ar_src') + '</div><div class="v" style="font-size:12.5px">' + esc(arSrcName(AR.source_now)) + '</div></div>'
+    + '</div>';
+  // when, how far out, from where
+  h += '<div class="arform">'
+    + '<div><label class="switch"><input type="checkbox" id="arOn"' + (d.enabled ? ' checked' : '') + '> ' + t('ar_on') + '</label><div class="help">' + t('ar_on_help') + '</div></div>'
+    + '<div><label>' + t('ar_time') + '</label><input type="time" id="arTime" value="' + esc(d.time) + '" min="16:00"><div class="help">' + t('ar_time_help') + '</div></div>'
+    + '<div><label>' + t('ar_dte') + '</label><select id="arDte">' + AR.choices.dte.map(x => '<option value="' + x + '"' + (+d.max_dte === x ? ' selected' : '') + '>' + x + ' ' + t('ar_days') + '</option>').join('')
+    + '</select><div class="help">' + t('ar_dte_help') + '</div></div>'
+    + '<div><label>' + t('ar_src') + '</label><select id="arSrc"><option value="auto"' + (d.source === 'auto' ? ' selected' : '') + '>' + t('ar_src_auto') + '</option>'
+    + '<option value="free"' + (d.source === 'free' ? ' selected' : '') + '>' + t('ar_src_free') + '</option></select>'
+    + '<div class="help">' + t('ar_src_now') + esc(arSrcName(d.source === 'free' ? 'free' : AR.source_auto)) + '</div></div>'
+    + '</div>';
+  // the running total
+  h += '<div class="arsum"><b>' + esc(fmtT('ar_total', { n: n })) + '</b><span>' + (n ? esc(fmtT('ar_est', {
+    m: Math.max(1, Math.round(n * est.seconds_per_ticker / 60)), mb: Math.max(1, Math.round(n * est.mb_per_ticker_day)),
+    gb: (n * est.mb_per_ticker_day * 252 / 1024).toFixed(1) })) : t('ar_no_tickers')) + '</span>'
+    + (arDirty() ? '<span class="warn">● ' + t('ar_unsaved') + '</span>' : '') + '</div>';
+  // 1. positions
+  h += '<div class="arpick"><h3><label class="switch"><input type="checkbox" id="arHeld"' + (d.positions ? ' checked' : '') + '> ' + t('ar_held')
+    + ' <span class="pill">' + AR.held.length + '</span></label><span class="help">' + t('ar_held_help') + '</span></h3>'
+    + '<div class="arlist">' + (AR.held.length ? esc(AR.held.join(' ')) : t('ar_held_none')) + '</div></div>';
+  // 2. typed tickers
+  h += '<div class="arpick"><h3>' + t('ar_custom') + ' <span class="pill">' + d.tickers.length + '</span>'
+    + (d.tickers.length ? '<button class="ghost danger" id="arTkClear" style="padding:2px 8px;font-size:12px">' + t('ar_clear_tk') + '</button>' : '') + '</h3>'
+    + '<div class="artools"><input id="arTkIn" placeholder="' + esc(t('ar_custom_ph')) + '"><button id="arTkAdd">' + t('ar_add') + '</button></div>'
+    + '<div class="chips">' + d.tickers.map(x => '<span class="chip tk">' + esc(x) + '<button data-tkdel="' + esc(x) + '" title="×">×</button></span>').join('') + '</div></div>';
+  // 3. industry groups
+  const q = (d.q || '').trim().toUpperCase();
+  const shown = AR.groups.filter(x => (!AR_SEL_ONLY || d.groups.has(x.name))
+    && (!q || x.name.toUpperCase().includes(q) || x.name_en.toUpperCase().includes(q) || x.tickers.includes(q)));
+  const nSel = AR.groups.filter(x => d.groups.has(x.name)).length;
+  h += '<div class="arpick"><h3>' + t('ar_groups') + ' <span class="pill">' + nSel + ' / ' + AR.groups.length + '</span><span class="help">' + t('ar_groups_help') + '</span></h3>'
+    + '<div class="artools"><input id="arQ" placeholder="' + esc(t('ar_search')) + '" value="' + esc(d.q || '') + '">'
+    + '<button id="arAll">' + t('ar_all') + '</button><button id="arNone">' + t('ar_none') + '</button>'
+    + '<label class="switch" style="font-weight:500;font-size:12px"><input type="checkbox" id="arSelOnly"' + (AR_SEL_ONLY ? ' checked' : '') + '> ' + t('ar_sel_only') + '</label></div>'
+    + '<div class="chips argroups">' + shown.map(x => '<button class="chip' + (d.groups.has(x.name) ? ' on' : '') + '" data-grp="' + esc(x.name) + '" title="'
+    + esc((LANG === 'en' ? x.name : x.name_en) + ' — ' + x.tickers.join(' ')) + '">' + esc(arGroupName(x)) + ' <span class="n">' + x.tickers.length + '</span></button>').join('') + '</div></div>';
+  // the whole list
+  h += '<div class="arpick"><h3><button class="ghost" id="arListBtn" style="padding:3px 10px;font-size:12px">' + (AR_LIST ? '▾ ' : '▸ ') + t('ar_list') + ' (' + n + ')</button></h3>'
+    + (AR_LIST ? '<div class="arlist">' + esc(arTickers().join(' ')) + '</div>' : '') + '</div>';
+  $('#arBody').innerHTML = h;
+  arBind();
+}
+function arRedraw(focusId) {
+  const pos = focusId && $('#' + focusId) ? $('#' + focusId).selectionStart : null;
+  arDraw();
+  if (focusId && $('#' + focusId)) { const el = $('#' + focusId); el.focus(); if (pos != null) el.setSelectionRange(pos, pos); }
+}
+function arBind() {
+  $('#arOn').onchange = e => { ARD.enabled = e.target.checked; arRedraw(); };
+  $('#arTime').onchange = e => { ARD.time = e.target.value || '16:15'; arRedraw(); };
+  $('#arDte').onchange = e => { ARD.max_dte = +e.target.value; arRedraw(); };
+  $('#arSrc').onchange = e => { ARD.source = e.target.value; arRedraw(); };
+  $('#arHeld').onchange = e => { ARD.positions = e.target.checked; arRedraw(); };
+  const addTk = () => {
+    const add = arClean($('#arTkIn').value).filter(x => !ARD.tickers.includes(x));
+    ARD.tickers = ARD.tickers.concat(add); arRedraw('arTkIn'); $('#arTkIn').value = '';
+  };
+  $('#arTkAdd').onclick = addTk;
+  $('#arTkIn').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); addTk(); } };
+  if ($('#arTkClear')) $('#arTkClear').onclick = () => { ARD.tickers = []; arRedraw(); };
+  document.querySelectorAll('[data-tkdel]').forEach(b => b.onclick = () => { ARD.tickers = ARD.tickers.filter(x => x !== b.dataset.tkdel); arRedraw(); });
+  document.querySelectorAll('[data-grp]').forEach(b => b.onclick = () => {
+    const k = b.dataset.grp; if (ARD.groups.has(k)) ARD.groups.delete(k); else ARD.groups.add(k); arRedraw();
+  });
+  $('#arQ').oninput = e => { ARD.q = e.target.value; arRedraw('arQ'); };
+  const visible = () => Array.from(document.querySelectorAll('[data-grp]')).map(b => b.dataset.grp);
+  $('#arAll').onclick = () => { visible().forEach(k => ARD.groups.add(k)); arRedraw(); };
+  $('#arNone').onclick = () => { visible().forEach(k => ARD.groups.delete(k)); arRedraw(); };
+  $('#arSelOnly').onchange = e => { AR_SEL_ONLY = e.target.checked; arRedraw(); };
+  $('#arListBtn').onclick = () => { AR_LIST = !AR_LIST; arRedraw(); };
+}
+function arValues() {
+  return { chain_archive: ARD.enabled ? 'on' : 'off', chain_archive_time: ARD.time, chain_archive_max_dte: String(ARD.max_dte),
+           chain_archive_source: ARD.source, chain_archive_tickers: arSpecJson() };
+}
+function arSave() {
+  const m = $('#msg'); if (m) m.textContent = t('saving');
+  return api('/api/settings', { method: 'POST', headers: H, body: JSON.stringify({ values: arValues() }) }).then(v => {
+    VIEW = v; renderCards();
+    return arLoad(false).then(() => { const m2 = $('#msg'); if (m2) m2.innerHTML = '<span class="ok">✓ ' + t('saved') + '</span>'; });
+  }).catch(e => { const m3 = $('#msg'); if (m3) m3.innerHTML = '<span class="bad">✗ ' + esc(e) + '</span>'; throw e; });
+}
+function arRun() {
+  if (!arTickers().length) { $('#msg').innerHTML = '<span class="warn">' + t('ar_no_tickers') + '</span>'; return; }
+  const hm = (AR.now_et || '').slice(11, 16);
+  if (AR.trading_day && hm && hm < '16:00' && !confirm(t('ar_before_close'))) return;
+  const go = () => api('/api/zeus/chain_archive/run', { method: 'POST', headers: H }).then(r => {
+    if (r && r.error === 'no_tickers') { $('#msg').innerHTML = '<span class="warn">' + t('ar_no_tickers') + '</span>'; return; }
+    arLoad(true);
+  }).catch(e => { $('#msg').innerHTML = '<span class="bad">✗ ' + esc(e) + '</span>'; });
+  (arDirty() ? arSave() : Promise.resolve()).then(go, () => {});
+}
+function arDrawProg() {
+  const j = AR.job || {}, el = $('#arProg');
+  if (!el) return;
+  if (AR_POLL) { clearTimeout(AR_POLL); AR_POLL = null; }
+  if (j.running) {
+    el.innerHTML = '<div class="prog"><i style="width:' + (j.pct || 0) + '%"></i></div><div class="msg">'
+      + esc(fmtT('ar_running', { d: j.done || 0, n: j.total || '…', cur: j.current || '…' })) + '</div>';
+    if ($('#arRun')) $('#arRun').disabled = true;
+    AR_POLL = setTimeout(() => { if ($('#arProg')) api('/api/zeus/chain_archive').then(v => { const was = AR.job.running; AR = v; if (was && !v.job.running) arLoad(true); else arDrawProg(); }).catch(() => {}); }, 2000);
+    return;
+  }
+  if ($('#arRun')) $('#arRun').disabled = false;
+  if (j.phase === 'error' && j.error) el.innerHTML = '<div class="msg"><span class="bad">✗ ' + t('ar_err') + esc(j.error === 'no_tickers' || /^没有选股票/.test(j.error) ? t('ar_no_tickers') : j.error) + '</span></div>';
+  else if (j.phase === 'skipped') el.innerHTML = '<div class="msg">' + t('ar_skipped') + '</div>';
+  else if (j.phase === 'done' && j.rows != null) el.innerHTML = '<div class="msg"><span class="ok">✓ ' + esc(fmtT('ar_done', { ok: j.ok || 0, empty: j.empty || 0, fail: j.fail || 0, rows: (j.rows || 0).toLocaleString(), min: j.minutes || 0 })) + '</span></div>';
+  else el.innerHTML = '';
+}
+function arDrawDays() {
+  const st = AR.store, el = $('#arDays');
+  if (!el) return;
+  let h = '';
+  if (st.recent && st.recent.length) {
+    h += '<h3 style="font-size:13px;margin:16px 0 0">' + t('ar_recent') + '</h3><div class="tablewrap"><table><tr><th>' + t('ar_c_date') + '</th><th>' + t('ar_c_tk') + '</th><th>' + t('ar_c_res')
+      + '</th><th>' + t('ar_c_rows') + '</th><th>' + t('ar_c_min') + '</th><th>' + t('ar_c_dte') + '</th><th>' + t('ar_c_src') + '</th></tr>'
+      + st.recent.map(r => '<tr><td>' + esc(r.date) + '</td><td class="num">' + esc(r.tickers) + '</td><td>' + esc(r.ok) + ' / ' + esc(r.empty) + ' / ' + (r.fail ? '<span class="bad">' + esc(r.fail) + '</span>' : '0')
+        + '</td><td class="num">' + esc((r.rows || 0).toLocaleString()) + '</td><td class="num">' + esc(r.minutes) + '</td><td class="num">' + esc(r.max_dte || '') + '</td><td>'
+        + esc({ tastytrade: 'tastytrade', alpaca: 'Alpaca', public: 'Public', free: 'Cboe / Yahoo' }[r.source] || r.source || '') + '</td></tr>').join('') + '</table></div>';
+  }
+  h += '<div class="msg" style="margin-top:8px">' + t('ar_file') + ': <code>' + esc(st.path) + '</code></div>';
+  el.innerHTML = h;
 }
 // ---------------------------------------------------------------- trades
 function tradesHtml() {

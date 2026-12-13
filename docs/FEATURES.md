@@ -116,10 +116,10 @@ ZEUS does far more than the screenshots in the README show. There are 7 pages in
 | ✅ | 🚀 AI picks | Trend-following and dip-buying candidates with strikes, chance of profit and orders you can paste; AI re-ranks them with news and earnings | Free (AI re-rank needs AI) |
 | ✅ | 🧭 Market judgement | How bad the news is versus how much price has absorbed, crash probability against base rates, three layers of support, and what would prove the view wrong | AI |
 | ✅ | 🔄 Sector rotation <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | 80 industry groups (575 tickers) ranked by their moves over 5 days to a year, with each group's trend and the share above the 50- and 200-day averages | Free |
-| ✅ | 🎲 Options sentiment <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | IV percentile, 25-delta skew percentile and put/call percentiles by sector, against their own history | Free (needs a few weeks of after-close crawls) |
+| ✅ | 🎲 Options sentiment <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | IV percentile, 25-delta skew percentile and put/call percentiles by sector, against their own history | Free (needs a few weeks of saved option chains) |
 | ✅ | 📊 Barchart lists | Intersect or union your saved Barchart screeners and signal pages; the button appears once a Barchart login is saved | Barchart account |
 | ✅ | Ticker detail | Chart (1 week to 2 years), Finviz technicals and fundamentals, news, ⚖️ bull/bear narratives, 🏢 company profile written from the latest 10-Q, 📑 jump to SEC filings | Free (narratives and profile need AI) |
-| ✅ | ⚡ After-close crawl | Pull the day's closing data for the whole universe on demand | Free |
+| ✅ | ⚡ After-close crawl | Save today's option chains now, for the tickers chosen in ⚙ Settings → Option chain archive | Free |
 
 ## 🔎 TA screener (`/ta/`)
 
@@ -226,6 +226,7 @@ ZEUS does far more than the screenshots in the README show. There are 7 pages in
 | ✅ | AI | Provider, Claude CLI path, Anthropic or OpenAI-compatible key and URL, fast and smart models, answer language, scheduled AI jobs on / off |
 | ✅ | AI agents (MCP) | MCP server on / off, whether agents may place paper trades, the address and setup for each agent, a test button |
 | ✅ | Other data | Barchart login, Equibles API key with a test button, Finviz "why is it moving" crawl on / off, SEC EDGAR User-Agent |
+| ✅ | Option chain archive <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | Save every trading day on / off, the time, the longest expiration, the source (your broker or free), and the tickers: positions, industry groups with search, typed tickers; a count with the time and space it takes, a Save today now button, the last ten saved days |
 | ✅ | E-mail alerts | From, to, app password, SMTP server and port; a button sends a test e-mail |
 | ✅ | Phone access | Phone access on / off, keep the computer awake, the Tailscale https address, a QR code, the access code, sign out every phone |
 | ✅ | General | Language, listen address, port, desktop notifications |
@@ -247,6 +248,7 @@ Saved secrets are write-only: the page shows *set* or *not set* and never sends 
 | ✅ | Journal sync | Hourly (tastytrade, Alpaca, Public; uploaded trades right away) |
 | ✅ | Alerts: take-profit, missing GTC, credit-spread mistakes, support / resistance, risk radar, decision-log reminders, weekly review (also by e-mail when set up) | Continuously |
 | ✅ | Bilingual news notification | Daily |
+| ✅ | Option chain archive <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | Every trading day after the chosen time (16:15 New York by default), if turned on |
 
 ## 🌍 Data sources
 
