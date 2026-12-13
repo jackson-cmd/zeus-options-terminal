@@ -62,7 +62,7 @@ def setup_logging() -> None:
         level=logging.INFO,
         format=fmt,
         handlers=[
-            logging.FileHandler(log_file),
+            logging.FileHandler(log_file, encoding="utf-8"),
             logging.StreamHandler(sys.stdout),
         ],
     )
@@ -155,7 +155,7 @@ def _write_progress(d: dict) -> None:
         DATA_EOD_DIR.mkdir(exist_ok=True)
         out = {**d, "updated_at": dt.datetime.now().isoformat(timespec="seconds")}
         tmp = PROGRESS_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(out, ensure_ascii=False))
+        tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
         tmp.replace(PROGRESS_FILE)
     except Exception:
         log.warning("failed to write %s (ignored)", PROGRESS_FILE.name, exc_info=True)
@@ -193,7 +193,7 @@ def write_last_crawled(
         lines.append(f"失败 tickers: {', '.join(sorted(failed_syms))}")
 
     LAST_CRAWLED_FILE.parent.mkdir(parents=True, exist_ok=True)
-    LAST_CRAWLED_FILE.write_text("\n".join(lines) + "\n")
+    LAST_CRAWLED_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     log.info("wrote %s -> %s", LAST_CRAWLED_FILE.name, data_date.isoformat())
 
 
@@ -338,6 +338,12 @@ def _local_equiv(ct_hhmm: str) -> str:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    # The help text and the Chinese summary lines are not ASCII; a Windows console (cp1252) cannot print them.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     p = argparse.ArgumentParser(description="EOD options-chain crawl server")
     p.add_argument("--once", action="store_true", help="run a single crawl and exit")
     p.add_argument("--date", help="override DataDate (YYYY-MM-DD); skips trading-day check")

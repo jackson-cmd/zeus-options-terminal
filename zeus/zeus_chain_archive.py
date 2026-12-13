@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -300,8 +301,9 @@ def start(by: str = "manual") -> dict:
 def _run(cmd: list[str]) -> None:
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}     # Chinese log lines on a cp1252 Windows locale
         proc = subprocess.Popen(cmd, cwd=str(EOD_DIR), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                creationflags=flags)
+                                creationflags=flags, env=env)
         while proc.poll() is None:
             prog = _progress()
             if prog.get("phase") == "crawl":

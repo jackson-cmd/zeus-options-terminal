@@ -204,11 +204,20 @@ print('day', json.dumps(json.loads(cs.DAYS_FILE.read_text())['2026-12-11'], sort
 
 
 def test_crawl_server_help_lists_the_new_options(tmp_path):
-    r = subprocess.run([sys.executable, "crawl_server.py", "--help"], cwd=str(EOD), capture_output=True, text=True,
-                       timeout=120, env={**os.environ, "ZEUS_HOME": str(tmp_path)})
-    assert r.returncode == 0, r.stderr
+    # PYTHONIOENCODING=cp1252 is what a Windows console gives; the help text has non-ASCII characters.
+    r = subprocess.run([sys.executable, "crawl_server.py", "--help"], cwd=str(EOD), capture_output=True,
+                       timeout=120, env={**os.environ, "ZEUS_HOME": str(tmp_path), "PYTHONIOENCODING": "cp1252"})
+    out = r.stdout.decode("utf-8")
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
     for opt in ("--symbols-file", "--max-dte", "--source"):
-        assert opt in r.stdout
+        assert opt in out
+
+
+def test_crawler_files_are_written_as_utf8():
+    # The progress file, LAST_CRAWLED.txt and the log carry Chinese text; Windows defaults to cp1252.
+    src = (EOD / "crawl_server.py").read_text(encoding="utf-8")
+    calls = re.findall(r"\.write_text\(([^\n]*)", src) + re.findall(r"FileHandler\(([^\n]*)", src)
+    assert calls and all("encoding=" in c for c in calls), calls
 
 
 def test_free_source_forces_the_local_client(tmp_path):

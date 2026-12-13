@@ -63,7 +63,7 @@ except Exception:  # noqa: BLE001 — router loaded outside the server (tests)
 def _read_eod_progress() -> dict | None:
     """读 crawl_server 写的实时进度 JSON(零网络,fail-soft)。"""
     try:
-        return _json.loads(_EOD_PROGRESS_FILE.read_text())
+        return _json.loads(_EOD_PROGRESS_FILE.read_text(encoding="utf-8"))
     except Exception:
         return None
 
@@ -416,7 +416,7 @@ def _eod_status() -> dict:
             pass
         latest, summary = None, []
         if last_file.exists():
-            lines = [ln.rstrip() for ln in last_file.read_text().splitlines()]
+            lines = [ln.rstrip() for ln in last_file.read_text(encoding="utf-8", errors="replace").splitlines()]
             latest = lines[0].strip() if lines else None
             summary = [ln.strip() for ln in lines[1:] if ln.strip()]
         mtime = None
