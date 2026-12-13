@@ -4,6 +4,20 @@
 
 What changed in each version of ZEUS Terminal. New features carry the <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> badge. Numbers in parentheses are the pull requests.
 
+## 0.10.0 — 2026-12-13
+
+### New features
+
+| | Feature | Read more |
+|---|---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🗄 Save option chains every day**: a new tab, ⚙ Settings → Option chain archive, saves the option chains of the tickers you choose after every close, into one file on this computer. Choose your positions (new ones join by themselves), whole industry groups out of 80, and any tickers you type; a running count estimates the minutes and disk space a day. Pick the longest expiration (30 to 365 days) and the source: your broker (tastytrade, Alpaca or Public), or with no broker the free sources, Cboe's closing data with Greeks and Yahoo Finance as fallback. The tab shows the last saved day, the next run and the last ten days. It is off until you turn it on; a run missed while the computer slept is made up that evening. (#95) | [How it works →](docs/USER_GUIDE.md#28-save-option-chains-every-day) |
+
+### Changes
+
+- **⚡ Crawl after the close now** on the picker and TA pages saves the tickers chosen in the new tab and starts the crawl with the terminal's own Python. Before, it ran `/usr/bin/python3`, which usually lacks ZEUS's packages, and crawled a ticker list that is not shipped, so it failed for most installs. Both buttons share one run, so they never start a second crawl. (#95)
+- The crawl no longer needs `fcntl`, which Windows does not have (it locks with `msvcrt` there), and `--once` no longer needs the `schedule` package. (#95)
+- With Alpaca or Public quotes, an option's open interest comes from Cboe when the broker leaves it out. (#95)
+
 ## 0.9.3 — 2026-12-10
 
 ### Changes

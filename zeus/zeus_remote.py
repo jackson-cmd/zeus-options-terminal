@@ -55,7 +55,8 @@ PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "fo
 PUBLIC_PATHS = frozenset({"/login", "/logout", "/static/manifest.json", "/static/icon-192.png",
                           "/static/icon-512.png", "/static/sw.js", "/static/offline.html", "/favicon.ico"})
 # What stays on this computer even for a logged-in phone.
-LOCAL_ONLY = ("/settings", "/api/settings", "/api/remote", "/api/zeus/test", "/api/zeus/mcp", "/mcp")
+LOCAL_ONLY = ("/settings", "/api/settings", "/api/remote", "/api/zeus/test", "/api/zeus/mcp", "/mcp",
+              "/api/zeus/chain_archive")
 CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"   # no 0/O or 1/I to confuse
 CODE_LEN = 8
 PER_DEVICE_LIMIT = (5, 600)   # 5 wrong codes in 10 minutes: that device waits

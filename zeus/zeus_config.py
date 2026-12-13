@@ -27,7 +27,7 @@ from typing import Any
 
 APP_NAME = "ZEUS Terminal"
 APP_NAME_ZH = "宙斯期权终端"
-APP_VERSION = "0.9.3"
+APP_VERSION = "0.10.0"
 APP_TAGLINE = "Self-hosted, all-in-one options trading terminal"
 APP_TAGLINE_ZH = "本地部署的全方位期权交易终端"
 REPO_ROOT = Path(__file__).resolve().parent
@@ -244,6 +244,25 @@ SCHEMA: dict[str, tuple] = {
                        "SEC EDGAR User-Agent",
                        "SEC asks for a contact e-mail in the User-Agent. Put your own.",
                        "SEC 要求 User-Agent 里带联系邮箱，填你自己的。"),
+    # ---- option chain archive (Settings renders its own panel: zeus_chain_archive.py) ----
+    "chain_archive": ("off", False, "archive", "Save the option chain every trading day", "每个交易日存期权链",
+                      "on = after the close on every trading day the terminal saves the chains of the tickers "
+                      "chosen below into one file on this computer. The terminal has to be running.",
+                      "on = 每个交易日收盘后，终端把下面选的股票的期权链存进本机的一个文件。终端要开着。"),
+    "chain_archive_time": ("16:15", False, "archive", "Time (US Eastern)", "时间（美东）",
+                           "HH:MM after the 16:00 close. If the computer was asleep, the day is saved when it wakes "
+                           "that evening.",
+                           "收盘 16:00 之后的 HH:MM。电脑那时在睡眠，当晚醒来后补存。"),
+    "chain_archive_max_dte": ("90", False, "archive", "Longest expiration (days)", "最远到期（天）",
+                              "Expirations up to this many days out are saved.", "只存这么多天以内到期的合约。"),
+    "chain_archive_source": ("auto", False, "archive", "Data source", "数据来源",
+                             "auto = the broker under Broker & data (tastytrade, Alpaca or Public), otherwise free. "
+                             "free = Cboe's closing data with Greeks, Yahoo Finance as fallback.",
+                             "auto = 用券商与行情里选的券商（tastytrade、Alpaca 或 Public），没有就用免费源。"
+                             "free = Cboe 收盘数据（带希腊值），Yahoo Finance 兜底。"),
+    "chain_archive_tickers": ("", False, "archive", "Tickers", "股票",
+                              "Chosen on this tab: open positions, industry groups and tickers you type.",
+                              "在这一页选：持仓、行业分组和自己输入的代码。"),
     # ---- e-mail alerts ----
     "email_from": ("", True, "email", "Alert e-mail: from", "邮件提醒：发件人",
                    "The account that sends the alerts; it also logs in to the SMTP server.",
@@ -265,6 +284,7 @@ GROUPS = [
     ("ai", "AI", "AI"),
     ("agents", "AI agents (MCP)", "AI 智能体（MCP）"),
     ("data", "Other data", "其他数据"),
+    ("archive", "Option chain archive", "期权链存档"),
     ("email", "E-mail alerts", "邮件提醒"),
     ("phone", "Phone access", "手机访问"),
     ("general", "General", "通用"),
@@ -462,6 +482,7 @@ def status() -> dict:
         "mcp": get_bool("mcp_server"),
         "mcp_paper_trades": get_bool("mcp_paper_trades"),
         "phone_access": get_bool("phone_access"),
+        "chain_archive": get_bool("chain_archive"),
         "config_file": str(config_path()),
         "container": in_container(),
     }

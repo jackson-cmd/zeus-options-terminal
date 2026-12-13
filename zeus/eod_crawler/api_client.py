@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 import requests
@@ -20,7 +21,10 @@ class TastyClient:
     @property
     def local(self) -> bool:
         """Anything but tastytrade (Alpaca, Public, uploaded trades) is answered by local_broker in
-        tastytrade's shapes. Read on every call, so switching brokers in Settings needs no restart."""
+        tastytrade's shapes. Read on every call, so switching brokers in Settings needs no restart.
+        ZEUS_FREE_QUOTES=1 (crawl_server.py --source free) sends everything to the free sources."""
+        if os.environ.get("ZEUS_FREE_QUOTES") == "1":
+            return True
         return _hc.account_source() != "tastytrade"
 
     @property

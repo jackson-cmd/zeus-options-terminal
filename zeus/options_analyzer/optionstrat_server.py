@@ -235,6 +235,13 @@ _zeus_mcp.configure(app)
 app.include_router(_zeus_mcp.router)
 # --- /MCP ---
 
+# --- option chain archive: Settings → Option chain archive; saves the chains every trading day ---
+import zeus_chain_archive as _chain_archive  # noqa: E402
+_chain_archive.HELD = lambda: ([s.get("underlying") for s in (state.strategies or []) if s.get("underlying")]
+                               + [e.get("symbol") for e in (state.equities or []) if e.get("symbol")])
+app.include_router(_chain_archive.router)
+# --- /option chain archive ---
+
 # --- paper trade: same quotes as the Positions tab (fetch_* are defined further down) ---
 _pt_routes.configure(
     client=lambda: state.client,
@@ -1859,6 +1866,7 @@ async def startup():
     if _bz:
         asyncio.create_task(option_activity_archive_loop())
     asyncio.create_task(calendar_events_refresh_loop())
+    asyncio.create_task(_chain_archive.chain_archive_loop())   # option chains after the close (off by default)
 
     # --- heatmap ---
     # Bootstrap the metadata cache off the event loop if empty, then kick

@@ -11,7 +11,7 @@ This manual explains every page, button and setting of ZEUS Terminal: what it do
 1. [Install and start](#1-install-and-start)
    - [1.1 Requirements](#11-requirements) · [1.2 First start](#12-first-start) · [1.3 Stop, restart, change the port](#13-stop-restart-change-the-port) · [1.4 Install as an app](#14-install-as-an-app) · [1.5 Update](#15-update) · [1.6 Uninstall](#16-uninstall) · [1.7 Run with Docker](#17-run-with-docker) · [1.8 Install with pipx](#18-install-with-pipx) · [1.9 Use it on your phone](#19-use-it-on-your-phone)
 2. [First-time setup](#2-first-time-setup)
-   - [2.1 Choose how your positions get in](#21-choose-how-your-positions-get-in) · [2.2 Connect a broker](#22-connect-a-broker) · [2.3 Free mode: your trades from a CSV](#23-free-mode-your-trades-from-a-csv) · [2.4 News sources](#24-news-sources) · [2.5 AI](#25-ai) · [2.6 Notifications and e-mail](#26-notifications-and-e-mail) · [2.7 Every setting](#27-every-setting)
+   - [2.1 Choose how your positions get in](#21-choose-how-your-positions-get-in) · [2.2 Connect a broker](#22-connect-a-broker) · [2.3 Free mode: your trades from a CSV](#23-free-mode-your-trades-from-a-csv) · [2.4 News sources](#24-news-sources) · [2.5 AI](#25-ai) · [2.6 Notifications and e-mail](#26-notifications-and-e-mail) · [2.7 Every setting](#27-every-setting) · [2.8 Save option chains every day](#28-save-option-chains-every-day)
 3. [The top bar](#3-the-top-bar)
    - [3.1 Help on every page](#31-help-on-every-page)
 4. [Positions](#4-positions)
@@ -328,6 +328,16 @@ Each broker block has its own **Test connection** button, and the manual block h
 | Finviz "why is it moving" crawl | on / off; a slow crawl (about one request per second) of your universe for the ✦AI notes |
 | SEC EDGAR User-Agent | SEC asks for a contact e-mail; put your own |
 
+**Option chain archive** (its own tab; see [2.8](#28-save-option-chains-every-day))
+
+| Setting | What it does | Default |
+|---|---|---|
+| Save every trading day | After every close, save the chains of the chosen tickers | off |
+| Time (US Eastern) | When to save; after the 16:00 close | 16:15 |
+| Longest expiration | Save expirations up to this many days out | 90 |
+| Data source | *auto* uses your broker, otherwise the free sources; *free* always uses the free sources | auto |
+| Tickers | Your positions, industry groups and tickers you type | your positions |
+
 **E-mail alerts**
 
 | Setting | What it does |
@@ -343,6 +353,28 @@ Each broker block has its own **Test connection** button, and the manual block h
 |---|---|---|
 | Phone access | Lets a phone open ZEUS after logging in once with the access code ([1.9](#19-use-it-on-your-phone)) | off |
 | Keep this computer awake | While Phone access is on, the computer does not sleep when idle (macOS, Linux) | on |
+
+### 2.8 Save option chains every day
+
+A day's option chain can only be fetched on that day. To have the history later (for backtests, IV and open interest over time, [options sentiment](#67-options-sentiment)), ZEUS can save the chains of the tickers you choose after every close.
+
+1. Open **⚙ Settings → Option chain archive**.
+2. Choose the tickers. **My positions** takes the underlyings of that day's positions, so new positions join by themselves. **Type tickers** adds any ticker (spaces or commas, Enter to add). **Industry groups** adds whole groups from `zeus/data/industry_universe.txt` with one click; search, **All**, **None** and **Selected only** help with the 80 groups. The bar above the lists counts the tickers and estimates the time and disk space a day.
+3. Choose the **Longest expiration** (90 days by default) and the **Data source**, turn on **Save every trading day**, and press **Save**.
+
+| Data source | Used when | What a row holds |
+|---|---|---|
+| tastytrade | tastytrade is your broker | bid, ask, last, volume, open interest, IV, Greeks |
+| Alpaca or Public | Alpaca or Public supplies your quotes | the broker's prices and IV; Cboe fills in what is missing |
+| Free | no broker, or *free* chosen | Cboe's closing data with Greeks; Yahoo Finance when Cboe has nothing (no Greeks) |
+
+Every row also carries the stock's price and the day. Each day goes into one file, `~/.zeus-terminal/runtime/eod_crawler__data_eod/eod_chain.parquet`; the tab shows its path and size, the last saved day, the next run and the last ten days with their source. Saving the same day again replaces it.
+
+- The terminal has to be running. If the computer is asleep at the chosen time, the day is saved when it wakes that evening. A day the terminal is off all evening cannot be fetched later.
+- **Save today now** saves at once. Before the 16:00 close it asks first, because it would store intraday prices as the day's close. On weekends and holidays nothing is saved.
+- A failed run is tried twice more, 20 minutes apart.
+- About 2 seconds and 0.04 MB per ticker a day: 100 tickers take about 3 minutes and 1 GB a year.
+- The data stays on this computer.
 
 ---
 
@@ -556,11 +588,11 @@ Opens from a chart card (🔎 depth) or from a ticker link:
 
 ### 6.7 Options sentiment
 
-**🧭 Market brief → 🎲 Options sentiment.** For each sector: IV percentile, 25-delta skew percentile, put/call volume percentile and put/call open-interest percentile, each against its own history. Sort by any of the four. It reads the daily option-chain archive that the [after-close crawl](#68-after-close-crawl) fills; **🔄 Aggregate new trading days** adds the latest days. The percentiles become meaningful after a few weeks of archives.
+**🧭 Market brief → 🎲 Options sentiment.** For each sector: IV percentile, 25-delta skew percentile, put/call volume percentile and put/call open-interest percentile, each against its own history. Sort by any of the four. It reads the daily [option-chain archive](#28-save-option-chains-every-day), so it covers the groups you save; **🔄 Aggregate new trading days** adds the latest days. The percentiles become meaningful after a few weeks of archives.
 
 ### 6.8 After-close crawl
 
-**⚡ Crawl after the close now** (in the picker and on the TA page) downloads the day's closing data for the whole universe: candles, and option chains for the archive. **↻ Re-crawl** runs it again; a progress line shows the state.
+**⚡ Crawl after the close now** (in the picker and on the TA page) saves today's option chains now, for the tickers, expirations and source chosen in [⚙ Settings → Option chain archive](#28-save-option-chains-every-day). It is the same run as **Save today now** there; while one runs, the other shows its progress. **↻ Re-crawl** runs it again.
 
 ### 6.9 Heatmap
 
@@ -943,7 +975,7 @@ ZEUS has no telemetry. It talks only to the services you connect (tastytrade, Al
 | Benzinga news stopped | The cookies expired; paste fresh cookies in Settings → News sources. |
 | No desktop notifications | macOS only. Turn them on in Settings → General and allow notifications for your terminal app in System Settings. |
 | The test e-mail fails | Use an app password, not your normal one, and check the server and port (587 STARTTLS or 465 SSL). |
-| Sector rotation or options sentiment is empty | Press **🔄 Reload data** for rotation. Options sentiment needs a few weeks of after-close crawls. |
+| Sector rotation or options sentiment is empty | Press **🔄 Reload data** for rotation. Options sentiment needs a few weeks of [saved option chains](#28-save-option-chains-every-day) for the groups. |
 | Paper Trade says "No market data yet" | The terminal is still loading after start; wait a few seconds. With tastytrade, press Test connection in Settings. |
 | The page looks old after an update | Reload with Cmd+Shift+R (Ctrl+Shift+R). |
 | An AI agent cannot connect | ZEUS must be running, and Settings → AI agents (MCP) → MCP server must be on. Run `python3 zeus/zeus_mcp_stdio.py --check` in the ZEUS folder (in Docker: `docker exec -i zeus python /app/zeus/zeus_mcp_stdio.py --check`); use `127.0.0.1`, not `localhost`. |
