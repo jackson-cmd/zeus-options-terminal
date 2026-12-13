@@ -15,7 +15,7 @@ ZEUS Terminal 每个版本改了什么。新功能前面挂着 <img src="https:/
 ### 改动
 
 - 选股页和 TA 页的 **⚡ 现在盘后爬取** 改成存新那一页里选的股票，并用终端自己的 Python 启动。以前它调用 `/usr/bin/python3`，那里通常没装 ZEUS 的依赖，爬的股票清单也不在发布包里，所以大多数安装点了都会失败。两个按钮共用一个任务，不会同时跑两次。(#95)
-- 爬取不再依赖 Windows 上没有的 `fcntl`（Windows 上改用 `msvcrt` 加锁），`--once` 也不再需要 `schedule` 这个包。(#95)
+- 爬取能在 Windows 上跑了：没有 `fcntl` 时改用 `msvcrt` 加锁；进度、摘要和日志文件改用 UTF-8 写，以前用 Windows 默认编码，写不了里面的中文。`--once` 也不再需要 `schedule` 这个包。(#95)
 - 行情来自 Alpaca 或 Public 时，券商没给期权的未平仓量，就从 Cboe 补上。(#95)
 
 ## 0.9.3 —— 2026-12-10

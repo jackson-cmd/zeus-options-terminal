@@ -15,7 +15,7 @@ What changed in each version of ZEUS Terminal. New features carry the <img src="
 ### Changes
 
 - **⚡ Crawl after the close now** on the picker and TA pages saves the tickers chosen in the new tab and starts the crawl with the terminal's own Python. Before, it ran `/usr/bin/python3`, which usually lacks ZEUS's packages, and crawled a ticker list that is not shipped, so it failed for most installs. Both buttons share one run, so they never start a second crawl. (#95)
-- The crawl no longer needs `fcntl`, which Windows does not have (it locks with `msvcrt` there), and `--once` no longer needs the `schedule` package. (#95)
+- The crawl runs on Windows: it locks with `msvcrt` where `fcntl` is missing, and writes its progress, summary and log files as UTF-8 instead of the Windows default, which cannot hold their Chinese lines. `--once` no longer needs the `schedule` package. (#95)
 - With Alpaca or Public quotes, an option's open interest comes from Cboe when the broker leaves it out. (#95)
 
 ## 0.9.3 — 2026-12-10
