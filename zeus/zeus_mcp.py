@@ -868,7 +868,7 @@ async def t_hist_status(a):
 
 
 @tool("options_history_download", "Download the options history",
-      "Download or update the SPY / QQQ end-of-day option history (about 520 MB the first time, then only the "
+      "Download or update the SPY / QQQ end-of-day option history (about 600 MB the first time, then only the "
       "files that changed) from the zeus-options-data repository on GitHub. Runs in the background; "
       "options_history_status shows the progress.",
       {"tickers": {"type": "array", "items": {"type": "string", "enum": ["SPY", "QQQ"]}, "default": ["SPY", "QQQ"]}},

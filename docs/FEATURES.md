@@ -147,7 +147,7 @@ ZEUS does far more than the screenshots in the README show. There are 7 pages in
 
 | ✓ | Feature | What it does | Needs |
 |---|---|---|---|
-| ✅ | Option history | Every SPY and QQQ option at each close since 2005: bid, ask, last, volume, open interest, IV, delta, gamma, theta, vega. Updated after every trading day by GitHub Actions; one button downloads or syncs it | Free (about 520 MB of disk) |
+| ✅ | Option history | Every SPY and QQQ option at each close since 2005: bid, ask, last, volume, open interest, IV, delta, gamma, theta, vega. Updated after every trading day by GitHub Actions; one button downloads or syncs it | Free (about 600 MB of disk) |
 | ✅ | 12 built-in strategies | Short put, bull put and bear call spreads, iron condor and butterfly, short strangle, bull call and bear put spreads, long straddle and strangle, call calendar, weekly put spread | Free |
 | ✅ | Your own strategies | Up to 8 legs with strikes by delta, percent, ATM or distance from another leg; entry by day, week or month with moving-average, IV, IV-rank and return filters; take profit, stop loss, DTE and days-held exits; slippage, fees and risk-based sizing; saved by name | Free |
 | ✅ | Results | P/L, CAGR, win rate, max drawdown, Sharpe, profit factor, exits by reason, equity curve, P/L by year, every trade, CSV | Free |
