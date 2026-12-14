@@ -83,6 +83,16 @@ def test_coverage_and_chain(data):
         bt.chain("IWM", "2023-03-03")
 
 
+def test_checkout_reads_the_data_folder(monkeypatch):
+    monkeypatch.setattr(hc, "get", lambda k, d=None: "" if k == "options_history_dir" else d)
+    assert bt.data_root() == bt.CHECKOUT_DATA and (bt.CHECKOUT_DATA / "manifest.json").is_file()
+    man = json.loads((bt.CHECKOUT_DATA / "manifest.json").read_text())
+    for name, info in man["files"].items():
+        p = bt.CHECKOUT_DATA / name.split("_")[0] / name
+        assert p.stat().st_size == info["bytes"], name
+    assert bt._remote_path("QQQ_2026-12.parquet") == "QQQ/QQQ_2026-12.parquet"
+
+
 # ----------------------------------------------------------------- specs
 def test_normalize_spec_presets_and_errors(data):
     s = bt.normalize_spec({"preset": "iron_condor", "ticker": "spy", "exit": {"profit_pct": 30}})
@@ -214,3 +224,35 @@ def test_mcp_tools(data):
     assert err and "preset or legs" in text
     err, text = _call("options_history_chain", {"ticker": "SPY", "date": "2023-04-03", "dte_max": 30, "limit": 5})
     assert not err and len(json.loads(text)["rows"]) == 5
+
+
+# ----------------------------------------------------------------- daily data files
+def test_day_files_count_and_a_checkout_does_not_download(monkeypatch):
+    assert [bt._FILE_RE.match(n).group(2) for n in ("SPY_2026.parquet", "SPY_2026-12.parquet", "SPY_2026-12-14.parquet")] == ["2026"] * 3
+    assert not bt._FILE_RE.match("SPY_2026-12-14-1.parquet")
+    monkeypatch.setattr(hc, "get", lambda k, d=None: "" if k == "options_history_dir" else d)
+    with pytest.raises(bt.BacktestError, match="git pull"):
+        bt.download(["SPY"])
+    isError, text = _call("options_history_download", {})
+    assert isError and "git pull" in text
+
+
+def test_update_tool_folds_last_years_day_files(tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("update_options_data", bt.CHECKOUT_DATA.parent / "tools" / "update_options_data.py")
+    u = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(u)
+    monkeypatch.setattr(u, "DATA", tmp_path)
+    (tmp_path / "SPY").mkdir()
+    for day in ("2026-12-30", "2026-12-31"):
+        rows = _chain_rows(dt.date.fromisoformat(day), 600.0)[:50]
+        cols = {k: [r[k] for r in rows] for k in rows[0]}
+        u.write(pa.Table.from_pydict(cols).cast(u.SCHEMA), tmp_path / "SPY" / f"SPY_{day}.parquet")
+    u.write(pa.Table.from_pydict({k: [r[k] for r in _chain_rows(dt.date(2026, 12, 29), 600.0)[:50]]
+                                  for k in u.SCHEMA.names}).cast(u.SCHEMA), tmp_path / "SPY" / "SPY_2026.parquet")
+    assert u.fold_year("SPY", 2026)
+    assert [p.name for p in (tmp_path / "SPY").iterdir()] == ["SPY_2026.parquet"]
+    assert pq.read_table(tmp_path / "SPY" / "SPY_2026.parquet").num_rows == 150
+    u.manifest()
+    man = json.loads((tmp_path / "manifest.json").read_text())
+    assert man["last_day"] == "2026-12-31" and man["files"]["SPY_2026.parquet"]["first"] == "2026-12-29"

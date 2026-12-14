@@ -5,6 +5,8 @@
 # are not allowed). Patterns have NO trailing slash so links are ignored too.
 # all code lives in zeus/, so its runtime links do too:
 data
+# …except data/ at the top: the SPY / QQQ option history for backtests (data/README.md)
+!/data
 zeus/options_analyzer/data
 zeus/trade_journal/data
 zeus/pre_trade_checkup/data
@@ -42,6 +44,7 @@ benzinga/data
 # any trade / journal dumps that end up here by habit
 trades_raw.json
 *.parquet
+!/data/*/*.parquet
 *.zst
 *.jsonl
 *.sqlite

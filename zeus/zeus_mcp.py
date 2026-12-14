@@ -858,7 +858,7 @@ def _bt():
 
 
 @tool("options_history_status", "Options history on this computer",
-      "Which end-of-day option chains are on this computer for backtests (SPY and QQQ since 2005, every listed "
+      "Which end-of-day option chains are on this computer for backtests (SPY and QQQ, 2025 on in the repository, every listed "
       "option at each close with bid, ask, IV and Greeks): first and last day per ticker, and the folder. Empty "
       "means nothing is downloaded yet: the 📈 Backtest tab's download button or options_history_download fetches it.")
 async def t_hist_status(a):
@@ -868,13 +868,16 @@ async def t_hist_status(a):
 
 
 @tool("options_history_download", "Download the options history",
-      "Download or update the SPY / QQQ end-of-day option history (about 600 MB the first time, then only the "
-      "files that changed) from the zeus-options-data repository on GitHub. Runs in the background; "
+      "Download or update the SPY / QQQ end-of-day option history (about 120 MB the first time, then only the "
+      "files that changed) from the data/ folder of the ZEUS repository on GitHub, for pip and Docker installs. Runs in the background; "
       "options_history_status shows the progress.",
       {"tickers": {"type": "array", "items": {"type": "string", "enum": ["SPY", "QQQ"]}, "default": ["SPY", "QQQ"]}},
       write=True)
 async def t_hist_download(a):
-    return _bt().download_async(a["tickers"])
+    bt = _bt()
+    if bt.is_checkout():
+        raise ToolError("This ZEUS is a git checkout: its data/ folder already has the history and gets new days with git pull.")
+    return bt.download_async(a["tickers"])
 
 
 @tool("options_history_chain", "Past option chain",
@@ -920,7 +923,7 @@ async def t_bt_presets(a):
 
 
 @tool("options_backtest", "Run an options backtest",
-      "Backtest an options strategy on SPY or QQQ end-of-day chains since 2005. Give a preset (see "
+      "Backtest an options strategy on SPY or QQQ end-of-day chains. Give a preset (see "
       "options_backtest_presets) or full legs; anything given overrides the preset. Returns the statistics "
       "(P/L, CAGR, win rate, max drawdown, Sharpe, profit factor, exits by reason), P/L by year, the equity curve "
       "thinned to 120 points and the last trades.",

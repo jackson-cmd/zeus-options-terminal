@@ -1,11 +1,12 @@
 """Options strategy backtests on end-of-day option chains.
 
-The data: every listed SPY and QQQ option at the close of every trading day since 2005 (QQQ traded
-as QQQQ until March 2011), with bid, ask, volume, open interest, IV and Greeks. It lives in the
-zeus-options-data repository on GitHub, one parquet file per ticker and year, and a GitHub Actions
-job there adds each new trading day after the close. ZEUS downloads it into
-~/.zeus-terminal/options_history (Settings → Option chain archive → "Options history folder" points
-elsewhere, for instance at a clone of that repository).
+The data: every listed SPY and QQQ option at the close of every trading day, with bid, ask, volume,
+open interest, IV and Greeks, in data/ at the top of the repository, 2025 on (the full history since
+2005 is available on request, see data/README.md): one parquet file per ticker and year, plus one per day for the days added since the
+last yearly file, listed in data/manifest.json. GitHub Actions (tools/update_options_data.py) adds
+each trading day after the close. A git checkout reads data/ in place and gets new days with git pull;
+a pip or Docker install downloads the files into ~/.zeus-terminal/options_history.
+Settings → Option chain archive → "Options history folder" points elsewhere.
 
 A backtest is one JSON object, the same for the page (/backtest), the MCP tools and the command line:
 
@@ -65,17 +66,16 @@ except ImportError:                                   # run as a script from ano
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import zeus_config as hc
 
-REPO_URL = "https://github.com/jackson-cmd/zeus-options-data/"   # the data repository; the release `eod` holds the files
-RELEASE_TAG = "eod"
-DATA_REPO = REPO_URL.split("github.com/", 1)[1].strip("/")
-BASE_URL = f"{REPO_URL}releases/download/{RELEASE_TAG}/"
+REPO_URL = "https://github.com/jackson-cmd/zeus-options-terminal/tree/main/data"
+BASE_URL = "https://raw.githubusercontent.com/jackson-cmd/zeus-options-terminal/main/data/"
+CHECKOUT_DATA = Path(__file__).resolve().parent.parent / "data"   # data/ next to zeus/ in a git checkout
 EXIT_REASONS = ("profit_target", "stop_loss", "dte", "max_days", "expiration", "end_of_test", "end_of_data")
 TICKERS = ("SPY", "QQQ")
 MULT = 100
 COLUMNS = ["date", "expiration", "right", "strike", "bid", "ask", "last", "volume", "open_interest",
            "underlying", "iv", "delta", "gamma", "theta", "vega"]
 _TICKER_RE = re.compile(r"^[A-Z]{1,6}$")
-_FILE_RE = re.compile(r"^([A-Z]{1,6})_(\d{4})(?:-(\d{2}))?\.parquet$")
+_FILE_RE = re.compile(r"^([A-Z]{1,6})_(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?\.parquet$")   # a year, a month or a day
 
 
 class BacktestError(ValueError):
@@ -84,9 +84,13 @@ class BacktestError(ValueError):
 
 # ====================================================================== data
 def data_root() -> Path:
+    """The folder from Settings, else data/ of a git checkout, else the download folder."""
     p = str(hc.get("options_history_dir", "") or "").strip()
-    root = Path(p).expanduser() if p else hc.home() / "options_history"
-    return root
+    if p:
+        return Path(p).expanduser()
+    if (CHECKOUT_DATA / "manifest.json").is_file():
+        return CHECKOUT_DATA
+    return hc.home() / "options_history"
 
 
 def _ticker(t: str) -> str:
@@ -160,8 +164,13 @@ def _http_get(url: str, timeout: float = 60):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _remote_path(name: str) -> str:
+    """SPY_2020.parquet lives at data/SPY/SPY_2020.parquet in the repository."""
+    return f"{name.split('_', 1)[0]}/{name}"
+
+
 def remote_manifest() -> dict:
-    """manifest.json of the data release: {"updated", "files": {name: {"bytes", "sha256", "first", "last", "rows"}}}."""
+    """data/manifest.json on GitHub: {"updated", "files": {name: {"bytes", "sha256", "first", "last", "rows"}}}."""
     with _http_get(BASE_URL + "manifest.json", 30) as r:
         return json.load(r)
 
@@ -174,8 +183,15 @@ def _sha256(p: Path) -> str:
     return h.hexdigest()
 
 
+def is_checkout() -> bool:
+    """True when the data are data/ of a git checkout, which git pull keeps up to date."""
+    return data_root() == CHECKOUT_DATA
+
+
 def download(tickers=TICKERS, years=None, progress: Callable[[dict], None] | None = None) -> dict:
     """Fetch the files that are missing or changed. Returns {"downloaded": [...], "kept": n, "bytes": n}."""
+    if is_checkout():
+        raise BacktestError("This ZEUS is a git checkout: its data/ folder gets new days with git pull.")
     tickers = [_ticker(t) for t in tickers]
     years = {int(y) for y in years} if years else None
     man = remote_manifest()
@@ -194,7 +210,7 @@ def download(tickers=TICKERS, years=None, progress: Callable[[dict], None] | Non
     for k, (name, dest, info) in enumerate(todo):
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(".part")
-        with _http_get(BASE_URL + name, 120) as r, open(tmp, "wb") as f:
+        with _http_get(BASE_URL + _remote_path(name), 120) as r, open(tmp, "wb") as f:
             while True:
                 chunk = r.read(1 << 20)
                 if not chunk:
@@ -208,12 +224,11 @@ def download(tickers=TICKERS, years=None, progress: Callable[[dict], None] | Non
             raise BacktestError(f"{name}: checksum does not match the manifest; try again")
         os.replace(tmp, dest)
         got.append(name)
-    # monthly files of a year that now has its yearly file are stale
+    # day and month files that were folded into their year's file are stale
     for t in tickers:
-        names = {p.name for p in local_files(t)}
         for p in local_files(t):
             m = _FILE_RE.match(p.name)
-            if m and m.group(3) and f"{t}_{m.group(2)}.parquet" in names and f"{t}_{m.group(2)}.parquet" in man.get("files", {}):
+            if m and m.group(3) and p.name not in man.get("files", {}) and f"{t}_{m.group(2)}.parquet" in man.get("files", {}):
                 p.unlink(missing_ok=True)
     return {"downloaded": got, "kept": sum(1 for _ in man.get("files", {})) - len(got), "bytes": total,
             "updated": man.get("updated")}

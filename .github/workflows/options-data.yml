@@ -1,0 +1,53 @@
+# Adds each trading day's SPY and QQQ option chains to data/ after the close (tools/update_options_data.py).
+# It pushes to main with a deploy key (secret OPTIONS_DATA_DEPLOY_KEY): the "Protect main" ruleset lets
+# deploy keys through, so the daily data commit needs no pull request. It does not run without the key.
+name: options data
+
+on:
+  schedule:
+    - cron: "20 21 * * 1-5"   # 16:20 New York in winter, 17:20 in summer
+    - cron: "10 22 * * 1-5"   # second try; does nothing when the day is already saved
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only fetch and report, save nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: options-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    env:
+      HAS_KEY: ${{ secrets.OPTIONS_DATA_DEPLOY_KEY != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Deploy key present
+        if: env.HAS_KEY != 'true'
+        run: echo "::error::secret OPTIONS_DATA_DEPLOY_KEY is missing" && exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          ssh-key: ${{ secrets.OPTIONS_DATA_DEPLOY_KEY }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Fetch today's chains
+        run: |
+          pip install -q pyarrow numpy scipy pandas pandas_market_calendars "yfinance>=0.2.50"
+          python tools/update_options_data.py ${{ inputs.dry_run && '--dry-run' || '' }}
+      - name: Commit
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git add data
+          if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898729+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "data: SPY and QQQ option chains for $(jq -r .last_day data/manifest.json)"
+          git push

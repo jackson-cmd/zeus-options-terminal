@@ -702,7 +702,7 @@ Click a trade for its legs (entry, current price and P/L per leg), the summary, 
 
 ### 8.9 Backtest a strategy on past chains
 
-**📈 Backtest** in the top bar replays an options strategy on every SPY or QQQ close since 2005, with the real bid, ask, IV and Greeks of each day. **Needs:** the option history, about 600 MB, which the **⬇ Download** button at the top right fetches from [github.com/jackson-cmd/zeus-options-data](https://github.com/jackson-cmd/zeus-options-data). GitHub Actions adds each trading day there after the close; **⟳ Sync latest data** fetches only what changed. Settings → Option chain archive → *Options history folder* points ZEUS at a copy you already have.
+**📈 Backtest** in the top bar replays an options strategy on every SPY or QQQ close in the data, with the real bid, ask, IV and Greeks of each day. **Needs:** the option history in [`data/`](../data/README.md): 2025 on, about 120 MB, which GitHub Actions extends after every close. The full history since 2005 is available on request (see that page). A git checkout already has it and gets new days with `git pull`; with pip or Docker the **⬇ Download** button at the top right fetches it, and **⟳ Sync latest data** fetches only files that changed. Settings → Option chain archive → *Options history folder* points ZEUS at another copy.
 
 1. Pick a built-in strategy: short put, bull put and bear call spreads, iron condor, iron butterfly, short strangle, bull call and bear put spreads, long straddle and strangle, call calendar, weekly put spread. Or change any leg or rule, which makes it your own; **Save as my strategy** keeps it in the list.
 2. **Legs.** Each leg is buy or sell, call or put, a quantity and a strike rule: a delta (0.30), a percent from the stock price, at the money, dollars or percent away from an earlier leg, or the same strike as an earlier leg. A leg with its own DTE makes calendars and diagonals. **Days to exp.** picks the expiration nearest the target inside min–max.
@@ -1027,7 +1027,7 @@ ZEUS speaks the Model Context Protocol (MCP), the standard way AI agents use too
 | `get_ticker_report` | One ticker in depth: quote, fundamentals, analyst actions, past earnings reactions, TA view, headlines |
 | `get_trade_journal` | Win rate, profit factor, expectancy, results by strategy, ticker, holding time and DTE, and your latest closed trades with their notes |
 | `list_paper_trades` · `paper_trade_open` · `paper_trade_close` | Paper Trade: list with live P/L; opening and closing need your permission ([18.4](#184-permissions-and-privacy)) |
-| `options_backtest` · `options_backtest_presets` | Backtest a built-in or custom strategy on SPY / QQQ since 2005 ([8.9](#89-backtest-a-strategy-on-past-chains)): statistics, P/L by year, the equity curve and the last trades |
+| `options_backtest` · `options_backtest_presets` | Backtest a built-in or custom strategy on SPY / QQQ end-of-day chains ([8.9](#89-backtest-a-strategy-on-past-chains)): statistics, P/L by year, the equity curve and the last trades |
 | `options_history_chain` · `options_history_status` · `options_history_download` | A past day's whole option chain with IV and Greeks; which days are on this computer; download or update them |
 
 No tool can place a real order, read a saved key, or see a file path.

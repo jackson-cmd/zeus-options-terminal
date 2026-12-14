@@ -1,8 +1,8 @@
-"""The 📈 Backtest tab: options strategy backtests on SPY / QQQ end-of-day chains since 2005.
+"""The 📈 Backtest tab: options strategy backtests on SPY / QQQ end-of-day chains.
 
   /backtest                      the page (the top bar's 📈 回测 tab shows it in a frame)
   GET  /api/backtest/meta        data on this computer, presets, saved strategies, download state
-  POST /api/backtest/download    fetch or update the option history from github.com/jackson-cmd/zeus-options-data
+  POST /api/backtest/download    fetch or update the option history (data/ of the repository) for pip / Docker installs
   GET  /api/backtest/download    download progress
   POST /api/backtest/run         run one backtest: {"spec": {...}} (zeus_backtest.normalize_spec)
   GET  /api/backtest/chain       one past day's option chain
@@ -36,7 +36,7 @@ def backtest_page():
 
 @router.get("/api/backtest/meta")
 def meta():
-    return {"folder": str(bt.data_root()), "coverage": bt.coverage(), "tickers": list(bt.TICKERS),
+    return {"folder": str(bt.data_root()), "checkout": bt.is_checkout(), "coverage": bt.coverage(), "tickers": list(bt.TICKERS),
             "presets": bt.presets(), "saved": bt.saved(), "download": bt.download_status(),
             "repo": bt.REPO_URL, "defaults": bt.DEFAULTS}
 
@@ -231,8 +231,8 @@ PAGE_HTML = r"""<!DOCTYPE html>
   function labels() {
     const T = {
       title: zt('📈 期权策略回测', '📈 Options strategy backtest'),
-      subtitle: zt('SPY / QQQ 2005 年起每个交易日收盘的完整期权链（bid/ask、IV、希腊值），逐日模拟开平仓。',
-                   'Every SPY / QQQ option at each close since 2005 (bid/ask, IV, Greeks); positions are simulated day by day.'),
+      subtitle: zt('SPY / QQQ 每个交易日收盘的完整期权链（bid/ask、IV、希腊值），逐日模拟开平仓。',
+                   'Every SPY / QQQ option at each close (bid/ask, IV, Greeks); positions are simulated day by day.'),
       hStrategy: zt('策略', 'Strategy'), lTicker: zt('标的', 'Ticker'), lCapital: zt('本金', 'Capital'), lDates: zt('区间', 'Dates'),
       hLegs: zt('腿（自定义就在这里改）', 'Legs (edit here for a custom strategy)'), addLeg: zt('+ 加一条腿', '+ Add a leg'),
       lDte: zt('到期天数', 'Days to exp.'), lTarget: zt('目标', 'target'), lMin: zt('最少', 'min'), lMax: zt('最多', 'max'),
@@ -259,8 +259,8 @@ PAGE_HTML = r"""<!DOCTYPE html>
     opt($('smaSide'), [['above', zt('上方', 'above')], ['below', zt('下方', 'below')]]);
     opt($('sizeMode'), [['contracts', zt('固定张数', 'Fixed contracts')], ['risk', zt('每笔最大亏损占资金 %', 'Max loss as % of equity')]]);
     $('intro').innerHTML = '<h2>' + zt('怎么用', 'How it works') + '</h2><div class="muted">' +
-      zt('选一个内置策略直接跑，或者改腿、规则变成自己的策略并保存。每天收盘：先给持仓按中间价估值、看要不要平，再按规则开新仓。早行权、股息、盘中波动不模拟。数据每个交易日收盘后由 GitHub Actions 自动更新，点右上角按钮同步。',
-         'Run a built-in strategy as it is, or change the legs and rules to make your own and save it. At each close, open positions are marked at mid and closed if a rule fires, then a new one opens if the rules allow. Early assignment, dividends and intraday moves are not modeled. The data is updated by GitHub Actions after every trading day; the button at the top right syncs it.') +
+      zt('选一个内置策略直接跑，或者改腿、规则变成自己的策略并保存。每天收盘：先给持仓按中间价估值、看要不要平，再按规则开新仓。早行权、股息、盘中波动不模拟。',
+         'Run a built-in strategy as it is, or change the legs and rules to make your own and save it. At each close, open positions are marked at mid and closed if a rule fires, then a new one opens if the rules allow. Early assignment, dividends and intraday moves are not modeled.') +
       '</div><div class="muted" style="margin-top:6px">' + zt('给 agent：MCP 工具 options_backtest、options_backtest_presets、options_history_chain、options_history_status。',
       'For agents: MCP tools options_backtest, options_backtest_presets, options_history_chain, options_history_status.') + '</div>';
   }
@@ -392,9 +392,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
     let s = parts.length ? zt('本机数据：', 'On this computer: ') + parts.join(' · ') : zt('本机还没有期权历史数据', 'No option history on this computer yet');
     if (d.running) s = zt('下载中 ', 'Downloading ') + (d.n || 0) + '/' + (d.of || '?') + ' · ' + Math.round((d.bytes || 0) / 1e6) + '/' + Math.round((d.total || 0) / 1e6) + ' MB';
     else if (d.error) s += ' · ' + zt('下载出错：', 'Download failed: ') + d.error;
+    if (META.checkout) s += zt('（git pull 拿到新的交易日）', ' (git pull brings new days)');
     $('dataLine').textContent = s;
-    $('dlBtn').textContent = parts.length ? zt('⟳ 同步最新数据', '⟳ Sync latest data') : zt('⬇ 下载 SPY + QQQ（约 600 MB）', '⬇ Download SPY + QQQ (about 600 MB)');
+    $('dlBtn').textContent = parts.length ? zt('⟳ 同步最新数据', '⟳ Sync latest data') : zt('⬇ 下载 SPY + QQQ（约 120 MB）', '⬇ Download SPY + QQQ (about 120 MB)');
     $('dlBtn').disabled = !!d.running;
+    $('dlBtn').style.display = META.checkout ? 'none' : '';
     $('dlBtn').title = ztt('来源：', 'Source: ') + META.repo;
     const tk = Object.keys(c).length ? Object.keys(c) : META.tickers;
     const keep = $('ticker').value;
@@ -551,7 +553,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     pick();
     $('capital').value = 100000;
     const c = META.coverage[$('ticker').value] || {};
-    $('start').value = '2015-01-01';
+    $('start').value = c.first && c.first > '2015-01-01' ? c.first : '2015-01-01';
     $('end').value = c.last || '';
     if (META.download && META.download.running) download();
   });
