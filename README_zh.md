@@ -4,11 +4,11 @@
 
 **做期权要开十个网页才看得全的东西，一个终端全搞定。**
 
-实时持仓与希腊值 · 盈亏与风险 · 出场纪律 · 期权和股票都能下的模拟盘 · 四路新闻台 · 选股 · 财报与 SEC 文件 · 不说假话的交易日记。连 tastytrade、Alpaca 或 Public，或者上传任何券商导出的 CSV；完全跑在你自己的电脑上，界面支持 中文 / 双语 / English。
+实时持仓与希腊值 · 盈亏与风险 · 出场纪律 · 期权和股票都能下的模拟盘 · 回测 2005 年以来的期权策略，日终期权链每个交易日自动更新 · 四路新闻台 · 选股 · 财报与 SEC 文件 · 不说假话的交易日记。连 tastytrade、Alpaca 或 Public，或者上传任何券商导出的 CSV；完全跑在你自己的电脑上，界面支持 中文 / 双语 / English。
 
 [🌐 网站](https://jackson-cmd.github.io/zeus-options-terminal/zh/) · [English → README.md](README.md) · [🚀 快速开始](#-快速开始) · [新功能](#-新功能) · [全部功能](docs/FEATURES_zh.md) · [使用手册](docs/USER_GUIDE_zh.md) · [参与贡献](#-参与贡献)
 
-[![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![版本](https://img.shields.io/github/v/release/jackson-cmd/zeus-options-terminal?label=版本)](https://github.com/jackson-cmd/zeus-options-terminal/releases) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24205410.svg)](https://doi.org/10.5281/zenodo.24205410) ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab) ![本地部署](https://img.shields.io/badge/100%25-本地部署-2ea043) ![界面语言](https://img.shields.io/badge/界面-中文%20%7C%20双语%20%7C%20English-e3b341) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)
+[![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![版本](https://img.shields.io/github/v/release/jackson-cmd/zeus-options-terminal?label=版本)](https://github.com/jackson-cmd/zeus-options-terminal/releases) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab) ![本地部署](https://img.shields.io/badge/100%25-本地部署-2ea043) ![界面语言](https://img.shields.io/badge/界面-中文%20%7C%20双语%20%7C%20English-e3b341) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)
 
 <img src="docs/assets/demo_zh.gif" alt="宙斯期权终端 14 秒演示：持仓总览、策略盈亏表、风险视图、K 线图墙、新闻和交易日记" width="100%">
 
@@ -90,7 +90,7 @@ ZEUS 照常在你的电脑上运行，手机在家、在外用流量都能打开
 
 | | 0.11.0、0.10.0、0.9.x、0.8.0、0.7.x、0.6.0、0.5.x、0.4.x、0.3.x 和 0.2.x 新加入 |
 |---|---|
-| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 用 SPY 和 QQQ 的历史期权链回测策略**：新的回测页把价差、铁鹰、宽跨、日历价差或你自己搭的腿放到每个收盘日上重放，用的是当天真实的 bid、ask、IV 和希腊值。可设开仓过滤、止盈止损、滑点和按风险定仓位；结果有回撤、夏普比率、每年盈亏和每一笔交易。数据就在仓库的 `data/` 文件夹里（2025 年起，每天收盘后自动加上当天；2005 年以来的完整数据[可以申请](data/README.md)）；智能体通过 MCP 也能跑同样的回测。[怎么用 →](docs/USER_GUIDE_zh.md#89-用历史期权链回测策略) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 回测 2005 年以来的 SPY 和 QQQ 期权策略**：新的回测页把价差、铁鹰、宽跨、日历价差或你自己搭的腿放到 2005 年以来的每个收盘日上重放，用的是当天真实的 bid、ask、IV 和希腊值。可设开仓过滤、止盈止损、滑点和按风险定仓位；结果有回撤、夏普比率、每年盈亏和每一笔交易。日终期权链每个交易日收盘后自动抓取更新：仓库里自带 2025 年起的数据，2005 年以来的完整数据[可以申请](data/README.md)；智能体通过 MCP 也能跑同样的回测。[怎么用 →](docs/USER_GUIDE_zh.md#89-用历史期权链回测策略) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🗄 每天存期权链**：在 ⚙ 设置里选持仓、行业分组或任何代码，每天收盘后 ZEUS 就把它们的期权链存进你电脑上的一个文件；有券商用券商的数据，没有券商就免费用 Cboe 和 Yahoo Finance。给回测、IV 和未平仓量攒下历史。[怎么用 →](docs/USER_GUIDE_zh.md#28-每天存期权链) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📞 电话会按发言人分段**：在 ⚙ 设置里填一个可选的 Equibles API key，📞 按钮就打开最新一场财报电话会，每段标出发言人姓名和职务；开单前体检的 IV 层每天拿到 IV Rank，options_vol 清单外的票也有。不填 key 时一切照旧。[怎么用 →](docs/USER_GUIDE_zh.md#103-sec-文件阅读器) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📱 在手机上用**：ZEUS 照常在电脑上运行，手机在家在外都能打开，还能装到主屏幕。Tailscale 走 HTTPS 把两边连起来，不向公网开放端口；设置里一个按钮开启，扫二维码就能登录。[怎么设置 →](docs/USER_GUIDE_zh.md#19-在手机上用) |
@@ -190,6 +190,13 @@ ZEUS Terminal（宙斯期权终端）是我给自己做的网站。前前后后�
 - **「Save Paper Trade」按中间价记一笔模拟成交**，永远不会发到券商。
 - **存下来的单子实时算盈亏**：持仓中的单子用终端自己的行情重新估值，有总收益、今日收益，以及持仓盈亏、今日盈亏、已实现盈亏的汇总。可以分组、排序、按市价平仓、导出 CSV。
 - **从 TA 扫描一键载入**：单票详情页里推荐的价差，点 ⚡ 就进模拟盘。
+
+### 📈 回测 —— 用 20 年的期权链检验策略
+- **2005 年以来 SPY 和 QQQ 的每个收盘日**：策略按天在当天真实的期权链上重放，用的是当天的 bid、ask、IV 和希腊值，不是模型价格。
+- **12 个内置策略，也可以自己搭腿**：卖看跌、信用和借方价差、铁鹰和铁蝶、宽跨、跨式、日历价差；行权价按 delta、百分比、平值或离另一条腿的距离选。
+- **真实交易会用的规则**：按天、周、月开仓，可加均线、IV、IV rank 和涨跌幅过滤；止盈、止损、剩余天数和持有天数平仓；滑点、佣金和按风险定仓位。
+- **结果**：盈亏、年化收益、胜率、最大回撤、夏普比率、盈亏比、平仓原因、资金曲线、每年盈亏和每一笔交易，可以导出 CSV。智能体通过 MCP 也能跑同样的回测。
+- **每个交易日自动更新**：日终期权链每天收盘后自动抓取。仓库里自带 2025 年起的数据，2005 年以来的完整数据[可以申请](data/README.md)。
 
 ### 🧭 市场判断 —— 大局观，不带情绪
 - **AI 市场判断**：坏消息有多坏、价格已经反映了多少；对照历史基准率的大跌概率；三层支撑；以及什么情况会证明这个判断是错的。不贴「看多 / 看空」标签，只给概率和证伪条件。

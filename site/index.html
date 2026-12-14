@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ZEUS Terminal: Self-Hosted Options Trading Terminal (tastytrade, Alpaca, Public)</title>
-<meta name="description" content="Free, self-hosted options trading terminal: live positions and Greeks, P/L and risk, paper trading, a stock screener, market news and a trade journal in one app. Works with tastytrade, Alpaca, Public or a CSV.">
-<meta name="keywords" content="options trading terminal, options trading dashboard, self-hosted, options profit calculator, option Greeks, implied volatility, options risk management, paper trading, trading journal, stock screener, tastytrade, Alpaca, Public, portfolio tracker, open source, 期权交易终端">
+<meta name="description" content="Free, self-hosted options trading terminal: positions and Greeks, P/L and risk, paper trading, options backtests back to 2005, a stock screener, news and a trade journal. tastytrade, Alpaca, Public or a CSV.">
+<meta name="keywords" content="options trading terminal, options trading dashboard, self-hosted, options profit calculator, option Greeks, implied volatility, options risk management, paper trading, options backtesting, options backtest, historical options data, end-of-day option chains, SPY options, QQQ options, trading journal, stock screener, tastytrade, Alpaca, Public, portfolio tracker, open source, 期权交易终端">
 <meta name="theme-color" content="#0d1117">
 <meta name="msvalidate.01" content="38CA98D01ECA41B71334E56072B086B7">
 <link rel="canonical" href="https://jackson-cmd.github.io/zeus-options-terminal/">
@@ -15,7 +15,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="ZEUS Terminal">
 <meta property="og:title" content="ZEUS Terminal: the self-hosted options trading terminal">
-<meta property="og:description" content="Everything an options trader keeps ten browser tabs open for, in one terminal: positions and Greeks, risk, paper trading, a stock screener, news and a trade journal. tastytrade, Alpaca, Public or a CSV.">
+<meta property="og:description" content="Everything an options trader keeps ten browser tabs open for, in one terminal: positions and Greeks, risk, paper trading, options backtests back to 2005, a stock screener, news and a trade journal. tastytrade, Alpaca, Public or a CSV.">
 <meta property="og:url" content="https://jackson-cmd.github.io/zeus-options-terminal/">
 <meta property="og:image" content="https://jackson-cmd.github.io/zeus-options-terminal/social.png">
 <meta property="og:image:width" content="1280">
@@ -25,7 +25,7 @@
 <meta property="og:locale:alternate" content="zh_CN">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="ZEUS Terminal: the self-hosted options trading terminal">
-<meta name="twitter:description" content="Positions and Greeks, risk, paper trading, a stock screener, news and a trade journal in one app on your own computer.">
+<meta name="twitter:description" content="Positions and Greeks, risk, paper trading, options backtests back to 2005, a stock screener, news and a trade journal in one app on your own computer.">
 <meta name="twitter:image" content="https://jackson-cmd.github.io/zeus-options-terminal/social.png">
 <link rel="stylesheet" href="style.css">
 <script type="application/ld+json">
@@ -34,7 +34,7 @@
   "@type": "SoftwareApplication",
   "name": "ZEUS Terminal",
   "alternateName": "宙斯期权终端",
-  "description": "Self-hosted, all-in-one options trading terminal: live positions and Greeks, P/L and risk, exit discipline, paper trading, a stock screener, bilingual market news, earnings and SEC filings, and a trade journal. Connects to tastytrade, Alpaca or Public, or reads a CSV from any broker.",
+  "description": "Self-hosted, all-in-one options trading terminal: live positions and Greeks, P/L and risk, exit discipline, paper trading, options backtests back to 2005 on end-of-day chains updated every trading day, a stock screener, bilingual market news, earnings and SEC filings, and a trade journal. Connects to tastytrade, Alpaca or Public, or reads a CSV from any broker.",
   "applicationCategory": "FinanceApplication",
   "operatingSystem": "macOS, Linux, Windows",
   "url": "https://jackson-cmd.github.io/zeus-options-terminal/",
@@ -50,6 +50,7 @@
     "P/L, max profit and loss, chance of profit, risk view with stress tests and Monte Carlo",
     "Exit alerts, missing take-profit order alarm, pre-trade checkup",
     "Paper trading with option and stock legs",
+    "Options strategy backtests on SPY and QQQ end-of-day option chains back to 2005, updated automatically every trading day",
     "Stock screener: chart wall with support and resistance, TA score, heatmap, sector rotation",
     "Market news from Finviz, WSJ, MarketWatch and Benzinga, in English and Chinese",
     "Earnings calendar, corporate events and SEC filings",
@@ -68,6 +69,8 @@
      "acceptedAnswer": {"@type": "Answer", "text": "Yes, for personal, non-commercial use (PolyForm Noncommercial license). It runs on your own computer, with no subscription and no account to create."}},
     {"@type": "Question", "name": "Do I need a tastytrade account?",
      "acceptedAnswer": {"@type": "Answer", "text": "No. Connect tastytrade, Alpaca (free, with a paper account) or Public, or upload a CSV of your trades from any broker. Without a broker feed, quotes come from free sources: Cboe options about 15 minutes delayed and Yahoo Finance stocks. A sample portfolio lets you try every page first."}},
+    {"@type": "Question", "name": "How far back can I backtest options?",
+     "acceptedAnswer": {"@type": "Answer", "text": "To 2005. The Backtest tab replays a strategy on every SPY or QQQ close with that day's real bid, ask, IV and Greeks, and the end-of-day option chains are fetched automatically after every trading day. The repository includes 2025 on; the full history since 2005 is shared on request, and academic research is welcome."}},
     {"@type": "Question", "name": "Does it place trades?",
      "acceptedAnswer": {"@type": "Answer", "text": "No. It only reads positions and quotes from your broker. The Paper Trade tab simulates trades for practice; nothing is sent to a broker."}},
     {"@type": "Question", "name": "Where is my data stored?",
@@ -103,14 +106,14 @@
 <div class="wrap hero">
   <p class="kicker">RULE THE GREEKS · 驾驭希腊值</p>
   <h1>The self-hosted options trading terminal</h1>
-  <p class="lead">Everything an options trader keeps ten browser tabs open for, in one terminal: live positions and Greeks, P/L and risk, exit alerts, paper trading, a stock screener, market news, earnings and SEC filings, and an honest trade journal. It runs on your own computer and works with tastytrade, Alpaca, Public, or a CSV from any broker.</p>
+  <p class="lead">Everything an options trader keeps ten browser tabs open for, in one terminal: live positions and Greeks, P/L and risk, exit alerts, paper trading, options backtests back to 2005, a stock screener, market news, earnings and SEC filings, and an honest trade journal. It runs on your own computer and works with tastytrade, Alpaca, Public, or a CSV from any broker.</p>
   <div class="cta">
     <a class="btn primary" href="https://github.com/jackson-cmd/zeus-options-terminal">Get it on GitHub</a>
     <a class="btn" href="#start">Quick start</a>
     <a class="btn" href="https://github.com/jackson-cmd/zeus-options-terminal/blob/main/docs/USER_GUIDE.md">User manual</a>
   </div>
   <ul class="chips">
-    <li>Free for personal use</li><li>100% local</li><li>中文 · 双语 · English</li><li>macOS · Linux · Windows</li>
+    <li>Free for personal use</li><li>100% local</li><li>Backtests since 2005</li><li>中文 · 双语 · English</li><li>macOS · Linux · Windows</li>
   </ul>
   <div class="shot"><img src="screenshots/positions_en.png" width="1440" height="900" alt="ZEUS Terminal positions board: option strategies with total and daily P/L, breakeven, max profit and loss, chance of profit and days to expiration"></div>
 </div>
@@ -119,6 +122,7 @@
   <h2>One terminal, all of it</h2>
   <p class="sub">Built by an options trader for daily use, then opened up. Every page also has a ? that explains each button and number: what it is, how it is calculated, how to use it.</p>
   <div class="grid">
+    <div class="card wide"><h3>📈 Options backtests back to 2005</h3><p>Replay spreads, iron condors, strangles, calendars or legs of your own on every SPY and QQQ close since 2005, with each day's real bid, ask, IV and Greeks: entry filters, take-profit and stop-loss exits, slippage and sizing by risk, then drawdown, Sharpe, P/L by year and every trade. The end-of-day option chains are fetched automatically after every trading day.</p></div>
     <div class="card"><h3>⚔️ Positions and Greeks</h3><p>Every leg marked to market and grouped into strategies: verticals, iron condors, calendars, diagonals, covered calls and stock. Today's and total P/L, breakeven distance, max profit and loss, chance of profit, DTE.</p></div>
     <div class="card"><h3>⚠ Risk view</h3><p>Stress tests for market moves, portfolio Greeks, an expiration ladder, theta runway and Monte Carlo odds for the whole book.</p></div>
     <div class="card"><h3>🩺 Exit discipline</h3><p>Take-profit and deep-loss lights, an alarm for spreads without a closing order, a four-gate pre-trade checkup, a liquidity scan and an event risk radar.</p></div>
@@ -175,6 +179,7 @@ cd zeus-options-terminal
   <h2>FAQ</h2>
   <details open><summary>Is ZEUS Terminal free?</summary><p>Yes, for personal, non-commercial use (PolyForm Noncommercial license). It runs on your own computer, with no subscription and no account to create.</p></details>
   <details><summary>Do I need a tastytrade account?</summary><p>No. Connect tastytrade, Alpaca (free, with a paper account) or Public, or upload a CSV of your trades from any broker. Without a broker feed, quotes come from free sources: Cboe options about 15 minutes delayed and Yahoo Finance stocks. A sample portfolio lets you try every page first.</p></details>
+  <details><summary>How far back can I backtest options?</summary><p>To 2005. The Backtest tab replays a strategy on every SPY or QQQ close with that day's real bid, ask, IV and Greeks, and the end-of-day option chains are fetched automatically after every trading day. The repository includes 2025 on; the full history since 2005 is shared <a href="https://github.com/jackson-cmd/zeus-options-terminal/blob/main/data/README.md">on request</a>, and academic research is welcome.</p></details>
   <details><summary>Does it place trades?</summary><p>No. It only reads positions and quotes from your broker. The Paper Trade tab simulates trades for practice; nothing is sent to a broker.</p></details>
   <details><summary>Where is my data stored?</summary><p>Only on your computer, in ~/.zeus-terminal. Keys, trades and settings never leave it, except in requests to the broker or service you connected yourself. There is no telemetry.</p></details>
   <details><summary>Which systems does it run on?</summary><p>macOS, Linux and Windows with Python 3.10 or newer. Desktop notifications are macOS only; e-mail alerts work on macOS and Linux.</p></details>
