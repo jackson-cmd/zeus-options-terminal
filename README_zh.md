@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![版本](https://img.shields.io/github/v/release/jackson-cmd/zeus-options-terminal?label=版本)](https://github.com/jackson-cmd/zeus-options-terminal/releases) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab) ![本地部署](https://img.shields.io/badge/100%25-本地部署-2ea043) ![界面语言](https://img.shields.io/badge/界面-中文%20%7C%20双语%20%7C%20English-e3b341) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)
 
-<img src="docs/assets/demo_zh.gif" alt="宙斯期权终端 14 秒演示：持仓总览、策略盈亏表、风险视图、K 线图墙、新闻和交易日记" width="100%">
+<img src="docs/assets/demo_zh.gif" alt="宙斯期权终端 17 秒演示：持仓总览、策略盈亏表、风险视图、2008 年以来 SPY 牛市看跌价差的回测、K 线图墙、新闻和交易日记" width="100%">
 
 <sub>演示里的交易是编的；报价、新闻和图表是录制当天的真实数据。</sub>
 
@@ -244,6 +244,7 @@ ZEUS Terminal（宙斯期权终端）是我给自己做的网站。前前后后�
 <sub>编造的演示交易（免费手动模式）；行情、新闻和 SEC 文件是公开数据。</sub>
 
 <table>
+<tr><td colspan="2"><img src="docs/screenshots/backtest_zh.png" alt="回测"><br><sub><b>📈 回测</b> —— 把策略放到 2005 年以来 SPY / QQQ 的每个收盘日上重放，用当天真实的 bid、ask、IV 和希腊值：统计、带回撤的资金曲线、每年盈亏和每一笔交易</sub></td></tr>
 <tr><td width="50%"><img src="docs/screenshots/positions_zh.png" alt="持仓"><br><sub><b>持仓</b> —— 实时盈亏、盈亏平衡距离、最大盈亏、获利概率、进度</sub></td>
 <td width="50%"><img src="docs/screenshots/detail_zh.png" alt="策略详情"><br><sub><b>策略详情</b> —— 按价格和日期的盈亏表、希腊值</sub></td></tr>
 <tr><td width="50%"><img src="docs/screenshots/risk_zh.png" alt="风险分析"><br><sub><b>风险分析</b> —— 压力测试、VaR / CVaR、整个账户按 Beta 加权的希腊值</sub></td>
