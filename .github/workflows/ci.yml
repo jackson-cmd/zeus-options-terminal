@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["data/**"]   # the daily option-data commits (options-data.yml)
   pull_request:
   workflow_dispatch:
 

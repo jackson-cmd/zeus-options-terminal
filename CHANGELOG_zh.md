@@ -4,6 +4,20 @@
 
 ZEUS Terminal 每个版本改了什么。新功能前面挂着 <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> 标记，括号里的数字是对应的 PR 编号。
 
+## 0.11.0 —— 2026-12-14
+
+### 新功能
+
+| | 功能 | 详细说明 |
+|---|---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 回测期权策略**：顶栏新增回测页，把一个期权策略放到数据里 SPY 或 QQQ 的每个收盘日上重放，用当天真实的 bid、ask、IV 和希腊值。12 个内置策略（卖看跌、信用和借方垂直价差、铁鹰、铁蝶、宽跨、跨式、看涨日历价差、每周看跌价差），也可以自己搭腿，行权价按 delta、百分比、平值或离另一条腿的距离选。按天、周、月开仓，可加均线、IV、IV rank 和涨跌幅过滤；止盈、止损、剩余天数和持有天数平仓；滑点、佣金和按风险定仓位。结果有盈亏、年化收益、胜率、最大回撤、夏普比率、盈亏比、平仓原因、资金曲线、每年盈亏和每一笔交易，可以导出 CSV。策略可以按名字保存。 | [怎么用 →](docs/USER_GUIDE_zh.md#89-用历史期权链回测策略) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **SPY 和 QQQ 的期权历史数据**：2025、2026 两年约 800 万条日终期权报价，Parquet 格式，每个代码每年一个文件，放在新的 `data/` 文件夹里，GitHub Actions 每天收盘后加上当天。2005 年以来的完整数据可以申请，学术研究我们乐意帮忙。用 git clone 的直接读，`git pull` 拿到新的日子；pip 和 Docker 安装的在回测页一个按钮下载；pandas、polars 和 DuckDB 都能直接读。 | [数据说明 →](data/README.md) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **智能体也能回测**：新增 5 个 MCP 工具。`options_backtest` 跑内置或自定义策略，`options_backtest_presets` 列出策略和写法，`options_history_chain` 返回过去某天的整条期权链，`options_history_status` 和 `options_history_download` 查看和下载数据。终端里 `python zeus/zeus_backtest.py run --spec file.json` 效果一样。 | [智能体工具 →](docs/USER_GUIDE_zh.md#181-智能体能做什么) |
+
+### 改动
+
+- ⚙ 设置 → 期权链存档 新增一项 *期权历史数据文件夹*，回测数据放在别处时指过去。
+
 ## 0.10.0 —— 2026-12-13
 
 ### 新功能

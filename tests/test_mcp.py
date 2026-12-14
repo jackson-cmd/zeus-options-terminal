@@ -294,11 +294,11 @@ def test_tool_list_is_valid_and_ordered(client):
     res = rpc(client, "tools/list").json()["result"]
     assert res["resultType"] == "complete" and res["ttlMs"] > 0 and res["cacheScope"] == "public"
     tools = res["tools"]
-    assert [t["name"] for t in tools] == list(zm.TOOLS) and len(tools) == 18
+    assert [t["name"] for t in tools] == list(zm.TOOLS) and len(tools) == 23
     for t in tools:
         assert set(t) == {"name", "title", "description", "inputSchema", "annotations"}
         assert t["inputSchema"]["type"] == "object" and t["inputSchema"]["additionalProperties"] is False
-        writes = t["name"].startswith("paper_trade_")
+        writes = t["name"].startswith("paper_trade_") or t["name"] == "options_history_download"
         assert t["annotations"]["readOnlyHint"] is (not writes)
     assert rpc(client, "tools/list").json()["result"]["tools"] == tools   # deterministic
 
@@ -364,7 +364,7 @@ def test_legacy_handshake_and_calls(client):
     note = client.post("/mcp", headers=h, content=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
     assert note.status_code == 202 and note.content == b""
     tools = client.post("/mcp", headers=h, content=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json()
-    assert len(tools["result"]["tools"]) == 18 and "resultType" not in tools["result"]
+    assert len(tools["result"]["tools"]) == 23 and "resultType" not in tools["result"]
     assert client.post("/mcp", headers=h, content=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"})).json()["result"] == {}
     newer = client.post("/mcp", headers={"Content-Type": "application/json"}, content=json.dumps({
         "jsonrpc": "2.0", "id": 4, "method": "initialize", "params": {"protocolVersion": "2099-01-01", "capabilities": {}}}))
@@ -378,7 +378,7 @@ def test_legacy_without_version_header_and_batches(client):
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "nope"}]))
     replies = {m["id"]: m for m in r.json()}
-    assert len(replies[1]["result"]["tools"]) == 18 and replies[2]["error"]["code"] == -32601
+    assert len(replies[1]["result"]["tools"]) == 23 and replies[2]["error"]["code"] == -32601
     bad = client.post("/mcp", headers={**h, "MCP-Protocol-Version": "1999-01-01"},
                       content=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
     assert bad.status_code == 400
@@ -597,11 +597,11 @@ def test_paper_trading_needs_permission(client):
 def test_self_test_and_settings_info(app, client):
     import asyncio
     res = asyncio.run(zm.self_test())
-    assert res["ok"] is True and res["tools"] == 18 and res["prompts"] == 4
+    assert res["ok"] is True and res["tools"] == 23 and res["prompts"] == 4
     info = client.get("/api/zeus/mcp").json()
     assert info["url"].startswith("http://127.0.0.1:") and info["url"].endswith("/mcp")
     assert Path(info["bridge"]).name == "zeus_mcp_stdio.py" and Path(info["bridge"]).exists()
-    assert sum(t["write"] for t in info["tools"]) == 2
+    assert sum(t["write"] for t in info["tools"]) == 3
 
 
 # ====================================================================== stdio bridge, end to end
@@ -658,7 +658,7 @@ def test_bridge_modern_requests(live_url):
     replies = {m["id"]: m for m in out}
     assert run.returncode == 0 and sorted(replies) == [1, 2, 3, 4]
     assert replies[1]["result"]["supportedVersions"][0] == MODERN
-    assert len(replies[2]["result"]["tools"]) == 18
+    assert len(replies[2]["result"]["tools"]) == 23
     assert replies[3]["result"]["isError"] is False
     # a non-ASCII name travels Base64-encoded in Mcp-Name, so the server sees no header mismatch
     assert replies[4]["error"]["code"] == -32602
@@ -691,7 +691,7 @@ def test_bridge_check_command(live_url):
     run = subprocess.run([sys.executable, str(ROOT / "zeus_mcp_stdio.py"), "--check", "--url", live_url.state.url],
                          capture_output=True, timeout=60)
     text = run.stdout.decode("utf-8")
-    assert run.returncode == 0 and "18 tools" in text and "2026-07-28" in text
+    assert run.returncode == 0 and "23 tools" in text and "2026-07-28" in text
     down = subprocess.run([sys.executable, str(ROOT / "zeus_mcp_stdio.py"), "--check", "--url",
                            f"http://127.0.0.1:{_free_port()}/mcp"], capture_output=True, timeout=60)
     assert down.returncode == 1 and "not reachable" in down.stdout.decode("utf-8")

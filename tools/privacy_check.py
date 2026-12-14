@@ -43,6 +43,8 @@ SECRET_PATTERNS = {
     "Bearer header": r"Bearer [A-Za-z0-9._-]{24,}",
 }
 SKIP_CONTENT = ("package-lock.json",)
+# the published SPY / QQQ option history for backtests (data/README.md): plain market data, files up to 50 MB
+OPTIONS_HISTORY = re.compile(r"^data/(?:manifest\.json|README\.md|[A-Z]{1,6}/[A-Z]{1,6}_\d{4}(?:-\d{2}(?:-\d{2})?)?\.parquet)$")
 
 
 def _git(*args) -> str:
@@ -98,6 +100,12 @@ def check(files: list[tuple[str, str]], staged: bool) -> list[str]:
     for mode, path in files:
         if mode == "120000":
             problems.append(f"{path}: is a symlink (runtime links must never be committed)")
+            continue
+        if OPTIONS_HISTORY.match(path):
+            size = len(subprocess.run(["git", "show", f":{path}"], cwd=ROOT, capture_output=True).stdout) if staged \
+                else (ROOT / path).stat().st_size if (ROOT / path).is_file() else 0
+            if size > 50 * 1024 * 1024:
+                problems.append(f"{path}: larger than 50 MB")
             continue
         if path.startswith(RUNTIME_PREFIXES):
             problems.append(f"{path}: runtime data folder")

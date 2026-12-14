@@ -4,6 +4,20 @@
 
 What changed in each version of ZEUS Terminal. New features carry the <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> badge. Numbers in parentheses are the pull requests.
 
+## 0.11.0 — 2026-12-14
+
+### New features
+
+| | Feature | Read more |
+|---|---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 Backtest options strategies**: a new tab in the top bar replays an options strategy on every SPY or QQQ close in the data, with each day's real bid, ask, IV and Greeks. Twelve built-in strategies (short put, credit and debit verticals, iron condor and butterfly, strangles, straddle, call calendar, weekly put spread), or legs of your own with strikes by delta, percent, at the money or distance from another leg. Entry daily, weekly or monthly with moving-average, IV, IV-rank and return filters; take profit, stop loss, DTE and days-held exits; slippage, fees and sizing by risk. Results show P/L, CAGR, win rate, max drawdown, Sharpe, profit factor, exits by reason, the equity curve, P/L by year and every trade, with a CSV. Strategies save by name. | [How it works →](docs/USER_GUIDE.md#89-backtest-a-strategy-on-past-chains) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **Option history for SPY and QQQ**: about 8 million end-of-day option quotes for 2025 and 2026 in Parquet files, one per ticker and year, in the new `data/` folder, which GitHub Actions extends after every close. The full history since 2005 is available on request; we are glad to help academic research. A git checkout reads them in place and gets new days with `git pull`; pip and Docker installs get them with one button on the backtest page. pandas, polars and DuckDB read them directly. | [The data →](data/README.md) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **Backtests for agents**: five new MCP tools. `options_backtest` runs a preset or a custom strategy, `options_backtest_presets` lists the strategies and the spec format, `options_history_chain` returns a past day's whole chain, `options_history_status` and `options_history_download` show and fetch the data. `python zeus/zeus_backtest.py run --spec file.json` does the same from a terminal. | [Agent tools →](docs/USER_GUIDE.md#181-what-agents-can-do) |
+
+### Changes
+
+- ⚙ Settings → Option chain archive has a new setting, *Options history folder*, for a copy of the backtest data kept somewhere else.
+
 ## 0.10.0 — 2026-12-13
 
 ### New features

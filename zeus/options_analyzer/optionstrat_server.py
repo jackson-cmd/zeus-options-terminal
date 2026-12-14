@@ -242,6 +242,11 @@ _chain_archive.HELD = lambda: ([s.get("underlying") for s in (state.strategies o
 app.include_router(_chain_archive.router)
 # --- /option chain archive ---
 
+# --- 📈 backtest: options strategy backtests on SPY / QQQ end-of-day chains (zeus_backtest.py) ---
+import zeus_backtest_routes as _backtest_routes  # noqa: E402
+app.include_router(_backtest_routes.router)
+# --- /backtest ---
+
 # --- paper trade: same quotes as the Positions tab (fetch_* are defined further down) ---
 _pt_routes.configure(
     client=lambda: state.client,
@@ -2466,6 +2471,7 @@ if ('serviceWorker' in navigator) {
   <!-- Benzinga tab 已移除: Today/History→Digest(Pre-market), Market Events→Events -->
   <div class="top-nav-tab" data-tab="journal" onclick="switchTopTab('journal')">Trade Journal <span id="dl-pending-badge" style="display:none;background:#f85149;color:#fff;border-radius:10px;padding:1px 6px;font-size:10px;font-weight:700;margin-left:4px"></span></div>
   <div class="top-nav-tab" data-tab="paper" onclick="switchTopTab('paper')">🧪 模拟盘</div>
+  <div class="top-nav-tab" data-tab="backtest" onclick="switchTopTab('backtest')">📈 回测</div>
   <!-- Strategy Builder / Screener / Options 量稳定性 tab 已在 2026-07-30 轻量化重构里删除 -->
   </div>
   <div class="top-nav-right">
@@ -2787,6 +2793,11 @@ __HEATMAP_HTML__
 
 <div id="tab-paper" class="top-tab-panel" style="overflow-y:auto">
   <div id="papersim-container"></div>
+</div>
+
+<!-- 📈 回测: the /backtest page in a frame, loaded the first time the tab opens -->
+<div id="tab-backtest" class="top-tab-panel" style="overflow:hidden">
+  <iframe id="backtestFrame" title="Backtest" style="border:0;width:100%;height:calc(100vh - 48px);display:block"></iframe>
 </div>
 
 <div id="tab-journal" class="top-tab-panel">
@@ -3195,6 +3206,7 @@ function switchTopTab(tab) {
   if (tab === 'screener') { startMarketPulse(); if (!screenerLoaded) loadScreener(); }
   if (tab === 'journal' && !journalLoaded) loadJournal();
   if (tab === 'paper' && typeof PT !== 'undefined') PT.init();   // 🧪 模拟盘: reload trades + live marks
+  if (tab === 'backtest') { const f = document.getElementById('backtestFrame'); if (f && !f.getAttribute('src')) f.setAttribute('src', '/backtest'); }
   // 回到 Events 恢复上次的子 tab。原来写死 evNav('cal') 无条件执行 —— 在 SEC 里
   // 拉了财报、开了双语翻译, 去 Positions 瞄一眼再回来就被打回财报日历, 白干。
   // (Journal 的 _tjSub 本来就是记住的, Events 这里不一致。)

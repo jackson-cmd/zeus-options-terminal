@@ -23,7 +23,7 @@ This manual explains every page, button and setting of ZEUS Terminal: what it do
 7. [TA screener](#7-ta-screener)
    - [7.1 Run a scan](#71-run-a-scan) · [7.2 Views](#72-views) · [7.3 Signals and recommended spreads](#73-signals-and-recommended-spreads) · [7.4 Single-ticker page](#74-single-ticker-page)
 8. [Paper Trade](#8-paper-trade)
-   - [8.1 Start a strategy](#81-start-a-strategy) · [8.2 Strategy templates](#82-strategy-templates) · [8.3 Add and edit legs](#83-add-and-edit-legs) · [8.4 Read the analysis](#84-read-the-analysis) · [8.5 Save a paper trade](#85-save-a-paper-trade) · [8.6 The saved-trades list](#86-the-saved-trades-list) · [8.7 Trade detail and closing](#87-trade-detail-and-closing) · [8.8 How paper P/L is calculated](#88-how-paper-pl-is-calculated)
+   - [8.1 Start a strategy](#81-start-a-strategy) · [8.2 Strategy templates](#82-strategy-templates) · [8.3 Add and edit legs](#83-add-and-edit-legs) · [8.4 Read the analysis](#84-read-the-analysis) · [8.5 Save a paper trade](#85-save-a-paper-trade) · [8.6 The saved-trades list](#86-the-saved-trades-list) · [8.7 Trade detail and closing](#87-trade-detail-and-closing) · [8.8 How paper P/L is calculated](#88-how-paper-pl-is-calculated) · [8.9 Backtest a strategy on past chains](#89-backtest-a-strategy-on-past-chains)
 9. [Digest](#9-digest)
    - [9.1 Modes](#91-modes) · [9.2 Filters](#92-filters) · [9.3 Reading tools](#93-reading-tools) · [9.4 AI summary](#94-ai-summary) · [9.5 Tickers view and positions news](#95-tickers-view-and-positions-news) · [9.6 Calendar, history and search](#96-calendar-history-and-search) · [9.7 Liked stories](#97-liked-stories) · [9.8 Market chart](#98-market-chart)
 10. [Events](#10-events)
@@ -700,6 +700,21 @@ Click a trade for its legs (entry, current price and P/L per leg), the summary, 
 - In free mode before the market opens, stock prices are still yesterday's closes while Cboe's option quotes may already have moved, so today's return can look odd until the open.
 - Paper trades are stored in `~/.zeus-terminal/runtime/` and never leave your computer.
 
+### 8.9 Backtest a strategy on past chains
+
+**📈 Backtest** in the top bar replays an options strategy on every SPY or QQQ close in the data, with the real bid, ask, IV and Greeks of each day. **Needs:** the option history in [`data/`](../data/README.md): 2025 on, about 120 MB, which GitHub Actions extends after every close. The full history since 2005 is available on request (see that page). A git checkout already has it and gets new days with `git pull`; with pip or Docker the **⬇ Download** button at the top right fetches it, and **⟳ Sync latest data** fetches only files that changed. Settings → Option chain archive → *Options history folder* points ZEUS at another copy.
+
+1. Pick a built-in strategy: short put, bull put and bear call spreads, iron condor, iron butterfly, short strangle, bull call and bear put spreads, long straddle and strangle, call calendar, weekly put spread. Or change any leg or rule, which makes it your own; **Save as my strategy** keeps it in the list.
+2. **Legs.** Each leg is buy or sell, call or put, a quantity and a strike rule: a delta (0.30), a percent from the stock price, at the money, dollars or percent away from an earlier leg, or the same strike as an earlier leg. A leg with its own DTE makes calendars and diagonals. **Days to exp.** picks the expiration nearest the target inside min–max.
+3. **Entry rules.** Open daily whenever there is room, weekly on a weekday, or monthly; at most *n* positions at once; optional filters on the price against its moving average, the ATM IV, the IV rank over the past year, and the return over the past days.
+4. **Exit rules.** Take profit and stop loss are percents of the credit received or the debit paid (50% on a credit spread = half the credit kept); close at a DTE, or after a number of days. Positions left to expiration settle at their intrinsic value against that day's close.
+5. **Fills and size.** Slippage 0 fills at the mid, 1 at the bid or ask; a fee per contract; a fixed number of contracts, or as many as keep the maximum loss under a percent of equity.
+6. **▶ Run backtest.** You get total P/L, CAGR, win rate, max drawdown, Sharpe, profit factor, exits by reason, the equity curve with drawdowns shaded, P/L by year and every trade with its legs. **Download CSV** saves the trades.
+
+At each close open positions are marked at the mid and closed if a rule fires; then a new one opens if the rules allow. Early assignment, dividends and moves inside the day are not modeled, so short in-the-money calls near an ex-dividend date look better than they would be.
+
+**For agents and scripts.** **Copy JSON** gives the strategy as JSON. Agents pass it to the MCP tool `options_backtest` ([18.1](#181-what-agents-can-do)); from a terminal, `python zeus/zeus_backtest.py run --spec my_strategy.json`, with `--signal my_signal.py` for an entry rule written in Python. The data are plain Parquet files, one per ticker and year, that pandas, polars and DuckDB read directly.
+
 ---
 
 ## 9. Digest
@@ -1012,6 +1027,8 @@ ZEUS speaks the Model Context Protocol (MCP), the standard way AI agents use too
 | `get_ticker_report` | One ticker in depth: quote, fundamentals, analyst actions, past earnings reactions, TA view, headlines |
 | `get_trade_journal` | Win rate, profit factor, expectancy, results by strategy, ticker, holding time and DTE, and your latest closed trades with their notes |
 | `list_paper_trades` · `paper_trade_open` · `paper_trade_close` | Paper Trade: list with live P/L; opening and closing need your permission ([18.4](#184-permissions-and-privacy)) |
+| `options_backtest` · `options_backtest_presets` | Backtest a built-in or custom strategy on SPY / QQQ end-of-day chains ([8.9](#89-backtest-a-strategy-on-past-chains)): statistics, P/L by year, the equity curve and the last trades |
+| `options_history_chain` · `options_history_status` · `options_history_download` | A past day's whole option chain with IV and Greeks; which days are on this computer; download or update them |
 
 No tool can place a real order, read a saved key, or see a file path.
 

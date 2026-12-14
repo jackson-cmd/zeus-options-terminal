@@ -1,0 +1,36 @@
+name: Data request · 申请完整期权历史
+description: Ask for the SPY / QQQ option history since 2005 · 申请 2005 年以来的 SPY / QQQ 期权历史
+title: "Data request: "
+labels: [data request]
+body:
+  - type: markdown
+    attributes:
+      value: "The repository has 2025 on; the full end-of-day history since 2005 is shared on request. We reply on this issue, so please do not post an e-mail address or phone number here. · 仓库里是 2025 年起的数据，2005 年以来的完整日终数据按申请提供。我们在这个 issue 里回复，请不要在这里写邮箱或电话。"
+  - type: textarea
+    id: who
+    attributes:
+      label: Who you are · 你是谁
+      description: Name or handle, and your university, lab or company · 名字或昵称，学校、实验室或公司
+    validations:
+      required: true
+  - type: textarea
+    id: use
+    attributes:
+      label: What you will use it for · 用来做什么
+      description: The project, paper or course, and why it needs this data · 项目、论文或课程，为什么需要这份数据
+    validations:
+      required: true
+  - type: input
+    id: range
+    attributes:
+      label: Tickers and years · 代码和年份
+      placeholder: SPY 2008–2024
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Terms · 条件
+      options:
+        - label: Academic or personal research, not commercial use · 用于学术或个人研究，不用于商业
+          required: true
+        - label: I will not share the files with others · 不会把文件转给别人
+          required: true
