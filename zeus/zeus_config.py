@@ -27,7 +27,7 @@ from typing import Any
 
 APP_NAME = "ZEUS Terminal"
 APP_NAME_ZH = "宙斯期权终端"
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.11.0"
 APP_TAGLINE = "Self-hosted, all-in-one options trading terminal"
 APP_TAGLINE_ZH = "本地部署的全方位期权交易终端"
 REPO_ROOT = Path(__file__).resolve().parent
@@ -264,6 +264,12 @@ SCHEMA: dict[str, tuple] = {
                               "Chosen on this tab: open positions, industry groups and tickers you type.",
                               "在这一页选：持仓、行业分组和自己输入的代码。"),
     # ---- e-mail alerts ----
+    "options_history_dir": ("", False, "archive", "Options history folder (backtests)", "期权历史数据文件夹（回测用）",
+                            "Where the SPY / QQQ end-of-day option history for backtests is kept. Empty = "
+                            "~/.zeus-terminal/options_history, filled by the Download button on the backtest page. "
+                            "A clone of github.com/jackson-cmd/zeus-options-data works too.",
+                            "回测用的 SPY / QQQ 日终期权历史放在哪。留空 = ~/.zeus-terminal/options_history，"
+                            "由回测页的下载按钮填好。也可以指向 github.com/jackson-cmd/zeus-options-data 的本地克隆。"),
     "email_from": ("", True, "email", "Alert e-mail: from", "邮件提醒：发件人",
                    "The account that sends the alerts; it also logs in to the SMTP server.",
                    "用来发提醒的邮箱，也用它登录 SMTP 服务器。"),

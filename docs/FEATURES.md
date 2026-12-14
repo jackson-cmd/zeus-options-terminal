@@ -21,7 +21,7 @@ ZEUS does far more than the screenshots in the README show. There are 7 pages in
 
 - [Top bar](#top-bar-on-every-page) · [⚔️ Positions](#️-positions) · [🔍 Strategy detail](#-strategy-detail-click-any-position) · [⚠ Risk view](#-risk-view)
 - [🩺 Discipline and alerts](#-discipline-and-alerts) · [🩺 Pre-trade checkup and liquidity](#-pre-trade-checkup-and-liquidity)
-- [🎯 Picker](#-picker) · [🔎 TA screener](#-ta-screener-ta) · [🧪 Paper Trade](#-paper-trade-)
+- [🎯 Picker](#-picker) · [🔎 TA screener](#-ta-screener-ta) · [🧪 Paper Trade](#-paper-trade-) · [📈 Backtest](#-backtest-)
 - [📋 Digest](#-digest) · [📅 Events](#-events) · [📓 Trade journal](#-trade-journal) · [🔌 AI agents (MCP)](#-ai-agents-mcp-) · [📱 Phone access](#-phone-access-)
 - [⚙ Settings](#-settings) · [🔁 What runs by itself](#-what-runs-by-itself) · [🌍 Data sources](#-data-sources) · [🛠 For developers](#-for-developers)
 - [Not wired up yet: ideas for pull requests](#not-wired-up-yet--ideas-for-pull-requests)
@@ -30,7 +30,7 @@ ZEUS does far more than the screenshots in the README show. There are 7 pages in
 
 | ✓ | Feature | What it does | Needs |
 |---|---|---|---|
-| ✅ | Page tabs | Positions · 🎯 Picker · 📋 Digest · 📅 Events · Trade Journal · 🧪 Paper Trade; in a narrow window they scroll sideways instead of wrapping | Free |
+| ✅ | Page tabs | Positions · 🎯 Picker · 📋 Digest · 📅 Events · Trade Journal · 🧪 Paper Trade · 📈 Backtest; in a narrow window they scroll sideways instead of wrapping | Free |
 | ✅ | Language menu | 中文 · 双语 (bilingual) · English, switch any time | Free |
 | ✅ | ? Guide <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | Lists every button and number on the page you are on, with search and “show me”; small ? icons beside columns, scores and cards open a card: what it is, how it is calculated, how to use it. The risk view, the liquidity scan and the risk radar explain their numbers too. Chinese, bilingual or English | Free |
 | ✅ | ⚙ Settings | Opens the settings page; everything is configured in the browser. Hover ⚙ to see where positions and quotes come from (tastytrade, Alpaca, Public, or ◐ manual with the number of manual trades); the first two cards in Settings show it too | Free |
@@ -143,6 +143,16 @@ ZEUS does far more than the screenshots in the README show. There are 7 pages in
 | ✅ | Live P/L | Open trades marked to market: total return, today's return, open / today / realized summary | Free |
 | ✅ | Manage | Groups, sorting, filter open / closed, close at market, delete, CSV export | Free |
 
+## 📈 Backtest <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!">
+
+| ✓ | Feature | What it does | Needs |
+|---|---|---|---|
+| ✅ | Option history | Every SPY and QQQ option at each close since 2005: bid, ask, last, volume, open interest, IV, delta, gamma, theta, vega. Updated after every trading day by GitHub Actions; one button downloads or syncs it | Free (about 520 MB of disk) |
+| ✅ | 12 built-in strategies | Short put, bull put and bear call spreads, iron condor and butterfly, short strangle, bull call and bear put spreads, long straddle and strangle, call calendar, weekly put spread | Free |
+| ✅ | Your own strategies | Up to 8 legs with strikes by delta, percent, ATM or distance from another leg; entry by day, week or month with moving-average, IV, IV-rank and return filters; take profit, stop loss, DTE and days-held exits; slippage, fees and risk-based sizing; saved by name | Free |
+| ✅ | Results | P/L, CAGR, win rate, max drawdown, Sharpe, profit factor, exits by reason, equity curve, P/L by year, every trade, CSV | Free |
+| ✅ | For agents and scripts | MCP tools `options_backtest` and `options_history_chain`; `zeus_backtest.py run --spec` on the command line, with a Python entry signal | Free |
+
 ## 📋 Digest
 
 | ✓ | Feature | What it does | Needs |
@@ -197,7 +207,7 @@ ZEUS does far more than the screenshots in the README show. There are 7 pages in
 | ✓ | Feature | What it does | Needs |
 |---|---|---|---|
 | ✅ | MCP server | `http://127.0.0.1:8765/mcp` on the running terminal: Claude Code, Claude Desktop, Codex CLI (GPT), Gemini CLI and your own agents use ZEUS as tools; no API key and no extra process | Free |
-| ✅ | 18 tools | Status; positions with ZEUS's own P/L, max profit and loss, breakevens, chance of profit, Greeks, stress and exit advice; what-if analysis of any strategy; pre-trade checkup; spread suggestions; liquidity; quotes and option chains; market overview; events; news; sector rotation; trade ideas; ticker report; trade journal; paper trades | Free (each tool's data as usual) |
+| ✅ | 23 tools | Status; positions with ZEUS's own P/L, max profit and loss, breakevens, chance of profit, Greeks, stress and exit advice; what-if analysis of any strategy; pre-trade checkup; spread suggestions; liquidity; quotes and option chains; market overview; events; news; sector rotation; trade ideas; ticker report; trade journal; paper trades; options backtests and past option chains | Free (each tool's data as usual) |
 | ✅ | 4 prompts | Portfolio review, pre-trade check, morning brief, journal coach: slash commands in Claude Code and Gemini CLI | Free |
 | ✅ | Paper trading by agents | Agents open and close simulated trades, only after you allow it in Settings | Free |
 | ✅ | stdio bridge | `zeus/zeus_mcp_stdio.py` for clients that launch a command (Claude Desktop); standard library only; `--check` tests the connection. With ZEUS in Docker, agents start it inside the container with `docker exec`, and Settings shows those commands | Free |

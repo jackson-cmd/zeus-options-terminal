@@ -18,7 +18,7 @@ Both eras of the Model Context Protocol are served on the same endpoint:
 Tools call the terminal's JSON API in-process (httpx ASGI transport), so an agent
 sees exactly what the pages show. Every tool is read-only except paper_trade_open
 and paper_trade_close, which need Settings → AI agents → "Agents may place paper
-trades" = on. No tool can place a real order or read a stored secret or a file path.
+trades" = on, and options_history_download, which fetches the backtest data. No tool can place a real order or read a stored secret or a file path.
 Only programs on this computer get an answer; a foreign Origin or Host header is
 refused (DNS rebinding) and only JSON bodies are read. In the Docker image, programs on
 the host come in through the stdio bridge (docker exec), or over HTTP from the container's
@@ -268,6 +268,8 @@ def _check(schema: dict, value, where: str = "arguments"):
     if t == "object":
         if not isinstance(value, dict):
             raise ToolError(f"{where} must be an object")
+        if "properties" not in schema:          # a free-form object (backtest legs and rules): its owner checks it
+            return value
         props = schema.get("properties", {})
         extra = sorted(set(value) - set(props))
         if extra and schema.get("additionalProperties") is False:
@@ -847,6 +849,109 @@ async def t_chain(a):
             "expiration": exp, "dte": next((e.get("dte") for e in exps if e.get("date") == exp), None),
             "expirations": [{"date": e.get("date"), "dte": e.get("dte"), "type": e.get("type")} for e in exps],
             "chain": chain}
+
+
+# ---------------------------------------------------------------- options history and backtests
+def _bt():
+    import zeus_backtest
+    return zeus_backtest
+
+
+@tool("options_history_status", "Options history on this computer",
+      "Which end-of-day option chains are on this computer for backtests (SPY and QQQ since 2005, every listed "
+      "option at each close with bid, ask, IV and Greeks): first and last day per ticker, and the folder. Empty "
+      "means nothing is downloaded yet: the 📈 Backtest tab's download button or options_history_download fetches it.")
+async def t_hist_status(a):
+    bt = _bt()
+    return {"folder_set": bool(str(hc.get("options_history_dir", "") or "").strip()),
+            "coverage": bt.coverage(), "source": bt.REPO_URL, "download": bt.download_status()}
+
+
+@tool("options_history_download", "Download the options history",
+      "Download or update the SPY / QQQ end-of-day option history (about 520 MB the first time, then only the "
+      "files that changed) from the zeus-options-data repository on GitHub. Runs in the background; "
+      "options_history_status shows the progress.",
+      {"tickers": {"type": "array", "items": {"type": "string", "enum": ["SPY", "QQQ"]}, "default": ["SPY", "QQQ"]}},
+      write=True)
+async def t_hist_download(a):
+    return _bt().download_async(a["tickers"])
+
+
+@tool("options_history_chain", "Past option chain",
+      "The option chain of SPY or QQQ at the close of a past trading day (or the nearest earlier one in the data): "
+      "bid, ask, last, volume, open interest, IV, delta, gamma, theta and vega per contract, the strikes nearest "
+      "the stock price for each expiration inside the DTE window.",
+      {"ticker": {"type": "string", "enum": ["SPY", "QQQ"]}, "date": DATE,
+       "dte_min": {"type": "integer", "minimum": 0, "maximum": 1100, "default": 0},
+       "dte_max": {"type": "integer", "minimum": 0, "maximum": 1100, "default": 60},
+       "right": {"type": "string", "enum": ["C", "P"], "description": "C or P; both when left out"},
+       "delta_min": {"type": "number", "minimum": 0, "maximum": 1, "description": "smallest |delta|"},
+       "delta_max": {"type": "number", "minimum": 0, "maximum": 1, "description": "largest |delta|"},
+       "limit": {"type": "integer", "minimum": 1, "maximum": 1500, "default": 200}},
+      required=("ticker", "date"))
+async def t_hist_chain(a):
+    bt = _bt()
+    try:
+        return await asyncio.to_thread(bt.chain, a["ticker"], a["date"], a["dte_min"], a["dte_max"], a.get("right"),
+                                       a.get("delta_min"), a.get("delta_max"), a["limit"])
+    except bt.BacktestError as e:
+        raise ToolError(str(e))
+
+
+@tool("options_backtest_presets", "Backtest strategies",
+      "The built-in backtest strategies (short put, credit and debit verticals, iron condor and butterfly, "
+      "strangles, straddle, calendar, weekly put spread), each with its full JSON spec, the strategies saved on "
+      "the 📈 Backtest page, and the spec format for a custom strategy.")
+async def t_bt_presets(a):
+    bt = _bt()
+    return {"presets": bt.presets(), "saved": bt.saved(), "defaults": bt.DEFAULTS,
+            "strike_rules": {"delta": "|delta| of the leg, e.g. {\"by\": \"delta\", \"value\": 0.30}",
+                             "pct": "percent from the stock price, e.g. -5 = 5% below",
+                             "atm": "strike nearest the stock price",
+                             "offset": "dollars from an earlier leg's strike: {\"from\": 0, \"value\": -5}",
+                             "offset_pct": "percent of the stock price from an earlier leg's strike",
+                             "same": "an earlier leg's strike (calendars): {\"from\": 0}"},
+            "filters": {"sma": "{\"type\": \"sma\", \"days\": 200, \"above\": true}",
+                        "iv": "ATM ~30-day IV: {\"type\": \"iv\", \"min\": 0.15, \"max\": 0.4}",
+                        "iv_rank": "{\"type\": \"iv_rank\", \"min\": 30, \"lookback\": 252}",
+                        "return": "percent move over N days: {\"type\": \"return\", \"days\": 5, \"max\": -2}"},
+            "exit": "profit_pct and loss_pct are percents of the entry credit or debit; dte closes at that many days "
+                    "to expiration; max_days after that many days held"}
+
+
+@tool("options_backtest", "Run an options backtest",
+      "Backtest an options strategy on SPY or QQQ end-of-day chains since 2005. Give a preset (see "
+      "options_backtest_presets) or full legs; anything given overrides the preset. Returns the statistics "
+      "(P/L, CAGR, win rate, max drawdown, Sharpe, profit factor, exits by reason), P/L by year, the equity curve "
+      "thinned to 120 points and the last trades.",
+      {"preset": {"type": "string", "description": "e.g. iron_condor, bull_put_spread, short_put"},
+       "ticker": {"type": "string", "enum": ["SPY", "QQQ"], "default": "SPY"},
+       "start": DATE, "end": DATE,
+       "legs": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object"},
+                "description": "[{side: buy|sell, right: C|P, qty, strike: {by, value, from}, dte?}]"},
+       "dte": {"type": "object", "description": "{target, min, max} days to expiration at entry"},
+       "entry": {"type": "object", "description": "{every: day|week|month, weekday 0-4, max_open, min_days_between, filters: [...]}"},
+       "exit": {"type": "object", "description": "{profit_pct, loss_pct, dte, max_days}"},
+       "slippage": {"type": "number", "minimum": 0, "maximum": 1}, "commission": {"type": "number", "minimum": 0},
+       "contracts": {"type": "integer", "minimum": 1, "maximum": 1000},
+       "risk_pct": {"type": "number", "minimum": 0.1, "maximum": 100, "description": "size by max loss as % of equity"},
+       "capital": {"type": "number", "minimum": 1000},
+       "trades": {"type": "integer", "minimum": 0, "maximum": 500, "default": 20, "description": "how many of the last trades to return"}})
+async def t_backtest(a):
+    bt = _bt()
+    spec = {k: v for k, v in a.items() if k != "trades" and v is not None}
+    if not spec.get("preset") and not spec.get("legs"):
+        raise ToolError("Give a preset or legs (options_backtest_presets lists both).")
+    try:
+        res = await asyncio.to_thread(bt.run, spec)
+    except bt.BacktestError as e:
+        raise ToolError(str(e))
+    eq = res["equity"]
+    step = max(1, len(eq) // 120)
+    return {"spec": res["spec"], "stats": res["stats"], "yearly": res["yearly"],
+            "equity": eq[::step] + ([eq[-1]] if eq and (len(eq) - 1) % step else []),
+            "trades": res["trades"][-a["trades"]:] if a["trades"] else [], "trades_total": len(res["trades"]),
+            "skipped": res["skipped"], "warnings": res["warnings"], "data": res["data"]}
 
 
 # ---------------------------------------------------------------- market

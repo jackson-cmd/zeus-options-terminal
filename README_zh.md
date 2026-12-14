@@ -86,10 +86,11 @@ ZEUS 照常在你的电脑上运行，手机在家、在外用流量都能打开
 
 ## 🆕 新功能
 
-<sub>最新版本 **0.10.0**（2026-12-13）。完整的更新历史见[更新记录](CHANGELOG_zh.md)。</sub>
+<sub>最新版本 **0.11.0**（2026-12-14）。完整的更新历史见[更新记录](CHANGELOG_zh.md)。</sub>
 
-| | 0.10.0、0.9.x、0.8.0、0.7.x、0.6.0、0.5.x、0.4.x、0.3.x 和 0.2.x 新加入 |
+| | 0.11.0、0.10.0、0.9.x、0.8.0、0.7.x、0.6.0、0.5.x、0.4.x、0.3.x 和 0.2.x 新加入 |
 |---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 用 20 年的 SPY 和 QQQ 回测期权策略**：新的回测页把价差、铁鹰、宽跨、日历价差或你自己搭的腿放到 2005 年以来每个收盘日上重放，用的是当天真实的 bid、ask、IV 和希腊值。可设开仓过滤、止盈止损、滑点和按风险定仓位；结果有回撤、夏普比率、每年盈亏和每一笔交易。数据一个按钮下载，GitHub Actions 每个交易日自动补上；智能体通过 MCP 也能跑同样的回测。[怎么用 →](docs/USER_GUIDE_zh.md#89-用历史期权链回测策略) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🗄 每天存期权链**：在 ⚙ 设置里选持仓、行业分组或任何代码，每天收盘后 ZEUS 就把它们的期权链存进你电脑上的一个文件；有券商用券商的数据，没有券商就免费用 Cboe 和 Yahoo Finance。给回测、IV 和未平仓量攒下历史。[怎么用 →](docs/USER_GUIDE_zh.md#28-每天存期权链) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📞 电话会按发言人分段**：在 ⚙ 设置里填一个可选的 Equibles API key，📞 按钮就打开最新一场财报电话会，每段标出发言人姓名和职务；开单前体检的 IV 层每天拿到 IV Rank，options_vol 清单外的票也有。不填 key 时一切照旧。[怎么用 →](docs/USER_GUIDE_zh.md#103-sec-文件阅读器) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📱 在手机上用**：ZEUS 照常在电脑上运行，手机在家在外都能打开，还能装到主屏幕。Tailscale 走 HTTPS 把两边连起来，不向公网开放端口；设置里一个按钮开启，扫二维码就能登录。[怎么设置 →](docs/USER_GUIDE_zh.md#19-在手机上用) |
@@ -227,7 +228,7 @@ ZEUS Terminal（宙斯期权终端）是我给自己做的网站。前前后后�
 你有哪个就用哪个：**Claude Code CLI**（用你自己的 Claude 订阅）、**Anthropic API key**，或者**任何 OpenAI 兼容接口**（OpenAI、DeepSeek、OpenRouter、本地 Ollama……）。什么都不配也能用，只是没有 AI 按钮。
 
 ### 🔌 接入你自己的 AI 智能体（MCP）
-反过来也行：ZEUS 本身就是一个 MCP 服务器。把 Claude Code、Claude Desktop、Codex（GPT）、Gemini CLI 或者你自己写的智能体指向 `http://127.0.0.1:8765/mcp`，它就有了 18 个工具，数字全是 ZEUS 自己算的：带精确最大盈亏、盈亏平衡点、希腊值和出场建议的持仓，任意策略的假设估价，四道关体检，流动性，新闻，事件，行业轮动，还有你的交易日记。然后直接问，比如 *「我哪些仓位该止盈？到期之前有哪些财报？」* 默认只读，你允许了才能下模拟单；只回应本机程序，碰不到任何真实订单。它也在官方 MCP Registry 里（`io.github.jackson-cmd/zeus-options-terminal`），从那里安装服务器的客户端可以用 `uvx zeus-options-terminal` 直接启动它。[连接智能体 →](docs/USER_GUIDE_zh.md#18-ai-智能体mcp)
+反过来也行：ZEUS 本身就是一个 MCP 服务器。把 Claude Code、Claude Desktop、Codex（GPT）、Gemini CLI 或者你自己写的智能体指向 `http://127.0.0.1:8765/mcp`，它就有了 23 个工具，数字全是 ZEUS 自己算的：带精确最大盈亏、盈亏平衡点、希腊值和出场建议的持仓，任意策略的假设估价，四道关体检，流动性，新闻，事件，行业轮动，你的交易日记，还有 2005 年以来 SPY 和 QQQ 的期权回测。然后直接问，比如 *「我哪些仓位该止盈？到期之前有哪些财报？」* 默认只读，你允许了才能下模拟单；只回应本机程序，碰不到任何真实订单。它也在官方 MCP Registry 里（`io.github.jackson-cmd/zeus-options-terminal`），从那里安装服务器的客户端可以用 `uvx zeus-options-terminal` 直接启动它。[连接智能体 →](docs/USER_GUIDE_zh.md#18-ai-智能体mcp)
 
 ---
 

@@ -33,7 +33,7 @@ def test_every_top_tab_sits_in_one_scrolling_strip():
     strip = nav.split('<div class="top-nav-tabs" id="topNavTabs">', 1)
     assert len(strip) == 2, "the tabs need their own strip"
     assert 'class="top-nav-tab' not in strip[0]
-    assert strip[1].count('class="top-nav-tab') == 7
+    assert strip[1].count('class="top-nav-tab') == 8
     assert strip[1].rstrip().endswith("</div>")
 
 

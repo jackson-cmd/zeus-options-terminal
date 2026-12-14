@@ -160,7 +160,7 @@ def test_settings_keys_and_local_only():
     import zeus_remote
     keys = [k for k, v in hc.SCHEMA.items() if v[2] == "archive"]
     assert keys == ["chain_archive", "chain_archive_time", "chain_archive_max_dte", "chain_archive_source",
-                    "chain_archive_tickers"]
+                    "chain_archive_tickers", "options_history_dir"]
     assert hc.SCHEMA["chain_archive"][0] == "off", "the user switches it on"
     assert "archive" in [g[0] for g in hc.GROUPS]
     assert "/api/zeus/chain_archive" in zeus_remote.LOCAL_ONLY
