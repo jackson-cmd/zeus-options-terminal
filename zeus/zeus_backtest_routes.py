@@ -101,7 +101,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   * { box-sizing: border-box; }
   body { margin: 0; background: #0d1117; color: #c9d1d9; font: 13px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
   a { color: #58a6ff; }
-  .wrap { display: grid; grid-template-columns: 480px 1fr; gap: 14px; padding: 14px; align-items: start; }
+  .wrap { display: grid; grid-template-columns: 480px minmax(0, 1fr); gap: 14px; padding: 14px; align-items: start; }
   @media (max-width: 1100px) { .wrap { grid-template-columns: 1fr; } }
   .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 14px; }
   .card + .card { margin-top: 12px; }
