@@ -29,6 +29,7 @@ def test_citation_names_the_project_not_a_person():
 
 def test_readme_doi_badges_link_the_citation_doi():
     doi = re.search(r"^doi: (10\.5281/zenodo\.\d+)$", (ROOT / "CITATION.cff").read_text(encoding="utf-8"), re.M)[1]
-    badge = f"[![DOI](https://zenodo.org/badge/DOI/{doi}.svg)](https://doi.org/{doi})"
+    # shields.io, not zenodo.org/badge: GitHub's image proxy times out on Zenodo and shows a broken image
+    badge = f"[![DOI](https://img.shields.io/badge/DOI-{doi.replace('/', '%2F')}-1082c3)](https://doi.org/{doi})"
     for name in ("README.md", "README_zh.md"):
         assert badge in (ROOT / name).read_text(encoding="utf-8"), name

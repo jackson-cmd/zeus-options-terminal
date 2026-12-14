@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>宙斯期权终端 ZEUS Terminal：本地部署的美股期权交易终端（支持 tastytrade、Alpaca、Public）</title>
-<meta name="description" content="免费、本地部署的美股期权交易终端：实时持仓和希腊值、盈亏与风险、模拟盘、选股、中英双语美股新闻、交易日记，一个应用全搞定。支持 tastytrade、Alpaca、Public，或任何券商导出的 CSV。">
-<meta name="keywords" content="期权交易终端, 美股期权, 期权分析, 期权盈亏计算器, 希腊值, 隐含波动率, 期权风险管理, 模拟盘, 模拟交易, 交易日记, 选股器, 持仓管理, 美股新闻, 本地部署, 开源, tastytrade, Alpaca, Public, options trading terminal">
+<meta name="description" content="免费、本地部署的美股期权交易终端：实时持仓和希腊值、盈亏与风险、模拟盘、回测 2005 年以来的期权策略、选股、中英双语美股新闻、交易日记，一个应用全搞定。支持 tastytrade、Alpaca、Public，或任何券商导出的 CSV。">
+<meta name="keywords" content="期权交易终端, 美股期权, 期权分析, 期权盈亏计算器, 希腊值, 隐含波动率, 期权风险管理, 模拟盘, 模拟交易, 期权回测, 期权策略回测, 期权历史数据, 日终期权链, SPY 期权, QQQ 期权, 交易日记, 选股器, 持仓管理, 美股新闻, 本地部署, 开源, tastytrade, Alpaca, Public, options trading terminal">
 <meta name="theme-color" content="#0d1117">
 <link rel="canonical" href="https://jackson-cmd.github.io/zeus-options-terminal/zh/">
 <link rel="alternate" hreflang="en" href="https://jackson-cmd.github.io/zeus-options-terminal/">
@@ -14,7 +14,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="宙斯期权终端 ZEUS Terminal">
 <meta property="og:title" content="宙斯期权终端：本地部署的美股期权交易终端">
-<meta property="og:description" content="做期权要开十个网页才看得全的东西，一个终端全搞定：持仓和希腊值、风险、模拟盘、选股、新闻和交易日记。支持 tastytrade、Alpaca、Public 或 CSV。">
+<meta property="og:description" content="做期权要开十个网页才看得全的东西，一个终端全搞定：持仓和希腊值、风险、模拟盘、2005 年起的期权回测、选股、新闻和交易日记。支持 tastytrade、Alpaca、Public 或 CSV。">
 <meta property="og:url" content="https://jackson-cmd.github.io/zeus-options-terminal/zh/">
 <meta property="og:image" content="https://jackson-cmd.github.io/zeus-options-terminal/social_zh.png">
 <meta property="og:image:width" content="1280">
@@ -24,7 +24,7 @@
 <meta property="og:locale:alternate" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="宙斯期权终端：本地部署的美股期权交易终端">
-<meta name="twitter:description" content="持仓和希腊值、风险、模拟盘、选股、新闻和交易日记，都在你自己电脑上的一个应用里。">
+<meta name="twitter:description" content="持仓和希腊值、风险、模拟盘、2005 年起的期权回测、选股、新闻和交易日记，都在你自己电脑上的一个应用里。">
 <meta name="twitter:image" content="https://jackson-cmd.github.io/zeus-options-terminal/social_zh.png">
 <link rel="stylesheet" href="../style.css">
 <script type="application/ld+json">
@@ -33,7 +33,7 @@
   "@type": "SoftwareApplication",
   "name": "宙斯期权终端",
   "alternateName": "ZEUS Terminal",
-  "description": "本地部署的全方位美股期权交易终端：实时持仓和希腊值、盈亏与风险、出场纪律、模拟盘、选股、中英双语新闻、财报和 SEC 文件、交易日记。可以连 tastytrade、Alpaca 或 Public，也可以读任何券商导出的 CSV。",
+  "description": "本地部署的全方位美股期权交易终端：实时持仓和希腊值、盈亏与风险、出场纪律、模拟盘、回测 2005 年以来的期权策略（日终期权链每个交易日自动更新）、选股、中英双语新闻、财报和 SEC 文件、交易日记。可以连 tastytrade、Alpaca 或 Public，也可以读任何券商导出的 CSV。",
   "applicationCategory": "FinanceApplication",
   "operatingSystem": "macOS, Linux, Windows",
   "url": "https://jackson-cmd.github.io/zeus-options-terminal/zh/",
@@ -49,6 +49,7 @@
     "盈亏、最大盈亏、盈利概率；风险视图带压力测试和蒙特卡洛",
     "出场提醒、漏挂止盈单提醒、开单前体检",
     "期权和股票都能下的模拟盘",
+    "用 2005 年以来 SPY 和 QQQ 的日终期权链回测期权策略，数据每个交易日自动更新",
     "选股：带支撑阻力的 K 线图墙、TA 评分、热力图、行业轮动",
     "Finviz、华尔街日报、MarketWatch、Benzinga 新闻，中英双语",
     "财报日历、企业事件和 SEC 文件",
@@ -67,6 +68,8 @@
      "acceptedAnswer": {"@type": "Answer", "text": "个人、非商业使用免费（PolyForm Noncommercial 许可证）。它跑在你自己的电脑上，不用订阅，也不用注册账号。"}},
     {"@type": "Question", "name": "一定要有 tastytrade 账户吗？",
      "acceptedAnswer": {"@type": "Answer", "text": "不用。可以连 tastytrade、Alpaca（免费，自带模拟盘）或 Public，也可以上传任何券商导出的交易 CSV。没有券商行情时用免费源：Cboe 期权（约延迟 15 分钟）和 Yahoo Finance 股票。还有一个示例组合，可以先把每个页面试一遍。"}},
+    {"@type": "Question", "name": "期权能回测到多早？",
+     "acceptedAnswer": {"@type": "Answer", "text": "最早到 2005 年。回测页把一个策略放到 SPY 或 QQQ 的每个收盘日上重放，用当天真实的 bid、ask、IV 和希腊值；日终期权链每个交易日收盘后自动抓取更新。仓库里自带 2025 年起的数据，2005 年以来的完整数据可以申请，学术研究我们很乐意帮忙。"}},
     {"@type": "Question", "name": "它会帮我下单吗？",
      "acceptedAnswer": {"@type": "Answer", "text": "不会。它只从券商读取持仓和行情。模拟盘里的交易只是练手，不会发给任何券商。"}},
     {"@type": "Question", "name": "我的数据存在哪里？",
@@ -102,14 +105,14 @@
 <div class="wrap hero">
   <p class="kicker">驾驭希腊值 · RULE THE GREEKS</p>
   <h1>本地部署的美股期权交易终端</h1>
-  <p class="lead">做期权要开十个网页才看得全的东西，一个终端全搞定：实时持仓和希腊值、盈亏与风险、出场提醒、模拟盘、选股、美股新闻、财报和 SEC 文件，还有不说假话的交易日记。它跑在你自己的电脑上，可以连 tastytrade、Alpaca、Public，也可以用任何券商导出的 CSV。</p>
+  <p class="lead">做期权要开十个网页才看得全的东西，一个终端全搞定：实时持仓和希腊值、盈亏与风险、出场提醒、模拟盘、回测 2005 年以来的期权策略、选股、美股新闻、财报和 SEC 文件，还有不说假话的交易日记。它跑在你自己的电脑上，可以连 tastytrade、Alpaca、Public，也可以用任何券商导出的 CSV。</p>
   <div class="cta">
     <a class="btn primary" href="https://github.com/jackson-cmd/zeus-options-terminal">去 GitHub 下载</a>
     <a class="btn" href="#start">快速开始</a>
     <a class="btn" href="https://github.com/jackson-cmd/zeus-options-terminal/blob/main/docs/USER_GUIDE_zh.md">使用手册</a>
   </div>
   <ul class="chips">
-    <li>个人使用免费</li><li>100% 本地运行</li><li>中文 · 双语 · English</li><li>macOS · Linux · Windows</li>
+    <li>个人使用免费</li><li>100% 本地运行</li><li>可回测到 2005 年</li><li>中文 · 双语 · English</li><li>macOS · Linux · Windows</li>
   </ul>
   <div class="shot"><img src="../screenshots/positions_zh.png" width="1440" height="900" alt="宙斯期权终端持仓页：各个期权策略的总盈亏和当日盈亏、盈亏平衡距离、最大盈亏、盈利概率和到期天数"></div>
 </div>
@@ -118,6 +121,7 @@
   <h2>一个终端，全都有</h2>
   <p class="sub">一个做期权的人给自己天天用的工具，用了很久以后开放出来。每个页面都有 ?，讲清楚每个按钮、每个数字是什么、怎么算、怎么用。</p>
   <div class="grid">
+    <div class="card wide"><h3>📈 回测到 2005 年的期权策略</h3><p>把价差、铁鹰、宽跨、日历价差或你自己搭的腿，放到 2005 年以来 SPY 和 QQQ 的每个收盘日上重放，用当天真实的 bid、ask、IV 和希腊值：开仓过滤、止盈止损、滑点和按风险定仓位，结果有回撤、夏普比率、每年盈亏和每一笔交易。日终期权链每个交易日收盘后自动抓取更新。</p></div>
     <div class="card"><h3>⚔️ 持仓和希腊值</h3><p>每条腿按市价实时计算，自动识别策略：垂直价差、铁鹰、日历、对角、备兑和股票。当日和累计盈亏、离盈亏平衡多远、最大盈亏、盈利概率、到期天数。</p></div>
     <div class="card"><h3>⚠ 风险视图</h3><p>大盘涨跌的压力测试、组合希腊值、到期阶梯、Theta 能撑多久，以及整个组合的蒙特卡洛盈亏概率。</p></div>
     <div class="card"><h3>🩺 出场纪律</h3><p>止盈和深亏指示灯、价差没挂平仓单的提醒、开单前四道关体检、流动性扫描和事件风险雷达。</p></div>
@@ -174,6 +178,7 @@ cd zeus-options-terminal
   <h2>常见问题</h2>
   <details open><summary>宙斯期权终端免费吗？</summary><p>个人、非商业使用免费（PolyForm Noncommercial 许可证）。它跑在你自己的电脑上，不用订阅，也不用注册账号。</p></details>
   <details><summary>一定要有 tastytrade 账户吗？</summary><p>不用。可以连 tastytrade、Alpaca（免费，自带模拟盘）或 Public，也可以上传任何券商导出的交易 CSV。没有券商行情时用免费源：Cboe 期权（约延迟 15 分钟）和 Yahoo Finance 股票。还有一个示例组合，可以先把每个页面试一遍。</p></details>
+  <details><summary>期权能回测到多早？</summary><p>最早到 2005 年。回测页把一个策略放到 SPY 或 QQQ 的每个收盘日上重放，用当天真实的 bid、ask、IV 和希腊值；日终期权链每个交易日收盘后自动抓取更新。仓库里自带 2025 年起的数据，2005 年以来的完整数据<a href="https://github.com/jackson-cmd/zeus-options-terminal/blob/main/data/README.md">可以申请</a>，学术研究我们很乐意帮忙。</p></details>
   <details><summary>它会帮我下单吗？</summary><p>不会。它只从券商读取持仓和行情。模拟盘里的交易只是练手，不会发给任何券商。</p></details>
   <details><summary>我的数据存在哪里？</summary><p>只存在你自己的电脑上（~/.zeus-terminal）。密钥、交易和设置都不会离开这台电脑，只在请求你自己接入的券商或服务时发给对方。没有任何遥测。</p></details>
   <details><summary>能在哪些系统上用？</summary><p>macOS、Linux 和 Windows，需要 Python 3.10 或更新。桌面通知只支持 macOS；邮件提醒支持 macOS 和 Linux。</p></details>
