@@ -16,12 +16,18 @@ concurrency:
 
 jobs:
   test:
+    # The check names are required by the "Protect main" ruleset: keep this format.
+    name: test (${{ matrix.os }}, ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Pull requests (and manual runs) test all three systems, and the ruleset requires them to
+        # pass before a merge. A push to main is the tree its pull request already tested, so it
+        # runs Ubuntu only: GitHub's macOS runners often never start, and those cancelled jobs
+        # turned the README's CI badge red although nothing was wrong with the code.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         python-version: ["3.10", "3.12", "3.13"]
         exclude:
           - os: macos-latest
