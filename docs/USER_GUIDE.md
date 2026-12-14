@@ -704,6 +704,8 @@ Click a trade for its legs (entry, current price and P/L per leg), the summary, 
 
 **📈 Backtest** in the top bar replays an options strategy on every SPY or QQQ close in the data, with the real bid, ask, IV and Greeks of each day. **Needs:** the option history in [`data/`](../data/README.md): 2025 on, about 120 MB, which GitHub Actions extends after every close. The full history since 2005 is available on request (see that page). A git checkout already has it and gets new days with `git pull`; with pip or Docker the **⬇ Download** button at the top right fetches it, and **⟳ Sync latest data** fetches only files that changed. Settings → Option chain archive → *Options history folder* points ZEUS at another copy.
 
+![Backtest: a SPY bull put spread since 2008 with statistics, the equity curve and P/L by year](screenshots/backtest_en.png)
+
 1. Pick a built-in strategy: short put, bull put and bear call spreads, iron condor, iron butterfly, short strangle, bull call and bear put spreads, long straddle and strangle, call calendar, weekly put spread. Or change any leg or rule, which makes it your own; **Save as my strategy** keeps it in the list.
 2. **Legs.** Each leg is buy or sell, call or put, a quantity and a strike rule: a delta (0.30), a percent from the stock price, at the money, dollars or percent away from an earlier leg, or the same strike as an earlier leg. A leg with its own DTE makes calendars and diagonals. **Days to exp.** picks the expiration nearest the target inside min–max.
 3. **Entry rules.** Open daily whenever there is room, weekly on a weekday, or monthly; at most *n* positions at once; optional filters on the price against its moving average, the ATM IV, the IV rank over the past year, and the return over the past days.

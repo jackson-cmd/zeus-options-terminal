@@ -11,7 +11,7 @@ Live positions & Greeks · P/L and risk · exit discipline · paper trading with
 
 [![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jackson-cmd/zeus-options-terminal)](https://github.com/jackson-cmd/zeus-options-terminal/releases) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab) ![Self-hosted](https://img.shields.io/badge/self--hosted-100%25%20local-2ea043) ![Languages](https://img.shields.io/badge/UI-中文%20%7C%20双语%20%7C%20English-e3b341) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)
 
-<img src="docs/assets/demo_en.gif" alt="A 14-second tour of ZEUS Terminal: the positions board, a strategy's P/L grid, the risk view, the K-line chart wall, the news digest and the trade journal" width="100%">
+<img src="docs/assets/demo_en.gif" alt="A 17-second tour of ZEUS Terminal: the positions board, a strategy's P/L grid, the risk view, a SPY bull put spread backtested since 2008, the K-line chart wall, the news digest and the trade journal" width="100%">
 
 <sub>The trades in the tour are made up; quotes, news and charts are real data from the day it was recorded.</sub>
 
@@ -245,6 +245,7 @@ It works the other way round too: ZEUS is an MCP server. Point Claude Code, Clau
 <sub>Made-up demo trades in free (manual) mode; quotes, news and filings are live public data.</sub>
 
 <table>
+<tr><td colspan="2"><img src="docs/screenshots/backtest_en.png" alt="Backtest"><br><sub><b>📈 Backtest</b> — a strategy replayed on every SPY / QQQ close since 2005 with that day's real bid, ask, IV and Greeks: statistics, equity curve with drawdown, P/L by year and every trade</sub></td></tr>
 <tr><td width="50%"><img src="docs/screenshots/positions_en.png" alt="Positions"><br><sub><b>Positions</b> — live P/L, breakeven distance, max profit / loss, chance of profit, progress</sub></td>
 <td width="50%"><img src="docs/screenshots/detail_en.png" alt="Strategy detail"><br><sub><b>Strategy detail</b> — P/L table across prices and dates, Greeks</sub></td></tr>
 <tr><td width="50%"><img src="docs/screenshots/risk_en.png" alt="Risk analysis"><br><sub><b>Risk analysis</b> — stress test, VaR / CVaR, beta-weighted Greeks for the whole book</sub></td>

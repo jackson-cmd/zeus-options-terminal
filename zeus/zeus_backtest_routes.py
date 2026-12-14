@@ -101,8 +101,8 @@ PAGE_HTML = r"""<!DOCTYPE html>
   * { box-sizing: border-box; }
   body { margin: 0; background: #0d1117; color: #c9d1d9; font: 13px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
   a { color: #58a6ff; }
-  .wrap { display: grid; grid-template-columns: 400px 1fr; gap: 14px; padding: 14px; align-items: start; }
-  @media (max-width: 980px) { .wrap { grid-template-columns: 1fr; } }
+  .wrap { display: grid; grid-template-columns: 480px minmax(0, 1fr); gap: 14px; padding: 14px; align-items: start; }
+  @media (max-width: 1100px) { .wrap { grid-template-columns: 1fr; } }
   .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 14px; }
   .card + .card { margin-top: 12px; }
   h1 { font-size: 17px; margin: 0; }
@@ -111,7 +111,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
   .row label { color: #8b949e; font-size: 12px; min-width: 64px; }
   input, select, button { background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px; padding: 4px 6px; font: inherit; }
-  input[type=number] { width: 72px; }
+  input[type=number] { width: 64px; }
   input[type=date] { width: 132px; }
   button { cursor: pointer; }
   button:hover { border-color: #58a6ff; }
@@ -121,9 +121,10 @@ PAGE_HTML = r"""<!DOCTYPE html>
   th, td { padding: 4px 6px; border-bottom: 1px solid #21262d; text-align: right; white-space: nowrap; }
   th { color: #8b949e; font-weight: 600; font-size: 12px; }
   td.l, th.l { text-align: left; }
-  .legs td { text-align: left; padding: 3px 2px; }
-  .legs select, .legs input { padding: 2px 4px; }
-  .legs input[type=number] { width: 58px; }
+  .legs td { text-align: left; padding: 3px 1px; }
+  .legs select { padding: 2px; }
+  .legs input { padding: 2px 4px; }
+  .legs input[type=number] { width: 52px; }
   .pos { color: #3fb950; } .neg { color: #f85149; }
   .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; }
   .stat { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px 10px; }
@@ -272,7 +273,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     tr.innerHTML =
       '<td><select class="side"><option value="sell">' + zt('卖', 'Sell') + '</option><option value="buy">' + zt('买', 'Buy') + '</option></select></td>' +
       '<td><select class="right"><option value="P">Put</option><option value="C">Call</option></select></td>' +
-      '<td><input class="qty" type="number" min="1" style="width:40px"></td>' +
+      '<td><input class="qty" type="number" min="1" style="width:36px"></td>' +
       '<td><select class="by">' + RULES.map(([v, t]) => '<option value="' + v + '">' + t + '</option>').join('') + '</select></td>' +
       '<td><input class="val" type="number" step="0.01"></td>' +
       '<td><select class="from"></select></td>' +
