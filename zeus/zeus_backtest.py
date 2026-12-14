@@ -45,6 +45,7 @@ import copy
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -59,6 +60,8 @@ import numpy as np
 import pandas as pd
 import pyarrow.dataset as pads
 import pyarrow.parquet as pq
+
+_log = logging.getLogger("zeus.backtest")
 
 try:
     import zeus_config as hc
@@ -245,8 +248,12 @@ def download_async(tickers=TICKERS, years=None) -> dict:
         try:
             res = download(tickers, years, progress=lambda p: _DL.update(p))
             _DL.update(result=res)
-        except Exception as e:                       # noqa: BLE001 — shown on the page
-            _DL.update(error=f"{type(e).__name__}: {e}")
+        except BacktestError as e:
+            _DL.update(error=str(e))
+        except Exception as e:                       # noqa: BLE001 — the page gets the kind, the log the details
+            _log.warning("option history download failed", exc_info=True)
+            code = getattr(e, "code", None)
+            _DL.update(error=type(e).__name__ + (f" {code}" if isinstance(code, int) else "") + " (details in the ZEUS log)")
         finally:
             _DL.update(running=False, finished=time.time())
     threading.Thread(target=work, name="zeus-options-history-download", daemon=True).start()
@@ -838,7 +845,8 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
                 try:
                     can = bool(signal(ctx))
                 except Exception as e:                    # noqa: BLE001
-                    raise BacktestError(f"signal() failed on {dday}: {type(e).__name__}: {e}")
+                    _log.warning("signal() failed on %s", dday, exc_info=True)
+                    raise BacktestError(f"signal() failed on {dday}: {type(e).__name__} (details in the ZEUS log)") from None
             if can:
                 pos = _open(Y, lo, hi, day, S, s, skipped)
                 if pos:

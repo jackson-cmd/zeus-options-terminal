@@ -160,6 +160,12 @@ def test_entry_rules_and_sizing(data):
     sig = bt.run(base, signal=lambda ctx: ctx["date"].month == 3 and len(ctx["history"]) > 20)
     assert sig["trades"] and all(t["opened"][5:7] == "03" for t in sig["trades"])
 
+    def boom(ctx):
+        raise ValueError("/home/someone/secret.txt")
+    with pytest.raises(bt.BacktestError) as err:
+        bt.run(base, signal=boom)
+    assert "ValueError" in str(err.value) and "secret" not in str(err.value), "details go to the log, not the reply"
+
 
 def test_saved_strategies(data):
     spec = bt.normalize_spec({"preset": "short_strangle"})
