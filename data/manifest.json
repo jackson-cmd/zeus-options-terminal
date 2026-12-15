@@ -1,6 +1,6 @@
 {
- "updated": "2026-12-14T21:13:41Z",
- "last_day": "2026-12-14",
+ "updated": "2026-12-15T15:30:29Z",
+ "last_day": "2026-12-15",
  "files": {
   "QQQ_2025.parquet": {
    "bytes": 28500751,
@@ -15,6 +15,13 @@
    "rows": 9071,
    "first": "2026-12-14",
    "last": "2026-12-14"
+  },
+  "QQQ_2026-12-15.parquet": {
+   "bytes": 327947,
+   "sha256": "ac2f57dd14d8a3e64da22847bb8ade81ab26f9d884cae0df530ffbe35d6ab7e0",
+   "rows": 8781,
+   "first": "2026-12-15",
+   "last": "2026-12-15"
   },
   "QQQ_2026.parquet": {
    "bytes": 29342971,
@@ -36,6 +43,13 @@
    "rows": 9997,
    "first": "2026-12-14",
    "last": "2026-12-14"
+  },
+  "SPY_2026-12-15.parquet": {
+   "bytes": 367614,
+   "sha256": "f4b0d8a961c7c56ac780f9e31116db32991c7d83f4e4084f5e6fcab2b1ffa136",
+   "rows": 9736,
+   "first": "2026-12-15",
+   "last": "2026-12-15"
   },
   "SPY_2026.parquet": {
    "bytes": 32306739,
