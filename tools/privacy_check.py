@@ -138,6 +138,8 @@ def check(files: list[tuple[str, str]], staged: bool) -> list[str]:
                 # the MCP Registry names the server io.github.<handle>/<repo>, and Glama's claim file
                 # lists the maintainers' GitHub handles: both are public by design
                 seen = seen.replace(f"io.github.{value}/", "")
+                # Glama's listing of the server, and its score badge, sit at glama.ai/mcp/servers/<handle>/<repo>
+                seen = seen.replace(f"glama.ai/mcp/servers/{value}/", "")
                 if path == "glama.json":
                     seen = re.sub(r'"maintainers"\s*:\s*\[[^\]]*\]', "", seen)
             if value and value in seen:

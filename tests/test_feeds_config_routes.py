@@ -166,7 +166,9 @@ def test_privacy_check_allows_handle_only_in_github_urls(tmp_path, monkeypatch):
                                     "![Release](https://img.shields.io/github/v/release/octo-cat/zeus)\n"
                                     "docker run ghcr.io/octo-cat/zeus:latest\n"
                                     "<img src=\"https://raw.githubusercontent.com/octo-cat/zeus/main/a.png\">\n"
-                                    "<!-- mcp-name: io.github.octo-cat/zeus -->")
+                                    "<!-- mcp-name: io.github.octo-cat/zeus -->\n"
+                                    "[![zeus MCP server](https://glama.ai/mcp/servers/octo-cat/zeus/badges/score.svg)]"
+                                    "(https://glama.ai/mcp/servers/octo-cat/zeus)")
     (tmp_path / "glama.json").write_text('{"maintainers": ["octo-cat"]}')       # Glama's claim file
     (tmp_path / "bad.md").write_text("written by octo-cat")
     (tmp_path / "other.json").write_text('{"maintainers": ["octo-cat"]}')       # only glama.json may list it

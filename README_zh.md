@@ -8,7 +8,7 @@
 
 [🌐 网站](https://jackson-cmd.github.io/zeus-options-terminal/zh/) · [📖 完整介绍](docs/TOUR_zh.md) · [使用手册](docs/USER_GUIDE_zh.md) · [全部功能](docs/FEATURES_zh.md) · [English → README.md](README.md) · [更新记录](CHANGELOG_zh.md)
 
-[![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![本地部署](https://img.shields.io/badge/100%25-本地部署-2ea043) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)
+[![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![本地部署](https://img.shields.io/badge/100%25-本地部署-2ea043) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b) [![zeus-options-terminal MCP server](https://glama.ai/mcp/servers/jackson-cmd/zeus-options-terminal/badges/score.svg)](https://glama.ai/mcp/servers/jackson-cmd/zeus-options-terminal)
 
 <img src="docs/assets/demo_zh.gif" alt="宙斯期权终端 17 秒演示：持仓总览、策略盈亏表、风险视图、2008 年以来 SPY 牛市看跌价差的回测、K 线图墙、新闻和交易日记" width="100%">
 
