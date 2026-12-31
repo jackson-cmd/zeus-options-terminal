@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Options: Learn Only Three Things (spreads, selling puts, selling calls)</title>
+<meta name="description" content="A short book for people who have never touched an option. Learn only three things: spreads, selling puts and selling calls. 15 chapters, each opening with a one-page comic. Read it online or download the free PDF.">
+<meta name="author" content="ZEUS Options Terminal">
+<meta name="theme-color" content="#0d1117">
+<link rel="canonical" href="https://jackson-cmd.github.io/zeus-options-terminal/book/">
+<link rel="alternate" hreflang="en" href="https://jackson-cmd.github.io/zeus-options-terminal/book/">
+<link rel="alternate" hreflang="zh-Hans" href="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/">
+<link rel="alternate" hreflang="x-default" href="https://jackson-cmd.github.io/zeus-options-terminal/book/">
+<meta property="og:type" content="book">
+<meta property="og:site_name" content="ZEUS Terminal">
+<meta property="og:title" content="Options: Learn Only Three Things (spreads, selling puts, selling calls)">
+<meta property="og:description" content="A short book for people who have never touched an option. Learn only three things: spreads, selling puts and selling calls. 15 chapters, each opening with a one-page comic. Read it online or download the free PDF.">
+<meta property="og:url" content="https://jackson-cmd.github.io/zeus-options-terminal/book/">
+<meta property="og:image" content="https://jackson-cmd.github.io/zeus-options-terminal/book/card.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The character stands beside an open toolbox that holds only three tools: spread, sell put, sell call.">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Options: Learn Only Three Things (spreads, selling puts, selling calls)">
+<meta name="twitter:description" content="A short book for people who have never touched an option. Learn only three things: spreads, selling puts and selling calls. 15 chapters, each opening with a one-page comic. Read it online or download the free PDF.">
+<meta name="twitter:image" content="https://jackson-cmd.github.io/zeus-options-terminal/book/card.png">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="book.css">
+<link rel="icon" href="../icons/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="../icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../icons/apple-touch-icon.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "Book",
+  "name": "Options: Learn Only Three Things",
+  "alternateName": "期权只学三样",
+  "description": "A short book for people who have never touched an option. Learn only three things: spreads, selling puts and selling calls. 15 chapters, each opening with a one-page comic. Read it online or download the free PDF.",
+  "author": {
+    "@type": "Organization",
+    "name": "ZEUS Options Terminal",
+    "url": "https://jackson-cmd.github.io/zeus-options-terminal/"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "ZEUS Options Terminal",
+    "url": "https://jackson-cmd.github.io/zeus-options-terminal/"
+  },
+  "copyrightHolder": {
+    "@type": "Organization",
+    "name": "ZEUS Options Terminal",
+    "url": "https://jackson-cmd.github.io/zeus-options-terminal/"
+  },
+  "copyrightYear": 2026,
+  "datePublished": "2026-12-31",
+  "inLanguage": "en",
+  "url": "https://jackson-cmd.github.io/zeus-options-terminal/book/",
+  "image": "https://jackson-cmd.github.io/zeus-options-terminal/book/card.png",
+  "bookFormat": "https://schema.org/EBook",
+  "numberOfPages": 69,
+  "isAccessibleForFree": true,
+  "encoding": {
+    "@type": "MediaObject",
+    "encodingFormat": "application/pdf",
+    "contentUrl": "https://jackson-cmd.github.io/zeus-options-terminal/book/options-learn-only-three-things.pdf"
+  }
+}
+</script>
+<script>document.documentElement.className = "js";</script>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="../">⚡ ZEUS Terminal<span>宙斯期权终端</span></a>
+  <nav class="links" aria-label="Sections">
+    <a href="../#features">Features</a>
+    <a href="../#brokers">Brokers</a>
+    <a href="../#screenshots">Screenshots</a>
+    <a href="../#start">Quick start</a>
+    <a href="../#faq">FAQ</a>
+    <a class="book" href="./" aria-current="page">Book</a>
+    <a class="lang" href="../zh/book/" hreflang="zh-Hans" lang="zh">中文</a>
+    <a class="gh" href="https://github.com/jackson-cmd/zeus-options-terminal">GitHub</a>
+  </nav>
+</div></header>
+
+<div class="book" data-book="Options: Learn Only Three Things" data-sep=" | " data-resume="Continue: ">
+  <aside class="toc" aria-label="Contents">
+    <details id="tocbox" open>
+      <summary data-more="Show" data-less="Hide">Contents<span id="tocnow"></span></summary>
+      <a class="home" href="#cover"><span class="n"></span><span>Cover</span></a>
+<a href="#preface"><span class="n"></span><span>Preface</span></a>
+<p class="part">Part I · Five things to get straight first</p>
+<a href="#ch1"><span class="n">1</span><span>An option is a contract with a date</span></a>
+<a href="#ch2"><span class="n">2</span><span>Who is on the other side</span></a>
+<a href="#ch3"><span class="n">3</span><span>The price hides a probability</span></a>
+<a href="#ch4"><span class="n">4</span><span>Time is the enemy, and a friend</span></a>
+<a href="#ch5"><span class="n">5</span><span>Do not go all in</span></a>
+<p class="part">Part II · Learn only three things</p>
+<a href="#ch6"><span class="n">6</span><span>Four moves, and only three things to learn</span></a>
+<a href="#ch7"><span class="n">7</span><span>Selling a put: get paid, and wait to buy cheaper</span></a>
+<a href="#ch8"><span class="n">8</span><span>Selling a call: renting out the stock I hold</span></a>
+<a href="#ch9"><span class="n">9</span><span>Spreads: cap the worst case first</span></a>
+<a href="#ch10"><span class="n">10</span><span>Putting the three together</span></a>
+<p class="part">Part III · From order to close</p>
+<a href="#ch11"><span class="n">11</span><span>Five questions before opening</span></a>
+<a href="#ch12"><span class="n">12</span><span>Getting filled</span></a>
+<a href="#ch13"><span class="n">13</span><span>Taking profit</span></a>
+<a href="#ch14"><span class="n">14</span><span>Stops and watching</span></a>
+<p class="part">Part IV · The journal</p>
+<a href="#ch15"><span class="n">15</span><span>The mistakes I made most</span></a>
+<a href="#last"><span class="n"></span><span>Last words</span></a>
+<p class="part">Appendix</p>
+<a href="#a1"><span class="n">A</span><span>One-page cheat sheet</span></a>
+<a href="#a2"><span class="n">B</span><span>Journal template</span></a>
+<a href="#a3"><span class="n">C</span><span>Glossary</span></a>
+<a href="#a4"><span class="n">D</span><span>Where the numbers come from</span></a>
+<a href="#a5"><span class="n">E</span><span>The tool I built</span></a>
+    </details>
+  </aside>
+
+  <main class="paper">
+<article id="cover" class="cover" data-title="Cover">
+  <h1>Options: Learn Only Three Things</h1>
+  <p class="sub">Spreads, selling puts, selling calls</p>
+  <p class="who">For people who have never touched an option.</p>
+  <p class="by">By ZEUS Options Terminal</p>
+  <img src="img/cover.webp" width="1000" height="392" alt="The character stands beside an open toolbox that holds only three tools: spread, sell put, sell call.">
+  <p class="acts">
+    <a id="resume" href="#preface" hidden>Continue: </a>
+    <a class="go" href="#preface">Start reading</a>
+    <a href="options-learn-only-three-things.pdf">Download PDF (69 pages)</a>
+  </p>
+  <p class="note">15 chapters. Each opens with a one-page comic and ends with a few lines to remember. Pick a chapter on the left, or turn chapters with the left and right arrow keys.</p>
+  <p class="note">These are personal notes, not investment advice.</p>
+  <p class="note">© 2026 ZEUS Options Terminal. All rights reserved. Do not repost without the author&#x27;s permission.</p>
+</article>
+
+<article id="preface" data-title="Preface"><h1>Preface</h1>
+<p>I have placed thousands and thousands of orders.</p>
+<p>I have traded small caps and meme stocks. A meme stock is a stock that a crowd on the internet piles into and pushes up. I have traded small caps that jumped one day and lost 70% the next. I have traded ones that just kept going up. I tried all kinds of strategies and all kinds of combinations.</p>
+<p>At first I loved placing orders. I placed many every day and kept playing. It was like poker. It was just fun.</p>
+<p>Later I started a journal. I wrote down every trade: why I opened it, how I felt, how I closed it, what I got wrong. Then I slowly read books, watched videos, and watched how people on Wall Street do it. I fell into a lot of holes along the way.</p>
+<p>This book is what was left after all those holes. It is short because not much was left.</p>
+<h2>Why I wrote this book</h2>
+<p>Almost every service sold to you cannot make you money. It only wants to make money from you. When someone tries to sell you a strategy, you are their alpha. Alpha is trader slang for the money made above what the market gives.</p>
+<p>Nobody will tell you a strategy that really makes money. They will use it quietly and keep the money. Research reports are useless too.</p>
+<p>I am the same. This book does not teach a money-making strategy. If I have a strategy that works, I will not share it. The more people know it, the less it is my alpha. And I do not want to talk about the ones I think are useless.</p>
+<p>So what do I write? The holes I fell into. One hole in options can take money you really needed, all at once. This book only wants you to fall into fewer of them.</p>
+<p>This book does not go into much detail. It is more about the ideas and the mindset. There are already many books on options, and I tried not to repeat what they cover. If something here does not click, go read a book on that one topic.</p>
+<h2>The market is charming, and dangerous</h2>
+<p>The market is a place where you can see yourself clearly. Once you see, you can fix yourself bit by bit.</p>
+<p>Its feedback is fast. In life, a bad decision often takes years to show. In the market, you know soon. That is why it is addictive.</p>
+<h2>The three kinds of money in options</h2>
+<p>As a retail trader, there are only three kinds of money you can make with options.</p>
+<p>If you want to make big money, bet on direction. Get it right and one trade can pay several times over. But you are right less often, so the win rate is low.</p>
+<p>If you want something steadier, with a higher win rate, make money from time or from volatility.</p>
+<p>Money from time: an option gets a little cheaper every day. That little bit is what the seller collects.</p>
+<p>Money from volatility: volatility is the market’s guess of how much the stock will swing next. When people are scared, options sell for a lot. When the market calms down, they get cheap. Whoever sold while they were expensive keeps the difference.</p>
+<p>These two pay a little each time, and once in a while they lose a lot.</p>
+<p>Those are the three directions in options, and each has a Greek letter: direction is delta, time is theta, volatility is vega. Your broker’s app lists all three next to every option.</p>
+<p>The three things in this book split the same way. Spreads bet on direction. Selling puts and selling calls make money from time and volatility.</p>
+<h2>The logic of the book</h2>
+<ol><li>An option is a contract with a date on it. You pay a little for the right to buy or sell at an agreed price before it expires.</li><li>The price of the contract has the market’s probability built in, and that probability is accurate.</li><li>The other side is Wall Street. A retail trader loses to it on information, speed and cost. Do not try to beat it.</li><li>So when I do not know something the market does not, opening a trade means losing money at the odds.</li><li>The biggest weakness of options is time. When the date comes the contract is void, and it may be worth nothing.</li><li>There are dozens of option strategies. I keep three: spreads, selling puts, selling calls. With these three I know the worst loss before I order, and the cash or the shares are already set aside.</li><li>Bet a small piece each time. With options you can win many times, and one loss wipes you out.</li><li>When I cannot predict, I hold the index and do nothing.</li></ol>
+<h2>How to read it</h2>
+<p>Each chapter opens with a one-page comic that tells the chapter through something from everyday life. Figures and examples follow. A box at the end lists the few lines to remember.</p>
+<p>If you are in a hurry, read only the comics and the boxes. You will still get through the book.</p>
+<p>I use the words your broker’s app uses. Each one is explained the first time it appears, and there is a glossary at the back.</p>
+<p>These are my notes, not investment advice. I have lost money using the methods in this book too.</p>
+<nav class="pn"><a class="prev" href="#cover"><small>Previous</small>Cover</a><a class="next" href="#ch1"><small>Next</small>Chapter 1: An option is a contract with a date</a></nav></article>
+
+<article id="ch1" data-title="Chapter 1: An option is a contract with a date"><p class="chno">Chapter 1</p><h1>An option is a contract with a date</h1>
+<p class="lead">An option is a piece of paper. You pay a little money for the right to buy at an agreed price before a certain day.</p>
+<figure class="comic"><img src="img/ch01.webp" width="1000" height="836" alt="Four-panel comic: I like a $100k house and pay a $3k deposit for the right to buy it at $100k within three months. It rises to $120k and my paper is worth $20k; if it does not rise, I lose the deposit."></figure>
+<h2>In the stock market this paper is called a call</h2>
+<p>Swap the house for a stock and the story stays the same, word for word. This paper is a call. It has four parts, and each one matches a part of the house deal.</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>The house deal</th><th>In options</th><th>Example</th></tr></thead><tbody><tr><td>Which house</td><td>Underlying</td><td>A stock, now at 100</td></tr><tr><td>The agreed price, $100k</td><td>Strike</td><td>100</td></tr><tr><td>Within three months</td><td>Expiration</td><td>The Friday three months from now</td></tr><tr><td>The $3k deposit</td><td>Premium</td><td>3.00</td></tr></tbody></table></div>
+<p>Two details. One option covers 100 shares, and the quote is per share. So a call quoted at 3.00 costs $300.</p>
+<p>Before expiration, the paper itself can be sold at any time. Most people never actually buy the stock at 100. They wait for the paper to go up in price and sell the paper.</p>
+<h2>The other kind of paper is called a put</h2>
+<figure class="comic"><img src="img/ch01b.webp" width="1000" height="338" alt="Three-panel comic: I insure my car. After an accident the insurer pays; after a quiet year the premium is gone."></figure>
+<p>Car insurance is also a piece of paper. You pay the premium. If something happens, the insurer pays the agreed amount.</p>
+<p>In the stock market this paper is a put. Say I own a stock at 100 and I am afraid it will drop hard. I pay 1.50, which is $150 per contract, for a put with a strike of 95. For one month, however far it falls, I can sell at 95. If it does not fall, the $150 is gone, like an insurance premium.</p>
+<h2>It does two jobs</h2>
+<p>The first is betting on direction. If I think a stock will go up, I buy a call. If I think it will go down, I buy a put. It costs much less than buying the stock. If I am right I make a lot. If I am wrong, the most I lose is what I paid.</p>
+<p>The second is insurance. I own the stock, I fear a drop, I buy a put.</p>
+<p>Both jobs use the same paper. The only difference is whether I have something to protect or just want to bet on a direction.</p>
+<h2>How it differs from a stock</h2>
+<p>A stock can be held forever. An option has an expiration date. On that day, any right that was not used is void.</p>
+<p>That is the last panel of the comic: the house price did not go up, and the deposit is not refunded. This gets a whole chapter later.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>An option is a contract: pay a premium for the right to buy (a call) or sell (a put) at the strike before expiration.</li><li>One contract covers 100 shares. A quote of 3.00 means $300.</li><li>Two uses: bet on direction, or insure a stock you own.</li><li>It has an expiration date. Unused, it is void.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#preface"><small>Previous</small>Preface</a><a class="next" href="#ch2"><small>Next</small>Chapter 2: Who is on the other side</a></nav></article>
+
+<article id="ch2" data-title="Chapter 2: Who is on the other side"><p class="chno">Chapter 2</p><h1>Who is on the other side</h1>
+<p class="lead">Every option I buy, someone sells to me. Most of the time that someone is a market maker.</p>
+<figure class="comic"><img src="img/ch02.webp" width="1000" height="836" alt="Four-panel comic: an airport exchange counter buys euros at 1.10 and sells at 1.20, so changing 100 euros and changing them back loses $10. In options this counter is the market maker."></figure>
+<h2>Four kinds of players</h2>
+<figure class="chart"><img src="img/market.svg" width="352" height="139" loading="lazy" alt="From order to trade, an option passes through these parties."><figcaption><b>Figure 2.1</b> From order to trade, an option passes through these parties.</figcaption></figure>
+<p>The <strong>exchange</strong> is a venue. It matches people who want to buy with people who want to sell.</p>
+<p>The <strong>clearing house</strong> in the US is the OCC. After every option trade it stands between buyer and seller as the guarantor. So I do not have to worry that the other side will not pay.</p>
+<p>The <strong>market maker</strong> is the counter at the airport. It posts a buy price and a sell price at the same time and trades with anyone. It does not bet on up or down. It earns the difference between the two prices.</p>
+<p>The rest are funds, companies, and retail traders like me. Some come to bet on direction. Some come to insure the stock they hold.</p>
+<h2>The numbers on the screen</h2>
+<p>Open any broker’s app and these numbers sit next to every option.</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>On the screen</th><th>What it means</th></tr></thead><tbody><tr><td>Bid</td><td>The highest price someone will pay right now. If I sell, this is what I get at once.</td></tr><tr><td>Ask</td><td>The lowest price someone will sell at right now. If I buy, this is what I pay at once.</td></tr><tr><td>Mid</td><td>The average of the bid and the ask.</td></tr><tr><td>Last</td><td>The price of the last trade. It may be hours old. Do not treat it as the current price.</td></tr><tr><td>Volume</td><td>How many contracts traded today.</td></tr><tr><td>Open interest</td><td>How many contracts are still open in the market.</td></tr></tbody></table></div>
+<p>The difference between the bid and the ask is the counter’s profit. It is also what I pay for going in and coming out. Brokers call it the bid-ask spread. This book calls it the gap, so that it does not get mixed up with the spreads in Part II. Options with tiny volume and open interest are barely traded, so the gap is wide. Chapter 12 is all about how to deal with it.</p>
+<h2>This is a zero-sum place</h2>
+<p>Companies earn money, so over the long run all shareholders together come out ahead. Options create no money. On one contract, every dollar I make is a dollar the other side loses. Take out the gap and the fees, and everyone together loses.</p>
+<p>So there are only two ways to make money here. One: I know something the other side does not. Two: I am not here to make money at all. I am here to buy insurance, and I am willing to pay for it.</p>
+<p>When neither is true, I am the person changing money back and forth at the airport counter.</p>
+<h2>Retail should not try to beat Wall Street</h2>
+<p>The market makers and institutions on the other side do this as a full-time job. Against them I am behind in four places.</p>
+<ul><li><strong>Information.</strong> They have people and machines watching every company. By the time I read it in the news, the price has already moved.</li><li><strong>Speed.</strong> Their machines change quotes dozens of times in a blink. Tapping my phone takes me seconds.</li><li><strong>Orders.</strong> A market maker sees how many orders are lined up on both sides. I see one bid and one ask on my screen.</li><li><strong>Cost.</strong> They earn the gap. I pay it.</li></ul>
+<p>So guessing tomorrow’s move, racing for news and short-term trading are what they do best. I do not compete there.</p>
+<p>Other people’s “big orders” can be seen online, and they look like inside information. But they are public. Everyone sees them at the same time. And I cannot tell whether that order is a bet on direction or insurance on stock they hold. I followed them many times. The result is in the next chapter.</p>
+<p>Retail has two things the institutions do not.</p>
+<ul><li><strong>I can do nothing.</strong> A fund manager has to show results every quarter and cannot sit and wait. I can wait a month and place one trade only when I really believe in it.</li><li><strong>I am small.</strong> My order is a few contracts. Going in or out, I do not move the price. An institution that wants tens of thousands of contracts needs days to get in.</li></ul>
+<p>Everything later in this book goes around Wall Street. Most of the money sits in an index and earns with all the companies together, with no need to beat anyone. Options are used only when I have my own reason, and with enough time. Orders are limit orders only, and only where the gap is narrow, so I give up less on cost.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>The other side is usually a market maker. It does not bet on direction. It earns the gap between the bid and the ask.</li><li>The clearing house guarantees the contract. No need to worry about the other side not paying.</li><li>I can only buy at the ask and sell at the bid. The gap is my cost.</li><li>Options are zero-sum. If I do not know more than others and I am not buying insurance, I should not be in.</li><li>Retail cannot match Wall Street on information, speed or cost. Do not try to beat it. What retail can do is trade less, wait more, and pay less gap.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch1"><small>Previous</small>Chapter 1: An option is a contract with a date</a><a class="next" href="#ch3"><small>Next</small>Chapter 3: The price hides a probability</a></nav></article>
+
+<article id="ch3" data-title="Chapter 3: The price hides a probability"><p class="chno">Chapter 3</p><h1>The price hides a probability</h1>
+<p class="lead">An option’s price is a weather forecast from the market. I checked it. It is accurate.</p>
+<figure class="comic"><img src="img/ch03.webp" width="1000" height="836" alt="Four-panel comic: the forecast says 30% rain and it rains, yet the forecast was right. An option price is the same kind of forecast: over 21 years of SPY, a 30% forecast came true 29% of the time."></figure>
+<h2>How a price turns into a probability</h2>
+<p>A stock is at 100 now. Where will it be in 35 days? Nobody knows. But the market has an estimate for every outcome. Drawn out, it is the curve in Figure 3.1.</p>
+<figure class="chart"><img src="img/prob.svg" width="279" height="172" loading="lazy" alt="The stock is at 100 now. The market puts the chance of it being below 95 in 35 days at about 29%."><figcaption><b>Figure 3.1</b> The stock is at 100 now. The market puts the chance of it being below 95 in 35 days at about 29%.</figcaption></figure>
+<p>The put with a strike of 95 sells for 1.50. That price comes from this chance of roughly 30%. The more likely the outcome, the more the paper costs.</p>
+<p>In the broker’s app, every option has a number called delta. A beginner can read it roughly as “the chance this option is still worth something at expiration”. A delta of 0.30 means about 30%. Many apps also show a probability of profit directly, POP for short.</p>
+<p>An option that is still worth something at expiration is in the money (ITM): a call whose strike is below the stock price, or a put whose strike is above it. The opposite is out of the money (OTM), and it expires void.</p>
+<h2>Is it accurate</h2>
+<p>I checked it against 21 years of SPY option data. The result is in Figure 3.2.</p>
+<figure class="chart"><img src="img/calib.svg" width="219" height="202" loading="lazy" alt="SPY over 21 years: the delta when the option was opened, against the share that ended in the money. The black line is calls and puts together."><figcaption><b>Figure 3.2</b> SPY over 21 years: the delta when the option was opened, against the share that ended in the money. The black line is calls and puts together.</figcaption></figure>
+<p>The higher the delta at the open, the higher the share that ended in the money, in perfect order. For calls and puts together, 29% of the 0.30-delta options ended in the money, 40% of the 0.40 ones, and 50% of the 0.50 ones.</p>
+<p>Taken separately, puts ended in the money a bit less often than delta said, and calls a bit more. The index mostly rose over these 21 years, and people are willing to pay extra for protection against a fall.</p>
+<h2>What accurate means</h2>
+<p>Take trades with a 39% probability of profit. Make a hundred of them and about 39 win. The 61 that lose are not bad luck. The price was set that way.</p>
+<p>My own trades show exactly this. A win made me about one and a half times what a loss cost me. In round numbers, a win makes 150, a loss costs 100, and the win rate is 36%:</p>
+<p class="formula">0.36 × 150 − 0.64 × 100 = −10</p>
+<p>That is an average loss of 10 per trade. At these odds the win rate has to reach 40% to break even. I was a few points short. It does not look like much, but over many trades it adds up to a lot of money.</p>
+<h2>When the odds are on my side</h2>
+<p>When I know something the market does not. My journal has the evidence.</p>
+<figure class="chart"><img src="img/conf.svg" width="339" height="174" loading="lazy" alt="The confidence I wrote in my journal for each trade. Left: the win rate. Right: whether the group made or lost money overall. The length of a bar shows relative size."><figcaption><b>Figure 3.3</b> The confidence I wrote in my journal for each trade. Left: the win rate. Right: whether the group made or lost money overall. The length of a bar shows relative size.</figcaption></figure>
+<p>Figure 3.3 shows the result. The high- and medium-confidence trades won about half the time and made money overall. The low-confidence trades and the pure gambles won only about one time in five and lost money overall, more than the first two groups made.</p>
+<p>Where the signal came from mattered too. Trades where I read the chart myself and reached my own conclusion had a 52% win rate and made money overall. Trades where I saw someone’s big order online and followed it had a 34% win rate and lost money overall. One trade can have more than one source, so the two groups overlap.</p>
+<p>The win rate on the copied trades was 34%, about the same as the probability of profit the app gave those trades. Someone else’s trade has none of my own information in it, so the result is just the probability.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>An option’s price contains the probability the market has worked out. Delta can be read roughly as a probability.</li><li>That probability is accurate: over 21 years of SPY, 29% of the 0.30-delta options ended in the money.</li><li>Without a reason of my own, the result is the probability itself, minus costs.</li><li>Only open a trade I really believe in.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch2"><small>Previous</small>Chapter 2: Who is on the other side</a><a class="next" href="#ch4"><small>Next</small>Chapter 4: Time is the enemy, and a friend</a></nav></article>
+
+<article id="ch4" data-title="Chapter 4: Time is the enemy, and a friend"><p class="chno">Chapter 4</p><h1>Time is the enemy, and a friend</h1>
+<p class="lead">Options have a shelf life. Stocks do not.</p>
+<figure class="comic"><img src="img/ch04.webp" width="1000" height="836" alt="Four-panel comic: milk has a date and gets poured out when it passes; a stock has no date, and SPY held for 21 years grew 6.2 times."></figure>
+<h2>Time eats an option every day</h2>
+<figure class="chart"><img src="img/theta.svg" width="304" height="172" loading="lazy" alt="A call with its strike at the stock price. The stock does not move. This is how the call’s price falls with time."><figcaption><b>Figure 4.1</b> A call with its strike at the stock price. The stock does not move. This is how the call’s price falls with time.</figcaption></figure>
+<p>Even if the stock does not move at all, an option gets cheaper day by day. The call in Figure 4.1 is worth 6.41 with 90 days left, 3.59 with 30 days left, and only 1.70 with 7 days left. The last month falls fastest. Traders call this time decay, or theta.</p>
+<p>Whoever buys options starts every day a little poorer.</p>
+<h2>My own trades: not enough time</h2>
+<figure class="chart"><img src="img/dte.svg" width="339" height="174" loading="lazy" alt="My trades grouped by the days to expiration when I opened them. Thirty days is a dividing line."><figcaption><b>Figure 4.2</b> My trades grouped by the days to expiration when I opened them. Thirty days is a dividing line.</figcaption></figure>
+<p>Figure 4.2 groups my trades by the days I left myself at the open. Those expiring within 30 days had a 29% win rate and lost money overall. Those with more than 30 days had a 46% win rate and made money overall.</p>
+<p>Same person, same views. The only difference was how much time I gave myself. I was right on direction, but the move came two weeks late and the short one had already expired.</p>
+<h2>What happens if I leave them alone</h2>
+<figure class="chart"><img src="img/expiry.svg" width="339" height="167" loading="lazy" alt="My spreads: the actual result, and the result if every one had been held to expiration."><figcaption><b>Figure 4.3</b> My spreads: the actual result, and the result if every one had been held to expiration.</figcaption></figure>
+<p>I never left a single trade alone. I closed them all along the way. If I had held all my spreads to expiration, 56% would have gone to zero, and I would have lost six times what I actually lost (Figure 4.3).</p>
+<p>A stock can be bought and left alone, though it too can go to zero. An option cannot. Left alone, more than half go to zero. It has to be watched, and it needs a take-profit and a stop. That is Chapters 13 and 14.</p>
+<h2>Time is also a friend</h2>
+<p>For the option seller it is. The little bit the buyer loses each day is what the seller earns. Selling puts and selling calls, later in the book, live on this.</p>
+<p>For someone holding the index it is too. From January 2005 to November 2026, SPY grew to 6.2 times where it started, 8.7% a year on average, before dividends. 8.7% a year does not sound like much. Over 21 years it is six times. That is compounding.</p>
+<h2>The big moves come on just a few days</h2>
+<figure class="chart"><img src="img/bigdays.svg" width="339" height="180" loading="lazy" alt="Left: how SPY’s daily moves are distributed. Right: what $1 at the start of 2005 became by November 2026, and what it became after missing the best days."><figcaption><b>Figure 4.4</b> Left: how SPY’s daily moves are distributed. Right: what $1 at the start of 2005 became by November 2026, and what it became after missing the best days.</figcaption></figure>
+<p>These 21 years had 5,490 trading days. On 75% of them SPY moved less than 1% (Figure 4.4, left). It moved more than 3% on only 143 days.</p>
+<p>But those few days decide the result (Figure 4.4, right). Miss the 10 best days and 6.2 times becomes 2.7 times. Miss 30 and only 1.1 times is left, which is 21 years of holding for nothing.</p>
+<p>Worse, the best days all came in the middle of crashes: October 2008, March 2020, April 2025. Nobody knows in advance which days they will be. So when you cannot predict, there is only one way: stay in the whole time. SPY and QQQ have high returns because they are always in.</p>
+<p>People are similar. Most days are ordinary, and a few moments change the outcome. What you can do is not get knocked out before they come.</p>
+<p>An option cannot stay in the whole time. It ends at expiration. So most of my money sits in the index and does not move, and options get only a small part.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>An option gets cheaper every day, fastest in the last month.</li><li>My trades expiring within 30 days lost money overall. Those with more than 30 days made money. Give it enough time.</li><li>Options cannot be left alone: held to expiration, 56% go to zero.</li><li>The index’s return comes from a few days. If you cannot predict, just hold.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch3"><small>Previous</small>Chapter 3: The price hides a probability</a><a class="next" href="#ch5"><small>Next</small>Chapter 5: Do not go all in</a></nav></article>
+
+<article id="ch5" data-title="Chapter 5: Do not go all in"><p class="chno">Chapter 5</p><h1>Do not go all in</h1>
+<p class="lead">With options you can win many times, and one loss wipes you out. So bet a small piece each time.</p>
+<figure class="comic"><img src="img/ch05.webp" width="1000" height="836" alt="Four-panel comic: a pair of aces wins 85% of the time, but going all in five times in a row wins all five only 44% of the time, and one loss empties the stack."></figure>
+<h2>A high win rate is no reason to bet it all</h2>
+<p>The best starting hand in Texas hold’em is a pair of aces. Against a random hand it wins about 85% of the time. Even if I got that hand every time and went all in 5 times in a row, the chance of winning all five is</p>
+<p class="formula">0.85<sup>5</sup> ≈ 44%</p>
+<p>Less than half.</p>
+<figure class="chart"><img src="img/allin.svg" width="338" height="180" loading="lazy" alt="Left: the chance the account is still there if I bet everything each time. Right: after losing part of it, how much it has to gain to get back to even."><figcaption><b>Figure 5.1</b> Left: the chance the account is still there if I bet everything each time. Right: after losing part of it, how much it has to gain to get back to even.</figcaption></figure>
+<p>The left of Figure 5.1 shows the chance that the account survives a run of all-ins, at three win rates. At a 90% win rate, by the 7th all-in the chance of surviving is already under half.</p>
+<p>It is true that winning an all-in can double the account. But keep doing it and going to zero is only a matter of time.</p>
+<h2>After a loss, getting back is harder</h2>
+<p>The right of Figure 5.1: lose 10% and it takes an 11% gain to get even. Lose 50% and it takes 100%. Lose 90% and it takes 900%. The more you lose, the deeper the hole. So before an order, look first at how much you could lose, then at how much you could make.</p>
+<p>Do not bet on long shots. A small bet for a big payoff may work out on paper, but I do not have the capital to try it again and again. Keeping my capital matters more than one big win.</p>
+<h2>My position rules</h2>
+<ul><li>One trade may lose at most 2% of the account. This is on the opening checklist in my journal.</li><li>If every option position went to zero at once, the account would be down 20% at most.</li><li>No idea, no trade. Sitting out costs nothing.</li></ul>
+<h2>Staying calm</h2>
+<p>Trading options is like trading stocks: most of the time is waiting. Waiting for a reason I really believe in, and for the price to get where I want it.</p>
+<p>I lost money fastest when I could not sit still. My journal has a column for how I felt at the time. The trades marked “revenge”, “angry” and “panic” each lost money overall.</p>
+<p>Opening a trade right after a loss to win it back is the same as going all in at the poker table after a bad run. Now, if I lose, I open nothing new that day.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>With an 85% win rate, the chance of winning 5 all-ins in a row is only 44%.</li><li>A 50% loss needs a 100% gain to get even. Look at the most you can lose first.</li><li>One trade loses at most 2% of the account.</li><li>No idea, no trade. After a loss, nothing new that day.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch4"><small>Previous</small>Chapter 4: Time is the enemy, and a friend</a><a class="next" href="#ch6"><small>Next</small>Chapter 6: Four moves, and only three things to learn</a></nav></article>
+
+<article id="ch6" data-title="Chapter 6: Four moves, and only three things to learn"><p class="chno">Chapter 6</p><h1>Four moves, and only three things to learn</h1>
+<p class="lead">Options have only four basic moves. Buy one alone and time eats me every day. Sell one alone and the loss has no floor. So I either use them in pairs, or set enough aside before I sell.</p>
+<figure class="comic"><img src="img/ch06.webp" width="1000" height="836" alt="Four-panel comic: buying a call is the buyer who pays a deposit, selling a call is the owner who takes it, buying a put is the driver who buys insurance, selling a put is running the insurance company."></figure>
+<h2>The four moves</h2>
+<figure class="chart"><img src="img/four.svg" width="339" height="267" loading="lazy" alt="Profit and loss at expiration for the four basic moves. The horizontal axis is the stock price at expiration. Every strike is 100."><figcaption><b>Figure 6.1</b> Profit and loss at expiration for the four basic moves. The horizontal axis is the stock price at expiration. Every strike is 100.</figcaption></figure>
+<p>Figure 6.1 draws the profit and loss of the four moves at expiration. The table below says the same in words.</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>Move</th><th>First I</th><th>It wins on</th><th>The most it can lose</th><th>Time helps</th></tr></thead><tbody><tr><td>Buy a call</td><td>pay</td><td>a big rise</td><td>What I paid</td><td>the other side</td></tr><tr><td>Buy a put</td><td>pay</td><td>a big drop</td><td>What I paid</td><td>the other side</td></tr><tr><td>Sell a call</td><td>collect</td><td>no big rise</td><td>No limit</td><td>me</td></tr><tr><td>Sell a put</td><td>collect</td><td>no big drop</td><td>All the way down to a stock at zero</td><td>me</td></tr></tbody></table></div>
+<p>The two buys have a limited loss, but time eats them every day. The two sells have time on their side, but the loss can be very large.</p>
+<h2>The three things</h2>
+<p>Fix those weaknesses and three ways are left.</p>
+<ol><li>Sell a put, with the cash to buy the stock already in the account.</li><li>Sell a call, with the 100 shares already in hand.</li><li>A spread: buy one option and sell another at the same time. The one I buy backs up the one I sell.</li></ol>
+<p>These three have one thing in common: at the moment I place the order, the worst case is already covered. What covers it is cash, shares, or another option. The first two are called a cash-secured put and a covered call.</p>
+<p>The benefit of being covered is that however bad the market gets, the broker will not chase me for more money. The worst outcome is on paper before I order.</p>
+<h2>Why nothing else needs learning</h2>
+<p>Option books have dozens more names: iron condor, butterfly, straddle, calendar. Take them apart and they are all these four moves with more legs added. The more legs, the more it costs to trade. Chapter 12 has the numbers.</p>
+<p>I tried. I did a few iron condors and lost on every one. With many legs, the order is hard to fill.</p>
+<p>So I do only the simplest kind of spread, called a vertical spread. Chapter 9 covers it.</p>
+<p>Buying a call or a put alone does not need separate study either. A spread already has the buying in it. It just sells one more option, which lowers the cost and offsets part of what time eats.</p>
+<p>One thing up front. Almost everything I trade is spreads. I have sold few puts and few calls. So the next two chapters use 21 years of SPY history, and the spread chapter uses my own trades.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>Four moves: buy a call, buy a put, sell a call, sell a put.</li><li>Buyers fear time. Sellers fear a big loss.</li><li>Do only three things: sell a put with the cash ready, sell a call on shares I hold, and buy one and sell one as a spread.</li><li>At the moment of the order, the worst case is already covered.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch5"><small>Previous</small>Chapter 5: Do not go all in</a><a class="next" href="#ch7"><small>Next</small>Chapter 7: Selling a put: get paid, and wait to buy cheaper</a></nav></article>
+
+<article id="ch7" data-title="Chapter 7: Selling a put: get paid, and wait to buy cheaper"><p class="chno">Chapter 7</p><h1>Selling a put: get paid, and wait to buy cheaper</h1>
+<p class="lead">Selling a put means collecting money and promising someone: if it drops to this price, I will take it.</p>
+<figure class="comic"><img src="img/ch07.webp" width="1000" height="836" alt="Four-panel comic: my neighbour asks $10k for a car. I promise to buy it at $9.5k within a month and collect $150 now. If the price holds I keep the $150; if it falls to $8k I still pay $9.5k."></figure>
+<h2>Now with a stock</h2>
+<p>A stock is at 100 now, and I wanted to buy it at 95 anyway. I sell a put that expires in 35 days with a strike of 95 and collect 1.50, which is $150 per contract. I also set aside $9,500 in the account. That money does not move until expiration.</p>
+<figure class="chart"><img src="img/csp.svg" width="327" height="183" loading="lazy" alt="Sell one put with a strike of 95 and collect 1.50. The dashed line is buying the stock at 100 that day instead."><figcaption><b>Figure 7.1</b> Sell one put with a strike of 95 and collect 1.50. The dashed line is buying the stock at 100 that day instead.</figcaption></figure>
+<p>At expiration there are only two outcomes (Figure 7.1).</p>
+<ul><li>The stock is above 95. The put is void, the $150 is mine, and the $9,500 is free again.</li><li>The stock is below 95. I must buy 100 shares at 95. Counting the 1.50 I collected, my real cost is 93.50.</li></ul>
+<p>The most I can make is $150. The worst case is that I buy and the stock goes all the way to zero, a loss of $9,350. Someone who bought the stock outright has the same worst case, and loses $650 more.</p>
+<p>Compare with the dashed line in Figure 7.1. As long as the stock has not risen past 101.50, selling the put beats buying the stock that day. Past that, the stock buyer makes more.</p>
+<h2>The win rate is high, but it is not free money</h2>
+<p>The 95 put has a delta of about 0.29. Read the way Chapter 3 says, about 70% of the time I keep the money for nothing.</p>
+<p>I went back and tested it on SPY. From 2005 to 2026, sell one put a month, about 30 days out, with a delta of 0.30. That is 261 months.</p>
+<figure class="chart"><img src="img/cspbt.svg" width="327" height="165" loading="lazy" alt="SPY, one put sold every month: the profit or loss each month. Blue months made money, red months lost."><figcaption><b>Figure 7.2</b> SPY, one put sold every month: the profit or loss each month. Blue months made money, red months lost.</figcaption></figure>
+<p>Figure 7.2 shows every month. 85% of the months made money, and the average premium collected was $276. It looks comfortable. But a winning month made $268 on average and a losing month lost $691. March 2020 alone lost $4,307, which is 16 months of average profit.</p>
+<p>Over the 21 years the total gain was $32,646. On the cash tied up, that is about 5.4% a year, less than the 8.7% from simply holding SPY over the same period.</p>
+<p>So selling puts is not a money printer. It fits one situation: I wanted to buy this stock at this price anyway. If it does not fall that far, I collect money for nothing. If it does, I buy at the price I wanted and keep the premium too.</p>
+<h2>My rules</h2>
+<ul><li>Sell puts only on things I am willing to hold for a long time, like an index. Once I am made to buy, I have to be able to hold on.</li><li>Set the strike at the price I truly want to buy at, not where the premium is biggest.</li><li>Have the full cash. No borrowing.</li><li>Think first: how much of my account will these 100 shares be?</li></ul>
+<aside class="keep"><h3>What to remember</h3><ul><li>Selling a put: collect the premium and promise to buy at the strike.</li><li>The most I make is what I collect. The worst case is buying at the strike and the stock keeps falling.</li><li>SPY over 21 years: 85% of the months made money, but one big loss ate 16 months of profit, and the total return was lower than just holding.</li><li>Use it only when I wanted to buy at this price anyway, with the full cash ready.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch6"><small>Previous</small>Chapter 6: Four moves, and only three things to learn</a><a class="next" href="#ch8"><small>Next</small>Chapter 8: Selling a call: renting out the stock I hold</a></nav></article>
+
+<article id="ch8" data-title="Chapter 8: Selling a call: renting out the stock I hold"><p class="chno">Chapter 8</p><h1>Selling a call: renting out the stock I hold</h1>
+<p class="lead">I hold 100 shares. I sell a call, collect money, and promise someone: if it rises to this price, I sell.</p>
+<figure class="comic"><img src="img/ch08.webp" width="1000" height="836" alt="Four-panel comic: I own a $100k house, take a $2k deposit and promise to sell at $105k within three months. If it does not get there the $2k is mine; if it rises to $130k the extra is not mine."></figure>
+<h2>Now with a stock</h2>
+<p>I hold 100 shares that I bought at 100. I sell a call that expires in 35 days with a strike of 105 and collect 2.00, which is $200 per contract.</p>
+<figure class="chart"><img src="img/cc.svg" width="344" height="183" loading="lazy" alt="Hold 100 shares and sell one call with a strike of 105 for 2.00. The dashed line is holding the shares alone."><figcaption><b>Figure 8.1</b> Hold 100 shares and sell one call with a strike of 105 for 2.00. The dashed line is holding the shares alone.</figcaption></figure>
+<p>At expiration there are again only two outcomes (Figure 8.1).</p>
+<ul><li>The stock is below 105. The call is void, the $200 is mine, and I still have the shares. Next month I can sell another one.</li><li>The stock is above 105. My shares are bought away at 105. I make 5 on the price plus 2 of premium, $700 in all. However much higher it goes, that part is no longer mine.</li></ul>
+<p>When the stock falls I lose just the same, only 2 less per share. I start losing money below 98.</p>
+<h2>The price I pay is a cap</h2>
+<p>Chapter 4 said the index’s return comes from a few big up days. Those are exactly the days a call seller fears: the stock rises 30% and I get 7%.</p>
+<p>So the strike should sit where I am happy to sell. If I cannot bear to part with a stock, I should not sell calls on it.</p>
+<h2>Never sell naked</h2>
+<p>Selling a call without owning the stock is called selling naked. However far the stock rises, I lose that much, with no limit. One piece of good news can empty the account overnight. This is the worst kind of the all-in from Chapter 5. That move is not in this book.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>Selling a call: I hold the shares, collect the premium, and promise to sell at the strike.</li><li>My gain stops at the strike. In a fall I lose just the same, less the little I collected.</li><li>Set the strike where I am willing to sell.</li><li>No shares, no selling calls.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch7"><small>Previous</small>Chapter 7: Selling a put: get paid, and wait to buy cheaper</a><a class="next" href="#ch9"><small>Next</small>Chapter 9: Spreads: cap the worst case first</a></nav></article>
+
+<article id="ch9" data-title="Chapter 9: Spreads: cap the worst case first"><p class="chno">Chapter 9</p><h1>Spreads: cap the worst case first</h1>
+<p class="lead">A spread is buying one option and selling another at the same time. The one I buy takes care of direction. The one I sell pays part of the bill.</p>
+<figure class="comic"><img src="img/ch09.webp" width="1000" height="836" alt="Four-panel comic: a $3k deposit locks in a house, then I sell the rise above $120k to someone else for $1k. My cost drops to $2k: the most I can lose is $2k, the most I can make is $18k."></figure>
+<h2>What a spread looks like</h2>
+<figure class="chart"><img src="img/spreads.svg" width="364" height="180" loading="lazy" alt="Left: a bullish spread. Right: a bearish spread. Both the loss and the gain are capped."><figcaption><b>Figure 9.1</b> Left: a bullish spread. Right: a bearish spread. Both the loss and the gain are capped.</figcaption></figure>
+<p>Figure 9.1 shows the profit and loss at expiration for spreads in both directions.</p>
+<p><strong>Bullish.</strong> Buy a call with a strike of 100 and pay 4.40. At the same time sell a call with a strike of 110 and collect 1.20. The net cost is 3.20, or $320 per spread.</p>
+<p><strong>Bearish.</strong> Swap the calls for puts and the direction flips. Buy a put with a strike of 100 and pay 4.00. At the same time sell a put with a strike of 90 and collect 1.00. The net cost is 3.00, or $300 per spread.</p>
+<p>Both cost money to open, so they are called debit spreads.</p>
+<h2>Write down four numbers before ordering</h2>
+<p>For the bullish one:</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th></th><th>How to work it out</th><th class=num>This spread</th></tr></thead><tbody><tr><td>Max loss</td><td>What I paid</td><td class=num>$320</td></tr><tr><td>Max profit</td><td>The distance between the strikes minus what I paid</td><td class=num>$680</td></tr><tr><td>Breakeven</td><td>The lower strike plus what I paid</td><td class=num>103.20</td></tr><tr><td>Probability of profit</td><td>Read it off the app</td><td class=num>about 40%</td></tr></tbody></table></div>
+<p>The probability of profit is only about 40%, but a win pays more than twice what a loss costs. This is Chapter 3 again: the price is set by the probability, and nothing is free.</p>
+<h2>Why it beats buying one option alone</h2>
+<p>The call alone costs $440. The spread costs $320. The option I sold also gets cheaper every day, and that part is my gain, so it offsets some of the time decay. And the worst loss is fixed at the moment I order.</p>
+<p>The price is that the gain is capped too. If the stock goes to 150, I still make only $680.</p>
+<h2>Buy them, do not sell them</h2>
+<p>A spread can also be done the other way round: sell the option nearer the current price, buy one farther away, and collect money at the open. This is called a credit spread. I do not do these.</p>
+<p>An example. The stock is at 100. Sell a put with a strike of 95 and collect 1.50. At the same time buy a put with a strike of 90 and pay 0.50. The net credit is 1.00, or $100. The probability of profit is about 75%. It looks comfortable.</p>
+<p>But the most it makes is that $100, and the most it loses is $400. It takes four wins to cover one loss. It makes a little most of the time, and then one big drop gives back months of gains.</p>
+<p>To collect premium, sell puts as in Chapter 7 and sell calls as in Chapter 8. When a sold put loses, what I get is a stock I wanted to buy anyway, and I can hold it and wait. When a credit spread loses, the money is just gone.</p>
+<h2>Three lessons</h2>
+<p>I learned these three the hard way.</p>
+<p><strong>Do not buy the far ones.</strong> A spread with both strikes far from the current price is cheap and looks like a big payoff. Of the ones with a probability of profit under 30% at the open, fewer than one in five actually made money at expiration. These trades are basically giving money away.</p>
+<p><strong>Give it enough time.</strong> The numbers from Chapter 4: trades expiring within 30 days lost money, trades with more than 30 days made money.</p>
+<p><strong>Short less.</strong> My bullish spreads won 40% of the time. My bearish ones won only 22%. I made far fewer bearish trades, yet they lost more money. I used to go short as soon as I saw a big rally. A fast rise does not mean a fall is coming soon. Unless the company itself is in trouble, do not short just because the price is high.</p>
+<h2>Always close before expiration</h2>
+<p>Do not hold a spread to the expiration date. If the stock lands right between the two strikes that day, one option is exercised and the other is void, and on Monday I wake up with a few hundred shares in the account, or short a few hundred. About a week before expiration I close, profit or loss.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>A spread is one option bought and one sold. The max loss and the max profit are both fixed before the order.</li><li>Buy them, do not sell them: only the kind that costs money to open.</li><li>Write down four numbers before ordering: max loss, max profit, breakeven, probability of profit.</li><li>Do not buy the far ones, give it more than 30 days, short less.</li><li>Do not hold to expiration.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch8"><small>Previous</small>Chapter 8: Selling a call: renting out the stock I hold</a><a class="next" href="#ch10"><small>Next</small>Chapter 10: Putting the three together</a></nav></article>
+
+<article id="ch10" data-title="Chapter 10: Putting the three together"><p class="chno">Chapter 10</p><h1>Putting the three together</h1>
+<p class="lead">Get my view clear first, then pick the tool. No view, no tool.</p>
+<figure class="comic"><img src="img/ch10.webp" width="1000" height="836" alt="Comic: a hardware store has a wall of tools, and my toolbox holds only three. Selling puts and selling calls join into a wheel."></figure>
+<h2>From view to tool</h2>
+<p>Table 10.1 matches views to tools. Find your view on the left, then look right for what to use.</p>
+<figure class="chart"><figcaption class="top"><b>Table 10.1</b> From view to tool</figcaption><div class="tablewrap"><table class="tbl"><thead><tr><th>My view</th><th>What to use</th><th>Worst case</th></tr></thead><tbody><tr><td>I want to buy cheaper and hold for years</td><td>Sell a put</td><td>I buy and it keeps falling</td></tr><tr><td>I hold shares and they will not go far soon</td><td>Sell a call</td><td>A big rise, and my shares are bought away at the strike</td></tr><tr><td>It will rise within a month or two, and I have a reason</td><td>Debit spread (calls)</td><td>I lose what I paid</td></tr><tr><td>I hold shares and fear a big drop</td><td>Debit spread (puts), as insurance</td><td>I lose the premium</td></tr><tr><td>No view</td><td>No trade. Hold the index</td><td></td></tr></tbody></table></div></figure>
+<h2>The wheel</h2>
+<p>The loop in the last panel of the comic is called the wheel.</p>
+<ol><li>Sell a put and collect. If the stock does not fall to the strike, sell another.</li><li>If it falls below, buy 100 shares at the strike.</li><li>Hold the shares and sell a call. Collect. If the stock does not rise to the strike, sell another.</li><li>If it rises above, the shares are sold at the strike. Back to step 1.</li></ol>
+<p>Each turn collects premium twice. That is its appeal. The risk comes after step 2: the stock I bought keeps dropping hard, and the bit of money from selling calls cannot make it up. So the wheel turns only on things I am willing to hold for years.</p>
+<h2>Rules for combining</h2>
+<ul><li>At most two legs per position.</li><li>Do not stack three or four positions on one stock. Stack too many and I cannot work out my own worst loss.</li><li>Every time I open a new position, add up the max loss of all positions again.</li><li>To hedge, first make the existing position smaller. Do not open another bet in the opposite direction.</li></ul>
+<p>The trades I marked “hedge” had a 36% win rate and lost money overall. They were really just new bets, one after another.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>View first, then tool. No view, no trade.</li><li>Selling puts and selling calls can be joined into a wheel. Use it only on things I am willing to hold for years.</li><li>At most two legs per position.</li><li>To hedge, cut the position first.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch9"><small>Previous</small>Chapter 9: Spreads: cap the worst case first</a><a class="next" href="#ch11"><small>Next</small>Chapter 11: Five questions before opening</a></nav></article>
+
+<article id="ch11" data-title="Chapter 11: Five questions before opening"><p class="chno">Chapter 11</p><h1>Five questions before opening</h1>
+<p class="lead">If I cannot answer one of the five, I do not open the trade.</p>
+<figure class="comic"><img src="img/ch11.webp" width="1000" height="836" alt="Four-panel comic: I write a list before a trip, yet I used to place an option order in 30 seconds. Now I answer five questions before every order."></figure>
+<h2>1. Why now</h2>
+<p>I must be able to name a reason of my own. “Someone bought a big order” does not count. “It has fallen a lot” does not count either.</p>
+<p>A trade I do not really believe in makes me panic at the first loss, and in a panic I close at random. So the reason gets written down before the order. A sentence or two is enough.</p>
+<h2>2. How long will it take</h2>
+<p>How many days does my reason need to play out? The expiration has to be later than that.</p>
+<p>The numbers from Chapter 4: trades opened 31 to 45 days from expiration had a 46% win rate and made money overall. Those opened 15 to 30 days out had a 28% win rate and lost money overall. So now I leave at least 30 days, and usually pick about 45.</p>
+<h2>3. Is there an earnings report in between</h2>
+<p>Before earnings everyone rushes to buy options, and they are expensive. Once the report is out, the uncertainty is gone and options get cheaper that same day. I can be right on direction and still lose money.</p>
+<p>I bet on earnings a number of times. I won fewer than three in ten and lost money overall. It is one of the biggest mistakes I have made.</p>
+<p>If earnings come before expiration, I either do not open the trade or close it the day before the report.</p>
+<h2>4. What is the most I can lose</h2>
+<p>First work out the max loss on one contract. Then work out how many I can open.</p>
+<p>Say the account has $20,000. At most 2% per trade is $400. The debit spread from Chapter 9 can lose at most $320 each. So I can open only 1. When I feel like opening 5, I go back and reread Chapter 5.</p>
+<h2>5. When do I get out</h2>
+<p>Write down three things before the order.</p>
+<ul><li>The profit at which I leave. Chapter 13 covers it.</li><li>What it looks like when my reason is no longer true. For example “it breaks below a certain price” or “the news is denied”.</li><li>The last day I will leave, profit or loss.</li></ul>
+<p>These three have to be written before opening. After opening, people find excuses for themselves.</p>
+<h2>A card</h2>
+<p>I now fill in a card like this before every trade. If I cannot fill it, I do not order.</p>
+<div class="sample"><div class="tablewrap"><table class="plain"><tbody><tr><td>Underlying and trade</td><td>ABC, buy the 100 / sell the 110 call spread, expires in 45 days, 1 contract</td></tr><tr><td>Why now</td><td><span class="hw">It broke above its six-month high. A new product launches next month</span></td></tr><tr><td>How long</td><td><span class="hw">Three to four weeks</span></td></tr><tr><td>Earnings in between</td><td><span class="hw">No. The next report comes after expiration</span></td></tr><tr><td>Max loss / max profit</td><td><span class="hw">$320 / $680, 1.6% of the account</span></td></tr><tr><td>When I get out</td><td><span class="hw">Up $160. Or back below 97. At the latest, 7 days before expiration</span></td></tr></tbody></table></div></div>
+<aside class="keep"><h3>What to remember</h3><ul><li>Answer five questions before opening: why now, how long, any earnings, the max loss, when to get out.</li><li>The reason has to be my own, and written down.</li><li>Leave at least 30 days. Do not bet on earnings.</li><li>Work out the max loss first, then decide how many contracts.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch10"><small>Previous</small>Chapter 10: Putting the three together</a><a class="next" href="#ch12"><small>Next</small>Chapter 12: Getting filled</a></nav></article>
+
+<article id="ch12" data-title="Chapter 12: Getting filled"><p class="chno">Chapter 12</p><h1>Getting filled</h1>
+<p class="lead">Always use limit orders. Start on the cheap side of the mid and feel my way, a little at a time. If the gap is too wide, I do not trade it.</p>
+<figure class="comic"><img src="img/ch12.webp" width="1000" height="836" alt="Four-panel comic: at the food market every stall charges about the same; the antique shop sells at $150 and buys at $100. So I do not pay the sticker price: I start low and raise my bid a little at a time."></figure>
+<h2>Two kinds of order</h2>
+<p>A <strong>market order</strong> fills at once, at whatever price the other side is asking.</p>
+<p>A <strong>limit order</strong> carries a price I write. It fills only at that price or better.</p>
+<p>For options, use only limit orders. The bid and the ask on an option are often far apart. A market order is like saying “whatever you say” in an antique shop.</p>
+<h2>How to place a limit order</h2>
+<p>A limit order has one flaw: if my price is too good, nobody may ever take it. So I have to feel my way.</p>
+<figure class="chart"><img src="img/ladder.svg" width="344" height="194" loading="lazy" alt="When buying, start a little below the mid. If the order does not fill, move up one step. The numbers show the sequence."><figcaption><b>Figure 12.1</b> When buying, start a little below the mid. If the order does not fill, move up one step. The numbers show the sequence.</figcaption></figure>
+<p>When buying (Figure 12.1):</p>
+<ol><li>Look at the bid and the ask and work out the mid.</li><li>Place the first order a little below the mid.</li><li>Wait a minute or two. If it has not filled, cancel it, add one small step, and place it again.</li><li>If I reach my limit and it still has not filled, I cancel. No trade today.</li></ol>
+<p>When selling it is the reverse: start a little above the mid and give way one step at a time.</p>
+<p>The limit has to be set before the first order. The usual result is a fill near the mid. If the other side will not give, this option is not worth trading right now. Missing a trade costs nothing.</p>
+<h2>How wide is too wide</h2>
+<p>Look at the gap as a share of the mid. The top option in Figure 12.1 has a bid of 2.48 and an ask of 2.52. The gap is 1.6% of the mid. The bottom one has a bid of 1.00 and an ask of 1.50. The gap is 40% of the mid.</p>
+<p>If I buy the bottom one at the ask of 1.50 and want to sell right away, I can only sell at 1.00, a loss of one third. Even if I am lucky and buy at the mid of 1.25, selling at 1.00 still loses 20%. The stock has not moved a cent and 20% to 30% of the money is already gone.</p>
+<p>So with a wide gap I am well behind the moment I get in. My rule: if the gap is more than a tenth of the mid, I skip it.</p>
+<p>Which options have a narrow gap:</p>
+<ul><li>Indexes and big companies. For SPY options with strikes near the current price, the gap is about 0.8% of the mid.</li><li>Strikes near the current price. For SPY options far out of the money the gap is 2% or more. For QQQ it is 6% or more.</li><li>High volume and open interest. The batch that expires on the third Friday of each month usually has the most traders.</li></ul>
+<p>Small companies, strikes far from the current price, expirations few people trade: all of these have wide gaps.</p>
+<h2>More legs, more given away</h2>
+<p>One option is one leg. A spread has two legs. An iron condor has four. Each leg has its own gap, and I pay them all.</p>
+<figure class="chart"><img src="img/legs.svg" width="279" height="173" loading="lazy" alt="The extra paid by trading at the other side’s price instead of the mid, as a share of the mid. Options 25 to 50 days from expiration, August to November 2026."><figcaption><b>Figure 12.2</b> The extra paid by trading at the other side’s price instead of the mid, as a share of the mid. Options 25 to 50 days from expiration, August to November 2026.</figcaption></figure>
+<p>Figure 12.2 is what I worked out with SPY and QQQ. SPY has about the narrowest gaps there are, and four legs still give away 1.6%. QQQ gives away 3.5%. With single stocks it only gets worse. I pay it once going in and again coming out.</p>
+<p>So I do at most two legs.</p>
+<h2>Three details</h2>
+<p><strong>Enter a spread as one order.</strong> In the broker’s app, pick the order type for spreads. The two legs are quoted together at one net price, and either both fill or neither does. Entered separately, only one leg may fill, and the leg I am left with has nothing behind it.</p>
+<p><strong>Avoid the open.</strong> In the first half hour after the open, gaps are widest, prices jump around, and options run expensive. I now try to wait until the afternoon to order.</p>
+<p><strong>Do not chase in the middle of a big move.</strong> That is when everyone is grabbing, and prices are at their highest. In a big drop, puts are especially expensive. Be patient.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>Limit orders only.</li><li>Buying: start below the mid, move up one step at a time, and cancel at my limit. Selling is the reverse.</li><li>Skip anything with a gap over a tenth of the mid. With a wide gap, buying at the ask and selling at the bid loses 20% to 30% on the round trip.</li><li>At most two legs. Enter a spread as one order.</li><li>Avoid the first half hour after the open.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch11"><small>Previous</small>Chapter 11: Five questions before opening</a><a class="next" href="#ch13"><small>Next</small>Chapter 13: Taking profit</a></nav></article>
+
+<article id="ch13" data-title="Chapter 13: Taking profit"><p class="chno">Chapter 13</p><h1>Taking profit</h1>
+<p class="lead">A paper profit is not mine. It is mine once I close.</p>
+<figure class="comic"><img src="img/ch13.webp" width="1000" height="836" alt="Four-panel comic: I bought an XYZ call spread. On day 7 it was up 91% of its cost and I did not leave; on day 12 I closed it down 83%."></figure>
+<h2>What happened to this trade</h2>
+<figure class="chart"><img src="img/onetrade.svg" width="330" height="193" loading="lazy" alt="The XYZ trade from the comic: its open profit or loss at each day’s close, as a share of cost."><figcaption><b>Figure 13.1</b> The XYZ trade from the comic: its open profit or loss at each day’s close, as a share of cost.</figcaption></figure>
+<p>Figure 13.1 shows this trade day by day. On day 7 the paper profit reached 91% of cost, already 80% of the most it could make. I did not leave. On day 12 I closed at a loss of 83% of cost.</p>
+<p>After that day I made myself a rule: when the paper profit reaches 50% of cost, I leave.</p>
+<h2>It was not just once</h2>
+<p>I pulled up the daily closing prices of every losing trade for the time I held it, and went through them all.</p>
+<figure class="chart"><img src="img/tp.svg" width="339" height="181" loading="lazy" alt="Left: among my losing trades, the share that showed a paper profit of a given size at some day’s close. Right: the same trades, if every one had been closed when the paper profit hit one set level. My actual loss is set to 100."><figcaption><b>Figure 13.2</b> Left: among my losing trades, the share that showed a paper profit of a given size at some day’s close. Right: the same trades, if every one had been closed when the paper profit hit one set level. My actual loss is set to 100.</figcaption></figure>
+<p>The left of Figure 13.2 is the result. Of the losing trades, 37% were up more than 10% of cost at some point, 21% were up more than 25%, and 8% were up more than 50%. All of them ended as losses. The ones with the highest paper profit, as a share of cost:</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>Trade</th><th class=num>Highest paper profit</th><th class=num>In the end</th></tr></thead><tbody><tr><td>First</td><td class=num>up 114%</td><td class=num>down 50%</td></tr><tr><td>Second</td><td class=num>up 107%</td><td class=num>down 69%</td></tr><tr><td>Third</td><td class=num>up 160%</td><td class=num>down 22%</td></tr><tr><td>Fourth</td><td class=num>up 93%</td><td class=num>down 77%</td></tr><tr><td>XYZ</td><td class=num>up 91%</td><td class=num>down 83%</td></tr></tbody></table></div>
+<h2>Where to set the profit target</h2>
+<p>The right of Figure 13.2 is a look back. Take the same trades and close every one when the paper profit hits one set share of cost. What would the total have been?</p>
+<p>My actual result was a loss. From 25% to 100%, whichever line I pick, the loss is smaller than my actual one. Which line is best, the data cannot say. 30% and 75% both come close to breaking even.</p>
+<p>So having a line beats having none. I now use 50%.</p>
+<h2>How to do it</h2>
+<ol><li>Before opening, work out the take-profit price and write it on the card. For a spread that cost 3.20, a 50% gain is 4.80.</li><li>As soon as the opening order fills, place a limit order to sell at 4.80, good till canceled (GTC). When the price gets there it fills by itself and gives me no chance to hesitate.</li><li>With several contracts, I can close half first and raise the target on the rest.</li></ol>
+<p>The most a spread can make is capped. Once most of it is made, waiting longer can add very little and give back a lot. The XYZ trade was exactly this. By waiting, the most I could have added was a bit over 20% of cost. What I gave back was 1.7 times cost.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>Of my losing trades, one in five was up more than 25% of cost at some point.</li><li>Any profit target at all would have done better than what I actually did.</li><li>Place the take-profit limit order right after opening.</li><li>Once most of it is made, it is not worth waiting.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch12"><small>Previous</small>Chapter 12: Getting filled</a><a class="next" href="#ch14"><small>Next</small>Chapter 14: Stops and watching</a></nav></article>
+
+<article id="ch14" data-title="Chapter 14: Stops and watching"><p class="chno">Chapter 14</p><h1>Stops and watching</h1>
+<p class="lead">An option is like water boiling on the stove. While the position is open, someone has to watch it.</p>
+<figure class="comic"><img src="img/ch14.webp" width="1000" height="836" alt="Four-panel comic: with water on the stove I cannot go far. I left positions open and went on a trip, and came back to find them expired and worth nothing. Three safeguards."></figure>
+<h2>I have to get out</h2>
+<p>Chapter 4 worked it out: if I had left all my spreads alone until expiration, I would have lost six times what I actually lost. The extra five times is what leaving early saved.</p>
+<p>So I have to get out. The question is what to go by.</p>
+<h2>Going by price: the line cannot be too tight</h2>
+<p>The first thing that comes to mind is a line: leave when the loss reaches 30% of cost. I went back and tested it. The result was worse than what I actually did.</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>One stop for every trade</th><th class=num>Total loss (my actual loss = 100)</th></tr></thead><tbody><tr><td>Leave at a loss of 30% of cost</td><td class=num>154</td></tr><tr><td>Leave at a loss of 40% of cost</td><td class=num>217</td></tr><tr><td>Leave at a loss of 50% of cost</td><td class=num>93</td></tr><tr><td>Leave at a loss of 60% of cost</td><td class=num>69</td></tr><tr><td>Leave at a loss of 70% of cost</td><td class=num>104</td></tr><tr><td>What I actually did</td><td class=num>100</td></tr></tbody></table></div>
+<p>A line at 30% or 40% is clearly worse. A line at 50% to 70% is about the same as what I actually did.</p>
+<p>The reason is that a spread’s price swings a lot. Down 30% today, it may be back in two days. Of my losing trades, 40% were back in profit on at least one day between my close and expiration. A line that is too tight gets shaken out.</p>
+<p>Holding time says the same thing. The trades I closed in under a week lost money overall. The ones I held more than a week made money overall.</p>
+<p>So a price line is needed, but a wide one. Mine is now a loss of half the cost. It is the last safeguard. Three come before it.</p>
+<h2>Three safeguards</h2>
+<p><strong>1. A position small enough that losing all of it is fine.</strong> This is the most important one, and it works from the moment of the order. With a position that is too big, one swing scares me, and scared, I act at random. I have had trades where the reason was right and only the size was wrong. Once the paper loss grew, I did not dare hold on.</p>
+<p><strong>2. When the reason is gone, leave.</strong> The opening card says what it looks like when the reason is no longer true. If that happens, I leave, profit or loss. And the other way round: if the reason still holds and the price just swung, I do nothing.</p>
+<p><strong>3. Always leave before expiration.</strong> About a week before expiration I close no matter what. Time eats fastest in the last week, and there is the trouble from Chapter 9 of having one leg exercised.</p>
+<h2>Watching</h2>
+<p>There is no need to watch all day. I look once a day before the close, and at only three things per position:</p>
+<ul><li>Is the reason still there?</li><li>Has it hit the take-profit or the stop?</li><li>How many days to expiration?</li></ul>
+<p>The broker’s app can set price alerts and will tell me when a line is hit.</p>
+<p>On days I cannot watch, I hold no positions. I once kept positions open while traveling. The market turned and I could not adjust in time. Now, before a trip, I first close the positions that are in profit.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>Options cannot be left alone. With everything held to expiration, I would have lost six times as much.</li><li>A price stop has to be wide. A stop at a 30% loss did worse than having no fixed stop. I use a loss of half the cost.</li><li>Three safeguards: small size, leave when the reason is gone, always leave a week before expiration.</li><li>Look once a day before the close. No positions on days I cannot watch.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch13"><small>Previous</small>Chapter 13: Taking profit</a><a class="next" href="#ch15"><small>Next</small>Chapter 15: The mistakes I made most</a></nav></article>
+
+<article id="ch15" data-title="Chapter 15: The mistakes I made most"><p class="chno">Chapter 15</p><h1>The mistakes I made most</h1>
+<p class="lead">Most of the money I lost came from the same few mistakes. The trades without these mistakes made money.</p>
+<figure class="comic"><img src="img/ch15.webp" width="1000" height="836" alt="Four-panel comic: the three most common mistakes are copying trades other people post, buying the dip after a big drop, and trying to win it back right after a loss. The trades without these mistakes won 70% of the time."></figure>
+<h2>Ranking the mistakes</h2>
+<p>After every close I tag the trade with what went wrong. One trade can have several tags. Below they are ranked by money lost, from most to least.</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>My tag</th><th class=num>Win rate</th></tr></thead><tbody><tr><td>Copied someone’s trade blindly</td><td class=num>5%</td></tr><tr><td>Bought the dip blindly</td><td class=num>7%</td></tr><tr><td>Expiration too short</td><td class=num>16%</td></tr><tr><td>Did not hold on</td><td class=num>33%</td></tr><tr><td>No clear reason to open</td><td class=num>4%</td></tr><tr><td>Opened at random</td><td class=num>2%</td></tr><tr><td>Did not take profit early</td><td class=num>22%</td></tr><tr class=sep><td>No tag at all</td><td class=num>70%</td></tr></tbody></table></div>
+<p>One caution in reading this table. The tags go on after the close, and I only look back for mistakes after a loss, so most tagged trades are losers. That is no surprise. The table is useful for seeing which mistake costs the most.</p>
+<h2>One rule for each mistake</h2>
+<p><strong>Copying trades.</strong> Someone shows off a big order and I follow. I do not know the reason behind that order, and I do not know when they will leave. Everyone being bullish together does not mean it will go up. See Chapters 2 and 11: the reason has to be my own.</p>
+<p><strong>Buying the dip.</strong> After a big fall a stock feels cheap. But big falls usually have a cause.</p>
+<p>Buying a dip can be right. The difference is whether I know why it fell and what will bring it back. With a good company that had a visible piece of good news ahead, I won more often.</p>
+<p><strong>Expiration too short.</strong> See Chapter 4: leave at least 30 days.</p>
+<p><strong>Did not hold on, and did not take profit early.</strong> These two look like opposites, but they are the same thing: I had not decided before opening when to leave. So I stayed when I should have left and left when I should have stayed. See the fifth question in Chapter 11, and Chapters 13 and 14.</p>
+<p><strong>No clear reason, opened at random.</strong> These two groups had a win rate of only 3%. See Chapter 5: no idea, no trade.</p>
+<p><strong>Trying to win it back right after a loss.</strong> I record this one in the mood column. The trades marked “revenge” lost money overall. See Chapter 5: after a loss, nothing new that day.</p>
+<h2>Judge the decision, not the result</h2>
+<p>After every close I fill in two more columns: was the decision good or bad, and was the result good or bad.</p>
+<p>The trades I judged to be good decisions made money overall. The ones I judged to be bad decisions lost money overall, about as much as the first group made.</p>
+<p>In other words, I do know which trades I should not open. The hard part is stopping myself at the moment of the order. That is what the card in Chapter 11 is for.</p>
+<p>The ones to watch most are the few “bad decision, good result” trades. Winning a gamble makes people gamble bigger next time. I once bet on options that expired the same day, and won. That was luck. It does not mean I did it right.</p>
+<h2>Keep a journal</h2>
+<p>Every conclusion about myself in this book was worked out from my journal. Without it I would only know that I lost money, not where.</p>
+<p>For every trade, write three lines at the open: the reason, the max loss, and when I get out. At the close write three more: why I closed, whether the decision was good, and one thing I learned. There is a template in the appendix.</p>
+<aside class="keep"><h3>What to remember</h3><ul><li>My two most expensive mistakes: copying other people’s trades, and buying the dip after a big fall. Their win rate was only 6%.</li><li>Trades with no mistake tag won 70% of the time and made money overall.</li><li>I do know which trades I should not open. Filling in the card before opening is how I stop myself.</li><li>Journal every trade.</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch14"><small>Previous</small>Chapter 14: Stops and watching</a><a class="next" href="#last"><small>Next</small>Last words</a></nav></article>
+
+<article id="last" data-title="Last words"><h1>Last words</h1>
+<p>Squeezed down further, this book is the few lines below.</p>
+<p>An option is a tool. It lets me bet on a direction with a small amount of money, and it can insure the stock I hold. Its price contains the probability the market has worked out, and that probability is accurate.</p>
+<p>Wall Street sits on the other side. When I do not know more than it does, I do not trade.</p>
+<p>An option has an expiration date. Give it enough time, keep the position small, and decide before opening when to leave.</p>
+<p>Learn only three things: spreads, selling puts, selling calls. Have the worst case covered before the order.</p>
+<p>Use only limit orders, and stay away from wide gaps.</p>
+<p>Keep most of the money in the index, and keep holding.</p>
+<nav class="pn"><a class="prev" href="#ch15"><small>Previous</small>Chapter 15: The mistakes I made most</a><a class="next" href="#a1"><small>Next</small>Appendix A: One-page cheat sheet</a></nav></article>
+
+<article id="a1" data-title="Appendix A: One-page cheat sheet"><p class="chno">Appendix A</p><h1>One-page cheat sheet</h1>
+<h2>Three things, four numbers each</h2>
+<div class="tablewrap"><table class="tbl"><thead><tr><th></th><th>Sell a put</th><th>Sell a call</th><th>Spread (buy only)</th></tr></thead><tbody><tr><td>What to set aside</td><td>Cash: strike × 100</td><td>100 shares</td><td>What I pay</td></tr><tr><td>Max profit</td><td>The premium</td><td>Rise to the strike, plus the premium</td><td>Strike distance minus what I pay</td></tr><tr><td>Max loss</td><td>Fall below the strike, less the premium</td><td>The stock’s fall, less the premium</td><td>What I pay</td></tr><tr><td>When to use</td><td>I want to buy at this price anyway</td><td>I am willing to sell at this price</td><td>I have my own reason</td></tr></tbody></table></div>
+<h2>Five questions before opening</h2>
+<ol><li>Why now? Is the reason my own?</li><li>How long will it take? Is the expiration far enough out (at least 30 days)?</li><li>Is there an earnings report in between?</li><li>What is the most I can lose? Is it over 2% of the account?</li><li>When do I get out? Profit target, broken reason, last day.</li></ol>
+<h2>Placing the order</h2>
+<ul><li>Limit orders only. Skip anything with a gap over a tenth of the mid.</li><li>Start below the mid, step up, cancel at my limit (reverse to sell).</li><li>At most two legs, entered as one order. Avoid the first half hour.</li></ul>
+<h2>After opening</h2>
+<ul><li>Place the take-profit limit order as soon as the trade fills.</li><li>Small size. Reason gone, leave. Out a week before expiration.</li><li>At a loss of half the cost, leave. After a loss, nothing new that day.</li><li>Look once a day before the close. No positions on days I cannot watch.</li></ul>
+<nav class="pn"><a class="prev" href="#last"><small>Previous</small>Last words</a><a class="next" href="#a2"><small>Next</small>Appendix B: Journal template</a></nav></article>
+
+<article id="a2" data-title="Appendix B: Journal template"><p class="chno">Appendix B</p><h1>Journal template</h1>
+<h2>At the open</h2>
+<div class="tablewrap"><table class="tbl"><tbody><tr><td>Date, underlying</td><td></td></tr><tr><td>Trade</td><td>Sell a put / sell a call / spread (bullish or bearish)</td></tr><tr><td>Strikes, expiration, contracts</td><td></td></tr><tr><td>Fill price</td><td>The bid, the ask and the mid, and where I got filled</td></tr><tr><td>Max loss / max profit</td><td>Each as a percent of the account</td></tr><tr><td>Probability of profit</td><td>The number from the app</td></tr><tr><td>Confidence</td><td>High / medium / low / pure gamble</td></tr><tr><td>Where the reason came from</td><td>My own chart reading / fundamentals / news / copying someone</td></tr><tr><td>Why now</td><td>One or two sentences</td></tr><tr><td>Earnings in between</td><td></td></tr><tr><td>When I get out</td><td>The profit target; what a broken reason looks like; the last day</td></tr><tr><td>How I feel now</td><td>Calm / excited / afraid of missing out / want to win it back / angry</td></tr></tbody></table></div>
+<h2>At the close</h2>
+<div class="tablewrap"><table class="tbl"><tbody><tr><td>Date, profit or loss</td><td></td></tr><tr><td>Why I closed</td><td>Hit the profit target / reason gone / out of time / hit the stop / panicked</td></tr><tr><td>Highest paper profit</td><td></td></tr><tr><td>Decision and result</td><td>Decision good or bad, result good or bad: one of the four</td></tr><tr><td>What went wrong</td><td>Optional. Use the same few words each time so they can be counted later</td></tr><tr><td>One lesson</td><td>In my own words</td></tr></tbody></table></div>
+<p>Every weekend, go through the week’s trades and write one sentence: which mistake cost the most this week.</p>
+<nav class="pn"><a class="prev" href="#a1"><small>Previous</small>Appendix A: One-page cheat sheet</a><a class="next" href="#a3"><small>Next</small>Appendix C: Glossary</a></nav></article>
+
+<article id="a3" data-title="Appendix C: Glossary"><p class="chno">Appendix C</p><h1>Glossary</h1>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>Term</th><th>In one line</th></tr></thead><tbody><tr><td>Call</td><td>The right to buy at the strike before expiration</td></tr><tr><td>Put</td><td>The right to sell at the strike before expiration</td></tr><tr><td>Strike</td><td>The price agreed in the contract</td></tr><tr><td>Expiration</td><td>The day the contract becomes void</td></tr><tr><td>DTE</td><td>Days to expiration</td></tr><tr><td>Premium</td><td>What the buyer pays for the contract</td></tr><tr><td>Underlying</td><td>The stock the contract is about</td></tr><tr><td>Bid / ask / mid</td><td>I can only sell at the bid and buy at the ask. The mid is their average</td></tr><tr><td>Bid-ask spread</td><td>The ask minus the bid. This book calls it the gap. It is not the spread in the next line</td></tr><tr><td>Vertical spread</td><td>One option bought and one sold, same expiration, different strikes. “Spread” in this book means this</td></tr><tr><td>Debit / credit</td><td>Whether opening the trade costs money or brings money in</td></tr><tr><td>Cash-secured put</td><td>A put sold with the cash to buy the shares set aside. Chapter 7</td></tr><tr><td>Covered call</td><td>A call sold on shares I hold. Chapter 8</td></tr><tr><td>Wheel</td><td>Selling puts and selling calls one after the other. Chapter 10</td></tr><tr><td>Leg</td><td>One option inside a position</td></tr><tr><td>Limit order</td><td>Fills only at my price or better</td></tr><tr><td>Market order</td><td>Fills at once, at any price</td></tr><tr><td>GTC</td><td>Good till canceled. The order stays until it fills or I cancel it</td></tr><tr><td>ITM / OTM / ATM</td><td>In, out of, or at the money: whether exercising now would pay. At the money means the strike equals the stock price</td></tr><tr><td>Delta</td><td>Direction. How much the option’s price moves when the stock moves 1. Also a rough read of the chance of ending in the money</td></tr><tr><td>Theta</td><td>Time decay. How much the option loses each day</td></tr><tr><td>Vega</td><td>Volatility. How much the option’s price moves when implied volatility changes by 1 point</td></tr><tr><td>IV</td><td>Implied volatility. The market’s guess of how much the stock will swing next. High IV means expensive options</td></tr><tr><td>POP</td><td>Probability of profit. The app’s estimate of the chance this trade makes money at expiration</td></tr><tr><td>Assignment</td><td>An option I sold is exercised by the other side, and I must buy or sell the shares</td></tr><tr><td>Volume</td><td>Contracts traded today</td></tr><tr><td>Open interest</td><td>Contracts still open in the market</td></tr><tr><td>OCC</td><td>The clearing house that guarantees every contract</td></tr><tr><td>Iron condor</td><td>A four-leg trade. Not used in this book</td></tr><tr><td>0DTE</td><td>Options that expire the same day. Not used in this book</td></tr></tbody></table></div>
+<nav class="pn"><a class="prev" href="#a2"><small>Previous</small>Appendix B: Journal template</a><a class="next" href="#a4"><small>Next</small>Appendix D: Where the numbers come from</a></nav></article>
+
+<article id="a4" data-title="Appendix D: Where the numbers come from"><p class="chno">Appendix D</p><h1>Where the numbers come from</h1>
+<p><strong>My journal.</strong> I journaled every option trade I closed. Confidence, mood, where the reason came from and the mistake tags were all filled in by me. The mistake tags and the “good or bad decision” column were filled in after the close, so the result colors them.</p>
+<p><strong>Holding to expiration.</strong> For the debit spreads I traded, I took the stock’s closing price on the expiration date and worked out the result as if I had never closed.</p>
+<p><strong>The take-profit and stop tests.</strong> Again for the debit spreads, I took the option prices at each day’s close over the time I held them and worked out the open profit or loss each day. The prices are mids, with nothing taken off for the gap given up on a fill, so real results would be a little worse. This is a look back. The best line picked from one batch of trades may not be the best one later.</p>
+<p><strong>SPY and QQQ.</strong> Option quotes at each day’s close from January 2005 to November 2026. Index gains leave out dividends. “One put a month” means picking, each month, the put about 30 days out with the delta closest to 0.30, selling it at the bid, and holding it to expiration, with no fees and no interest on the cash. The gap figures come from quotes for options 25 to 50 days out, August to November 2026.</p>
+<p><strong>Prices in the examples.</strong> The examples with a stock at 100 were worked out with the standard option pricing formula and then rounded. The option with a bid of 1.00 and an ask of 1.50 in Chapter 12 was made up to show the point.</p>
+<p><strong>Disclaimer.</strong> This book is my own trading notes. It describes what I did and the numbers I worked out. It is not investment advice. Options can lose everything put into them, and selling options can lose more. Past numbers do not tell the future. Everyone’s money and situation are different. Judge for yourself.</p>
+<nav class="pn"><a class="prev" href="#a3"><small>Previous</small>Appendix C: Glossary</a><a class="next" href="#a5"><small>Next</small>Appendix E: The tool I built</a></nav></article>
+
+<article id="a5" data-title="Appendix E: The tool I built"><p class="chno">Appendix E</p><h1>The tool I built</h1>
+<p>I do not like to promote things much. There is a Chinese saying: real gold always shines in the end. So this tool gets one page and no more.</p>
+<p>I built an options app called ZEUS Options Terminal. It runs on your own computer. It is free for personal use, and the code is public.</p>
+<p>It helps with a few things in this book: seeing the profit, loss and risk of each position, practicing with paper trading, backtesting option strategies back to 2005, and keeping a trade journal.</p>
+<ul><li>Website: <a href="https://jackson-cmd.github.io/zeus-options-terminal/">https://jackson-cmd.github.io/zeus-options-terminal/</a></li><li>Code: <a href="https://github.com/jackson-cmd/zeus-options-terminal">https://github.com/jackson-cmd/zeus-options-terminal</a></li></ul>
+<nav class="pn"><a class="prev" href="#a4"><small>Previous</small>Appendix D: Where the numbers come from</a><span></span></nav></article>
+  </main>
+</div>
+
+<script src="book.js"></script>
+</body>
+</html>

@@ -76,7 +76,7 @@ footer { border-top: 1px solid var(--line); padding: 30px 0 48px; color: var(--m
 footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; }
 
 @media (max-width: 920px) {
-  nav.links a:not(.gh):not(.lang) { display: none; }
+  nav.links a:not(.gh):not(.lang):not(.book) { display: none; }
   nav.links { overflow: visible; }
 }
 @media (max-width: 720px) {
@@ -85,6 +85,13 @@ footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: 
   .hero { padding-top: 40px; }
   section { padding: 42px 0; }
   .gallery { grid-template-columns: 1fr; }
+}
+@media (max-width: 480px) {
+  /* room for the Book link beside the language and GitHub buttons */
+  nav.links { gap: 8px; }
+  nav.links a.gh { padding: 6px 9px; }
+  nav.links a.lang { padding: 5px 8px; }
+  .brand { letter-spacing: .5px; }
 }
 @media (max-width: 360px) {
   .wrap { padding: 0 12px; }

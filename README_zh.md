@@ -10,6 +10,8 @@
 
 [![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![本地部署](https://img.shields.io/badge/100%25-本地部署-2ea043) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)
 
+[![免费小书：期权只学三样](https://img.shields.io/badge/免费小书-期权只学三样-d4a72c)](https://jackson-cmd.github.io/zeus-options-terminal/zh/book/) [![下载这本书的 PDF](https://img.shields.io/badge/PDF-下载-1f6feb)](https://jackson-cmd.github.io/zeus-options-terminal/zh/book/options-learn-only-three-things-zh.pdf)
+
 <img src="docs/assets/demo_zh.gif" alt="宙斯期权终端 17 秒演示：持仓总览、策略盈亏表、风险视图、2008 年以来 SPY 牛市看跌价差的回测、K 线图墙、新闻和交易日记" width="100%">
 
 <sub>演示里的交易是编的；报价、新闻和图表是录制当天的真实数据。</sub>
@@ -87,6 +89,8 @@ ZEUS Terminal（宙斯期权终端）以 **[PolyForm Noncommercial License 1.0.0
 
 - ✅ 个人使用、学习、研究、业余交易、非营利用途。
 - ❌ **禁止商业使用** —— 不能拿去卖，不能基于它做收费服务，不能在公司业务里使用。
+
+`site/book/` 和 `site/zh/book/` 里的《期权只学三样》这本书（文字、图、漫画和 PDF）不在这个许可证范围内。它的版权归 ZEUS Options Terminal 所有（© 2026），保留所有权利，见 [site/book/COPYRIGHT.txt](site/book/COPYRIGHT.txt)。
 
 **权利人请注意：** 如果你认为本仓库的任何内容侵犯了你的权利（商标、数据、服务条款或其他），**直接提 Issue**，相关内容会尽快移除。
 

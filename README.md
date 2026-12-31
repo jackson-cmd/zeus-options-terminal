@@ -11,6 +11,8 @@ The options tools that paid websites charge for, such as every position's P/L an
 
 [![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![Self-hosted](https://img.shields.io/badge/self--hosted-100%25%20local-2ea043) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)
 
+[![Free book: Options, Learn Only Three Things](https://img.shields.io/badge/free%20book-Options%3A%20Learn%20Only%20Three%20Things-d4a72c)](https://jackson-cmd.github.io/zeus-options-terminal/book/) [![Download the book as a PDF](https://img.shields.io/badge/PDF-download-1f6feb)](https://jackson-cmd.github.io/zeus-options-terminal/book/options-learn-only-three-things.pdf)
+
 <img src="docs/assets/demo_en.gif" alt="A 17-second tour of ZEUS Terminal: the positions board, a strategy's P/L grid, the risk view, a SPY bull put spread backtested since 2008, the K-line chart wall, the news digest and the trade journal" width="100%">
 
 <sub>The trades in the tour are made up; quotes, news and charts are real data from the day it was recorded.</sub>
@@ -88,6 +90,8 @@ ZEUS Terminal is released under the **[PolyForm Noncommercial License 1.0.0](LIC
 
 - ✅ Personal use, study, research, hobby trading, non-profit use.
 - ❌ **Commercial use is prohibited** — no selling it, no paid services built on it, no use inside a company's business.
+
+The book *Options: Learn Only Three Things* under `site/book/` and `site/zh/book/` (its text, figures, comics and PDFs) is not under this license. It is © 2026 ZEUS Options Terminal, all rights reserved: see [site/book/COPYRIGHT.txt](site/book/COPYRIGHT.txt).
 
 **Rights holders:** if you believe anything in this repository infringes your rights (trademarks, data, terms of service or anything else), **open an issue** and the material will be removed promptly.
 

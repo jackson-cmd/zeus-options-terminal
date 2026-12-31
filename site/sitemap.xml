@@ -10,4 +10,14 @@
     <xhtml:link rel="alternate" hreflang="en" href="https://jackson-cmd.github.io/zeus-options-terminal/"/>
     <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://jackson-cmd.github.io/zeus-options-terminal/zh/"/>
   </url>
+  <url>
+    <loc>https://jackson-cmd.github.io/zeus-options-terminal/book/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://jackson-cmd.github.io/zeus-options-terminal/book/"/>
+    <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/"/>
+  </url>
+  <url>
+    <loc>https://jackson-cmd.github.io/zeus-options-terminal/zh/book/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://jackson-cmd.github.io/zeus-options-terminal/book/"/>
+    <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/"/>
+  </url>
 </urlset>
