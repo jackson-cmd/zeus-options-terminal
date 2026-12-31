@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 BASE = "https://jackson-cmd.github.io/zeus-options-terminal/"
 PAGES = {"en": SITE / "index.html", "zh": SITE / "zh" / "index.html"}
+BOOKS = {"en": ("book", "options-learn-only-three-things.pdf"), "zh": ("zh/book", "options-learn-only-three-things-zh.pdf")}
 
 
 class Page(HTMLParser):
@@ -125,3 +126,37 @@ def test_indexnow_key_file_matches_the_workflow():
     key = re.search(r"INDEXNOW_KEY: ([0-9a-f]{32})", wf)[1]
     assert (SITE / f"{key}.txt").read_bytes() == key.encode()          # the key itself, no newline
     assert f"SITE_URL: {BASE}" in wf and "continue-on-error: true" in wf
+
+
+def test_the_book_is_published_in_both_languages():
+    """The options book in site/book/ (English) and site/zh/book/ (Chinese): each page names the other,
+    every file it loads is in the repository, the PDF and the share card are there, and both home
+    pages link to it."""
+    sitemap = (SITE / "sitemap.xml").read_text(encoding="utf-8")
+    for lang, (folder, pdf) in BOOKS.items():
+        url = f"{BASE}{folder}/"
+        html = (SITE / folder / "index.html").read_text(encoding="utf-8")
+        p = Page()
+        p.feed(html)
+        assert [l["href"] for l in p.links if l.get("rel") == "canonical"] == [url]
+        alts = {l["hreflang"]: l["href"] for l in p.links if l.get("rel") == "alternate"}
+        assert alts == {"en": BASE + "book/", "zh-Hans": BASE + "zh/book/", "x-default": BASE + "book/"}
+        assert f"<loc>{url}</loc>" in sitemap and p.metas["og:url"] == url
+        book = [d for d in p.ld if d["@type"] == "Book"]
+        assert len(book) == 1 and book[0]["url"] == url and book[0]["encoding"]["contentUrl"] == url + pdf
+        for ref in set(re.findall(r'(?:src|href)="([^"#:]+)"', html)):      # local files only
+            assert (SITE / folder / ref).resolve().exists(), f"{folder}: {ref}"
+        assert p.imgs and all(i.get("alt") and i.get("width") and i.get("height") for i in p.imgs)
+        assert f'href="{pdf}"' in html and (SITE / folder / pdf).read_bytes()[:5] == b"%PDF-"
+        png = (SITE / folder / "card.png").read_bytes()
+        assert p.metas["og:image"] == p.metas["twitter:image"] == url + "card.png" and len(png) < 1_000_000
+        assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == (1280, 640)
+        assert '<a class="book" href="book/">' in PAGES[lang].read_text(encoding="utf-8")
+    assert "All rights reserved" in (SITE / "book" / "COPYRIGHT.txt").read_text(encoding="utf-8")
+
+
+def test_book_files_fit_the_commit_hook():
+    """tools/privacy_check.py refuses any file over 3 MB, so the PDFs are compressed before they go in."""
+    for folder, _ in BOOKS.values():
+        files = [f for f in (SITE / folder).rglob("*") if f.is_file()]
+        assert files and all(f.stat().st_size <= 3 * 1024 * 1024 for f in files)

@@ -11,6 +11,8 @@
 
 - [ZEUS Terminal](https://jackson-cmd.github.io/zeus-options-terminal/): what it does, screenshots and answers to common questions
 - [宙斯期权终端](https://jackson-cmd.github.io/zeus-options-terminal/zh/): the same page in Chinese
+- [Options: Learn Only Three Things](https://jackson-cmd.github.io/zeus-options-terminal/book/): a free short book for people new to options (spreads, selling puts, selling calls), 15 chapters that each open with a comic, to read online or download as a PDF
+- [期权只学三样](https://jackson-cmd.github.io/zeus-options-terminal/zh/book/): the same book in Chinese
 
 ## Documentation
 

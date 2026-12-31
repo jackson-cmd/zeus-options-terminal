@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>期权只学三样：价差、卖 Put、卖 Call</title>
+<meta name="description" content="写给完全没碰过期权的人的一本小书：期权只学三样，价差、卖 Put、卖 Call。15 章，每章开头一页漫画，可以按章节在线看，也可以免费下载 PDF。">
+<meta name="author" content="ZEUS Options Terminal">
+<meta name="theme-color" content="#0d1117">
+<link rel="canonical" href="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/">
+<link rel="alternate" hreflang="en" href="https://jackson-cmd.github.io/zeus-options-terminal/book/">
+<link rel="alternate" hreflang="zh-Hans" href="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/">
+<link rel="alternate" hreflang="x-default" href="https://jackson-cmd.github.io/zeus-options-terminal/book/">
+<meta property="og:type" content="book">
+<meta property="og:site_name" content="ZEUS Terminal">
+<meta property="og:title" content="期权只学三样：价差、卖 Put、卖 Call">
+<meta property="og:description" content="写给完全没碰过期权的人的一本小书：期权只学三样，价差、卖 Put、卖 Call。15 章，每章开头一页漫画，可以按章节在线看，也可以免费下载 PDF。">
+<meta property="og:url" content="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/">
+<meta property="og:image" content="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/card.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="主角站在打开的工具箱旁，里面只有三件工具：价差、卖 Put、卖 Call。">
+<meta property="og:locale" content="zh_CN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="期权只学三样：价差、卖 Put、卖 Call">
+<meta name="twitter:description" content="写给完全没碰过期权的人的一本小书：期权只学三样，价差、卖 Put、卖 Call。15 章，每章开头一页漫画，可以按章节在线看，也可以免费下载 PDF。">
+<meta name="twitter:image" content="https://jackson-cmd.github.io/zeus-options-terminal/zh/book/card.png">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="../../book/book.css">
+<link rel="icon" href="../../icons/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="../../icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../../icons/apple-touch-icon.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "Book",
+  "name": "期权只学三样",
+  "alternateName": "Options: Learn Only Three Things",
+  "description": "写给完全没碰过期权的人的一本小书：期权只学三样，价差、卖 Put、卖 Call。15 章，每章开头一页漫画，可以按章节在线看，也可以免费下载 PDF。",
+  "author": {
+    "@type": "Organization",
+    "name": "ZEUS Options Terminal",
+    "url": "https://jackson-cmd.github.io/zeus-options-terminal/"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "ZEUS Options Terminal",
+    "url": "https://jackson-cmd.github.io/zeus-options-terminal/"
+  },
+  "copyrightHolder": {
+    "@type": "Organization",
+    "name": "ZEUS Options Terminal",
+    "url": "https://jackson-cmd.github.io/zeus-options-terminal/"
+  },
+  "copyrightYear": 2026,
+  "datePublished": "2026-12-31",
+  "inLanguage": "zh-Hans",
+  "url": "https://jackson-cmd.github.io/zeus-options-terminal/zh/book/",
+  "image": "https://jackson-cmd.github.io/zeus-options-terminal/zh/book/card.png",
+  "bookFormat": "https://schema.org/EBook",
+  "numberOfPages": 65,
+  "isAccessibleForFree": true,
+  "encoding": {
+    "@type": "MediaObject",
+    "encodingFormat": "application/pdf",
+    "contentUrl": "https://jackson-cmd.github.io/zeus-options-terminal/zh/book/options-learn-only-three-things-zh.pdf"
+  }
+}
+</script>
+<script>document.documentElement.className = "js";</script>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="../">⚡ 宙斯期权终端<span>ZEUS Terminal</span></a>
+  <nav class="links" aria-label="页面导航">
+    <a href="../#features">功能</a>
+    <a href="../#brokers">券商</a>
+    <a href="../#screenshots">截图</a>
+    <a href="../#start">快速开始</a>
+    <a href="../#faq">常见问题</a>
+    <a class="book" href="./" aria-current="page">期权书</a>
+    <a class="lang" href="../../book/" hreflang="en" lang="en">English</a>
+    <a class="gh" href="https://github.com/jackson-cmd/zeus-options-terminal">GitHub</a>
+  </nav>
+</div></header>
+
+<div class="book" data-book="期权只学三样" data-sep="｜" data-resume="接着读：">
+  <aside class="toc" aria-label="目录">
+    <details id="tocbox" open>
+      <summary data-more="展开" data-less="收起">目录<span id="tocnow"></span></summary>
+      <a class="home" href="#cover"><span class="n"></span><span>封面</span></a>
+<a href="#preface"><span class="n"></span><span>写在前面</span></a>
+<p class="part">第一部分　先把五件事想明白</p>
+<a href="#ch1"><span class="n">1</span><span>期权是一份带日期的合同</span></a>
+<a href="#ch2"><span class="n">2</span><span>对面是谁</span></a>
+<a href="#ch3"><span class="n">3</span><span>价格里藏着概率</span></a>
+<a href="#ch4"><span class="n">4</span><span>时间是敌人，也是朋友</span></a>
+<a href="#ch5"><span class="n">5</span><span>不要 all in</span></a>
+<p class="part">第二部分　只学三样</p>
+<a href="#ch6"><span class="n">6</span><span>四个动作里，只学三样</span></a>
+<a href="#ch7"><span class="n">7</span><span>卖 Put：收钱，等着便宜买</span></a>
+<a href="#ch8"><span class="n">8</span><span>卖 Call：把手里的股票租出去</span></a>
+<a href="#ch9"><span class="n">9</span><span>价差：先把最坏的情况封顶</span></a>
+<a href="#ch10"><span class="n">10</span><span>三样怎么组合</span></a>
+<p class="part">第三部分　从下单到平仓</p>
+<a href="#ch11"><span class="n">11</span><span>开仓前问自己五个问题</span></a>
+<a href="#ch12"><span class="n">12</span><span>怎么成交</span></a>
+<a href="#ch13"><span class="n">13</span><span>止盈</span></a>
+<a href="#ch14"><span class="n">14</span><span>止损和盯盘</span></a>
+<p class="part">第四部分　日记</p>
+<a href="#ch15"><span class="n">15</span><span>我犯得最多的错</span></a>
+<a href="#last"><span class="n"></span><span>最后</span></a>
+<p class="part">附录</p>
+<a href="#a1"><span class="n">A</span><span>一页速查</span></a>
+<a href="#a2"><span class="n">B</span><span>日记模板</span></a>
+<a href="#a3"><span class="n">C</span><span>词汇对照</span></a>
+<a href="#a4"><span class="n">D</span><span>数字从哪来</span></a>
+<a href="#a5"><span class="n">E</span><span>我做的工具</span></a>
+    </details>
+  </aside>
+
+  <main class="paper">
+<article id="cover" class="cover" data-title="封面">
+  <h1>期权只学三样</h1>
+  <p class="sub">价差、卖 Put、卖 Call</p>
+  <p class="who">写给完全没碰过期权的人。</p>
+  <p class="by">ZEUS Options Terminal 著</p>
+  <img src="img/cover.webp" width="1000" height="392" alt="主角站在打开的工具箱旁，里面只有三件工具：价差、卖 Put、卖 Call。">
+  <p class="acts">
+    <a id="resume" href="#preface" hidden>接着读：</a>
+    <a class="go" href="#preface">从头开始读</a>
+    <a href="options-learn-only-three-things-zh.pdf">下载 PDF（65 页）</a>
+  </p>
+  <p class="note">一共 15 章。每章开头是一页漫画，最后有几句要记住的话。左边点章节，或者按键盘的左右方向键翻章。</p>
+  <p class="note">这是个人笔记，不是投资建议。</p>
+  <p class="note">© 2026 ZEUS Options Terminal。保留所有权利，未经作者许可不得转载。</p>
+</article>
+
+<article id="preface" data-title="写在前面"><h1>写在前面</h1>
+<p>我下过成千上万笔订单。</p>
+<p>小盘股、meme 股我都玩过。meme 股是网上一群人起哄炒起来的股票。我玩过前一天大涨、第二天直接跌掉七成的小盘股，也玩过一路暴涨的。各种策略，各种组合，我都试过。</p>
+<p>一开始我特别爱下单。每天下很多笔，一直玩。跟打德扑一样，就是好玩。</p>
+<p>后来我开始写日记，每一笔都记：为什么开，当时什么心情，怎么平的，错在哪。再后来慢慢看书，看视频，看华尔街的人怎么做。一路走过很多很多坑。</p>
+<p>这本书是踩完这些坑之后剩下的东西。它很短，因为剩下的确实不多。</p>
+<h2>为什么写这本书</h2>
+<p>几乎所有卖给你的服务，都没法让你赚钱。它们只想赚你的钱。有人想卖给你一套策略的时候，你就是他的 alpha。alpha 是行话，意思是比市场多赚的那部分钱。</p>
+<p>真正赚钱的策略，没有人会告诉你。他会自己偷偷用，自己赚。研究报告也完全没用。</p>
+<p>我也一样。这本书不讲赚钱的策略。有用的策略，我不会分享。一分享，知道的人越多，它就越不是我的 alpha。我觉得没用的，我也不想拿出来讲。</p>
+<p>那我写什么？写我踩过的坑。期权里踩一次坑，可能一下子就丢掉一笔很重要的钱。这本书只想让你少踩几个。</p>
+<p>这本书细节讲得不多，讲的更多是道理和心态。讲期权的书已经有很多，别的书讲过的，我尽量不重复。哪里读不通，可以去找专门讲那一块的书。</p>
+<h2>市场迷人，也危险</h2>
+<p>市场是一个能看清自己的地方。看清了，才能一点点把自己改好。</p>
+<p>它的反馈很快。人生里做错一个决定，往往要过很多年才知道。市场里做错了，很快就知道。所以它会让人上瘾。</p>
+<h2>期权赚的三种钱</h2>
+<p>你是散户，用期权能赚的钱只有三种。</p>
+<p>想赚大钱，就押方向。涨跌看对了，一笔能赚好几倍。但看对的时候少，胜率低。</p>
+<p>想稳一点、胜率高一点，就赚时间的钱，或者赚波动率的钱。</p>
+<p>时间的钱：期权每过一天就便宜一点，卖的人收的就是这一点。</p>
+<p>波动率的钱：波动率是市场估计这只股票接下来晃得多厉害。大家害怕的时候，期权卖得贵。等市场平静下来，它就便宜了。贵的时候卖出去的人，赚的是这个差。</p>
+<p>这两种钱每次赚得少，偶尔一次会亏得很大。</p>
+<p>期权就是这三个方向，各对应一个希腊字母：方向是 delta，时间是 theta，波动率是 vega。券商的软件里，每张期权旁边都列着这三个数。</p>
+<p>这本书的三样东西也这么分：价差押方向，卖 Put 和卖 Call 赚时间和波动率的钱。</p>
+<h2>全书的逻辑</h2>
+<ol><li>期权是一份带日期的合同。付一点钱，换一个到期之前按约定价格买或者卖的权利。</li><li>合同的价格里藏着市场算好的概率，这个概率很准。</li><li>对面是华尔街。散户的消息、速度、成本都比不过它，不要想着赢它。</li><li>所以，我没有比市场多知道点什么的时候，开单就是按概率输钱。</li><li>期权最大的缺点是时间。到了日子就作废，可能一文不值。</li><li>期权的做法有几十种，我只留三样：价差、卖 Put、卖 Call。这三样在下单前就知道最坏亏多少，而且钱或者股票已经备好。</li><li>每次只押一小份。期权可以赢很多次，输一次就清空。</li><li>预测不了的时候，就拿着指数不动。</li></ol>
+<h2>怎么读</h2>
+<p>每一章开头是一页漫画，用生活里的事把这一章讲一遍。后面是图和例子。最后有一个框，写着这一章要记住的几句话。</p>
+<p>赶时间的人只看漫画和每章最后的框，也能读完。</p>
+<p>英文的词我都留着，因为券商的软件里用的就是这些词。每个词第一次出现时会解释，书的最后有一张对照表。</p>
+<p>这是我的笔记，不是投资建议。书里的做法，我自己用的时候也亏过钱。</p>
+<nav class="pn"><a class="prev" href="#cover"><small>上一章</small>封面</a><a class="next" href="#ch1"><small>下一章</small>第 1 章　期权是一份带日期的合同</a></nav></article>
+
+<article id="ch1" data-title="第 1 章　期权是一份带日期的合同"><p class="chno">第 1 章</p><h1>期权是一份带日期的合同</h1>
+<p class="lead">期权就是一张纸。付一点钱，换一个「到某一天之前，按说好的价格买」的权利。</p>
+<figure class="comic"><img src="img/ch01.webp" width="1000" height="836" alt="四格漫画：看中一套 100 万的房，付 3 万定金签一张三个月内按 100 万买的约定。涨到 120 万，这张纸值 20 万；没涨，亏掉定金。"></figure>
+<h2>这张纸在股市里叫 Call</h2>
+<p>把房子换成股票，上面的故事一个字都不用改。这张纸叫 Call，中文叫看涨期权。它有四样东西，和买房那张纸一一对应。</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>买房那张纸</th><th>期权里叫什么</th><th>例子</th></tr></thead><tbody><tr><td>哪一套房</td><td>标的（underlying）</td><td>某只股票，现在 100 块</td></tr><tr><td>说好的价格 100 万</td><td>行权价（strike）</td><td>100</td></tr><tr><td>三个月内</td><td>到期日（expiration）</td><td>三个月后的星期五</td></tr><tr><td>定金 3 万</td><td>权利金（premium）</td><td>3.00</td></tr></tbody></table></div>
+<p>有两个细节。一张期权管 100 股，报价写的是每一股的价钱。所以报价 3.00 的 Call，买一张要付 $300。</p>
+<p>到期之前，这张纸本身可以随时转手卖掉。大多数人不会真的去按 100 块买股票，而是等这张纸涨价之后，把纸卖了。</p>
+<h2>另一种纸叫 Put</h2>
+<figure class="comic"><img src="img/ch01b.webp" width="1000" height="338" alt="三格漫画：给车买保险，出了事故保险公司赔，一年平安保费就没了。"></figure>
+<p>给车买保险也是一张纸。付了保费，出了事，保险公司按说好的金额赔。</p>
+<p>股市里这张纸叫 Put，看跌期权。比如我有一只 100 块的股票，怕它大跌。我付 1.50，也就是一张 $150，买一张行权价 95 的 Put。一个月内不管它跌到多少，我都能按 95 卖出去。没跌，这 $150 就像保费一样没了。</p>
+<h2>它能拿来干两件事</h2>
+<p>第一件是押方向。我觉得一只股票要涨，买 Call；觉得要跌，买 Put。花的钱比买股票少得多。看对了赚得多，看错了最多亏掉付出去的钱。</p>
+<p>第二件是当保险。手里有股票，怕跌，买 Put。</p>
+<p>两件事用的是同一种纸。区别只在于，我是有东西要保护，还是单纯想押一个方向。</p>
+<h2>它和股票哪里不一样</h2>
+<p>股票买了可以一直拿着。期权有到期日。到了那天，没用上的权利直接作废。</p>
+<p>漫画的最后一格就是这个意思：房价没涨，定金一分不退。这件事后面要用一整章来讲。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>期权是一张合同：付权利金，换一个到期前按行权价买（Call）或者卖（Put）的权利。</li><li>一张管 100 股，报价 3.00 就是 $300。</li><li>两个用处：押方向，或者给手里的股票买保险。</li><li>它有到期日，到期没用上就作废。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#preface"><small>上一章</small>写在前面</a><a class="next" href="#ch2"><small>下一章</small>第 2 章　对面是谁</a></nav></article>
+
+<article id="ch2" data-title="第 2 章　对面是谁"><p class="chno">第 2 章</p><h1>对面是谁</h1>
+<p class="lead">我买的每一张期权，都有人卖给我。大多数时候，那个人是做市商。</p>
+<figure class="comic"><img src="img/ch02.webp" width="1000" height="836" alt="四格漫画：机场换汇柜台挂着买入 7.00、卖出 7.30 两个价，换过去再换回来亏 30 块。期权市场里这个柜台叫做市商。"></figure>
+<h2>市场里有四种人</h2>
+<figure class="chart"><img src="img/market.svg" width="359" height="135" loading="lazy" alt="一张期权从下单到成交，要经过这几家。"><figcaption><b>图 2.1</b>　一张期权从下单到成交，要经过这几家。</figcaption></figure>
+<p><strong>交易所</strong>是一个场地，把想买的和想卖的配成对。</p>
+<p><strong>清算所</strong>在美国叫 OCC。每一张期权成交之后，它站在买卖双方中间做担保。所以我不用担心对面的人赖账。</p>
+<p><strong>做市商</strong>就是机场的那个柜台。它同时挂出买价和卖价，谁来都接。它不赌涨跌，赚的是两个价格中间的差。</p>
+<p>剩下的是基金、公司和像我这样的散户。有人来押方向，有人来给手里的股票买保险。</p>
+<h2>屏幕上的几个数</h2>
+<p>打开任何一个券商的软件，一张期权旁边都有这几个数。</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>英文</th><th>中文</th><th>意思</th></tr></thead><tbody><tr><td>Bid</td><td>买价</td><td>现在有人愿意出的最高价。我要卖，马上能卖到的就是它。</td></tr><tr><td>Ask</td><td>卖价</td><td>现在有人愿意卖的最低价。我要买，马上能买到的就是它。</td></tr><tr><td>Mid</td><td>中间价</td><td>买价和卖价的平均数。</td></tr><tr><td>Last</td><td>最新成交价</td><td>上一笔成交的价格。可能是几小时前的，不能当现在的价格用。</td></tr><tr><td>Volume</td><td>成交量</td><td>今天成交了多少张。</td></tr><tr><td>Open Interest</td><td>未平仓量</td><td>市场上还有多少张没有了结。</td></tr></tbody></table></div>
+<p>买价和卖价之间的差，是柜台的利润，也是我一进一出要付的钱。成交量和未平仓量很小的期权，没什么人交易，差价就宽。第 12 章专门讲怎么对付它。</p>
+<h2>这是一个零和的地方</h2>
+<p>公司会赚钱，所以长期拿着股票，所有股东加起来是赚的。期权不产生钱。一张合同上，我赚的每一块都是对面亏的。再扣掉差价和手续费，所有人加起来是亏的。</p>
+<p>所以在这里想赚钱，只有两条路。一条是我比对面多知道点什么。另一条是我根本不为赚钱来，我是来买保险的，愿意付这个钱。</p>
+<p>哪条都不占的时候，我就是那个在机场柜台来回换钱的人。</p>
+<h2>散户不要想着赢华尔街</h2>
+<p>对面的做市商和机构，是拿这件事当全职工作的。和他们比，我差在四个地方。</p>
+<ul><li><strong>消息。</strong>他们有专人和机器盯着每一家公司。等我在新闻里看到，价格已经动过了。</li><li><strong>速度。</strong>他们的机器一眨眼能改几十次报价。我点一下手机要好几秒。</li><li><strong>订单。</strong>做市商看得到两边排着多少单子。我只看得到屏幕上的一个买价和一个卖价。</li><li><strong>成本。</strong>他们赚差价，我付差价。</li></ul>
+<p>所以猜明天涨跌、抢消息、做短线，这些是他们最擅长的事，我不去比。</p>
+<p>网上能看到别人下的「大单」，看着像内部消息。其实那是公开的，所有人同时都看得到。而且我不知道那张单子是在押方向，还是在给手里的股票买保险。我跟过很多次，结果在下一章。</p>
+<p>散户也有两样机构没有的东西。</p>
+<ul><li><strong>可以不做。</strong>基金经理每个季度要交成绩，不能空着手。我可以等一个月，只在说得服自己的时候下一单。</li><li><strong>钱少。</strong>我的单子只有几张，进出都推不动价格。机构要买几万张，进场要好几天。</li></ul>
+<p>这本书后面的办法，都是绕着华尔街走的。大部分钱放在指数里，跟着所有公司一起赚，不用赢谁。期权只在自己有理由的时候用，时间给够。下单只用限价单，只做差价窄的，在成本上少吃亏。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>对面通常是做市商。它不赌方向，赚买价和卖价之间的差。</li><li>清算所担保合同兑现，不用担心对方赖账。</li><li>买只能按卖价（Ask），卖只能按买价（Bid）。差价是我的成本。</li><li>期权是零和的。没有比别人多知道什么，也不是来买保险，就不该进场。</li><li>散户的消息、速度、成本都比不过华尔街，不要想着赢它。散户能做的是少做、多等、少付差价。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch1"><small>上一章</small>第 1 章　期权是一份带日期的合同</a><a class="next" href="#ch3"><small>下一章</small>第 3 章　价格里藏着概率</a></nav></article>
+
+<article id="ch3" data-title="第 3 章　价格里藏着概率"><p class="chno">第 3 章</p><h1>价格里藏着概率</h1>
+<p class="lead">期权的价格是市场给的一份天气预报。我核对过，它很准。</p>
+<figure class="comic"><img src="img/ch03.webp" width="1000" height="836" alt="四格漫画：天气预报说 30% 下雨，结果下了，其实预报是准的。期权价格也是这样一份预报：SPY 二十一年里，预报 30%，实际 29%。"></figure>
+<h2>价格怎么变成概率</h2>
+<p>一只股票现在 100 块。35 天后它会在哪？没人知道。但市场对每一种可能都有一个估计，画出来是图 3.1 这条曲线。</p>
+<figure class="chart"><img src="img/prob.svg" width="279" height="173" loading="lazy" alt="股票现在 100 块。市场估计，35 天后跌到 95 以下的可能大约是 29%。"><figcaption><b>图 3.1</b>　股票现在 100 块。市场估计，35 天后跌到 95 以下的可能大约是 29%。</figcaption></figure>
+<p>行权价 95 的 Put 卖 1.50，就是按这三成的可能定出来的。可能性越大，这张纸越贵。</p>
+<p>券商的软件里，每张期权旁边有个数叫 delta。新手可以先把它粗略读成「到期时这张期权还值钱的概率」。delta 0.30，大约就是三成。很多软件还会直接给一个盈利概率，英文缩写是 POP。</p>
+<p>到期时还值钱，行话叫价内（ITM）：Call 的行权价低于股价，或者 Put 的行权价高于股价。反过来叫价外（OTM），到期作废。</p>
+<h2>它准不准</h2>
+<p>我拿 SPY 二十一年的期权数据对过，结果在图 3.2。</p>
+<figure class="chart"><img src="img/calib.svg" width="219" height="202" loading="lazy" alt="SPY 二十一年里，开仓时的 delta 和到期时价内的比例。黑线是 Call 和 Put 合起来算。"><figcaption><b>图 3.2</b>　SPY 二十一年里，开仓时的 delta 和到期时价内的比例。黑线是 Call 和 Put 合起来算。</figcaption></figure>
+<p>开仓时 delta 越大，到期价内的比例就越高，顺序一点不乱。Call 和 Put 合起来算，delta 0.30 的有 29% 到期价内，0.40 的有 40%，0.50 的有 50%。</p>
+<p>分开看，Put 实际比 delta 说的少一些，Call 多一些。原因是这二十一年指数总体在涨，而且大家愿意多付钱买下跌的保险。</p>
+<h2>准，意味着什么</h2>
+<p>盈利概率 39% 的单子，做一百笔，大约赢 39 笔。输掉的 61 笔不是运气差，价格本来就是这么定的。</p>
+<p>我自己的单子正好演示了这件事。我赢一次赚的钱，大约是输一次亏的一倍半。拿整数算：赢一次赚 150，输一次亏 100，胜率 36%：</p>
+<p class="formula">0.36 × 150 − 0.64 × 100 = −10</p>
+<p>平均每笔亏 10 块。这样的赔率，胜率要到 40% 才打平，我差了几个点。看着差得不多，单子一多，亏掉的就是一大笔钱。</p>
+<h2>什么时候概率站在我这边</h2>
+<p>我比市场多知道点什么的时候。日记里有证据。</p>
+<figure class="chart"><img src="img/conf.svg" width="339" height="174" loading="lazy" alt="日记里我给每一笔填的把握。左边是胜率。右边是合起来赚还是亏，柱子的长短是相对大小。"><figcaption><b>图 3.3</b>　日记里我给每一笔填的把握。左边是胜率。右边是合起来赚还是亏，柱子的长短是相对大小。</figcaption></figure>
+<p>图 3.3 是结果。有把握和一般的单子，胜率在一半上下，合起来赚钱。没把握和纯赌的，胜率只有两成上下，合起来亏钱，亏的比前面赚的还多。</p>
+<p>信号从哪来，结果也不一样。自己看图得出结论的单子，胜率 52%，合起来赚钱。在网上看别人的大单、跟进去的，胜率 34%，合起来亏钱。一笔可以有几个来源，所以这两类有重叠。</p>
+<p>跟单的胜率是 34%，和软件给这些单子算的盈利概率差不多。别人的单子里没有我自己的信息，所以结果就是概率本身。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>期权的价格里有市场算好的概率。delta 可以粗略当概率读。</li><li>这个概率是准的：SPY 二十一年里，delta 0.30 的期权有 29% 到期价内。</li><li>没有自己的理由，结果就是概率本身，再扣掉成本。</li><li>说得服自己的单子才值得开。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch2"><small>上一章</small>第 2 章　对面是谁</a><a class="next" href="#ch4"><small>下一章</small>第 4 章　时间是敌人，也是朋友</a></nav></article>
+
+<article id="ch4" data-title="第 4 章　时间是敌人，也是朋友"><p class="chno">第 4 章</p><h1>时间是敌人，也是朋友</h1>
+<p class="lead">期权有保质期，股票没有。</p>
+<figure class="comic"><img src="img/ch04.webp" width="1000" height="836" alt="四格漫画：牛奶有保质期，到期只能倒掉；股票没有保质期，SPY 等了 21 年变成 6.2 倍。"></figure>
+<h2>时间每天都在吃期权</h2>
+<figure class="chart"><img src="img/theta.svg" width="305" height="173" loading="lazy" alt="一张行权价等于股价的 Call，股价不动，它的价格随时间怎么掉。"><figcaption><b>图 4.1</b>　一张行权价等于股价的 Call，股价不动，它的价格随时间怎么掉。</figcaption></figure>
+<p>一张期权，就算股价一动不动，也在一天天变便宜。图 4.1 里这张 Call，剩 90 天值 6.41，剩 30 天值 3.59，剩 7 天只值 1.70。最后一个月掉得最快。行话叫时间损耗，英文是 theta。</p>
+<p>买期权的人，每天一睁眼就先亏一点。</p>
+<h2>我自己的单子：时间给得不够</h2>
+<figure class="chart"><img src="img/dte.svg" width="339" height="174" loading="lazy" alt="我的单子按开仓时离到期还有几天分组。30 天是一条分界线。"><figcaption><b>图 4.2</b>　我的单子按开仓时离到期还有几天分组。30 天是一条分界线。</figcaption></figure>
+<p>图 4.2 按开仓时留的天数分了组。30 天以内到期的，胜率 29%，合起来亏钱。30 天以上的，胜率 46%，合起来赚钱。</p>
+<p>同一个人，同样的看法，差别只是给自己留了多少时间。方向看对了，但它晚两周才涨，短的那张已经作废了。</p>
+<h2>放着不管会怎样</h2>
+<figure class="chart"><img src="img/expiry.svg" width="337" height="168" loading="lazy" alt="我的价差：实际的结果，和假设全部拿到到期的结果。"><figcaption><b>图 4.3</b>　我的价差：实际的结果，和假设全部拿到到期的结果。</figcaption></figure>
+<p>我没有一笔是放着不管的，都在中途平掉了。如果我的价差全部放到到期，56% 会归零，亏的钱是我实际亏的六倍（图 4.3）。</p>
+<p>股票可以买了不看，当然它也可能跌成零。期权不行。放着不看，过半会归零。它必须盯着，必须有止盈和止损。这是第 13、14 章的事。</p>
+<h2>时间也是朋友</h2>
+<p>对卖期权的人是。买的人每天亏掉的那一点，是卖的人赚的。后面讲卖 Put 和卖 Call，靠的就是这个。</p>
+<p>对拿着指数的人也是。SPY 从 2005 年 1 月到 2026 年 11 月涨成了 6.2 倍，平均一年 8.7%，还没算分红。一年 8.7% 听着不多，放二十一年就是六倍。这是复利。</p>
+<h2>大涨大跌只有那么几天</h2>
+<figure class="chart"><img src="img/bigdays.svg" width="339" height="180" loading="lazy" alt="左：SPY 每天涨跌的分布。右：2005 年初的 1 块钱到 2026 年 11 月变成多少，以及错过涨得最多的几天之后变成多少。"><figcaption><b>图 4.4</b>　左：SPY 每天涨跌的分布。右：2005 年初的 1 块钱到 2026 年 11 月变成多少，以及错过涨得最多的几天之后变成多少。</figcaption></figure>
+<p>这二十一年一共 5,490 个交易日。75% 的日子，SPY 的涨跌不到 1%（图 4.4 左）。涨跌超过 3% 的只有 143 天。</p>
+<p>但结果是那几天决定的（图 4.4 右）。错过涨得最多的 10 天，6.2 倍变成 2.7 倍。错过 30 天，只剩 1.1 倍，等于白拿了二十一年。</p>
+<p>更麻烦的是，涨得最多的那几天都在大跌当中：2008 年 10 月，2020 年 3 月，2025 年 4 月。没有人能提前知道是哪几天。所以预测不了的时候，办法只有一个：一直在场。SPY 和 QQQ 回报高，原因就是它们一直在场。</p>
+<p>人也差不多。大部分日子平平常常，改变结果的就那么几次。能做的是别在那几次到来之前出局。</p>
+<p>期权做不到一直在场，它到期就结束了。所以我的大部分钱放在指数里不动，期权只用一小部分。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>期权每天都在变便宜，最后一个月最快。</li><li>我 30 天内到期的单子合起来亏钱，30 天以上的合起来赚钱。时间要给够。</li><li>期权不能放着不管：全部拿到到期，56% 归零。</li><li>指数的回报来自少数几天。预测不了，就一直拿着。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch3"><small>上一章</small>第 3 章　价格里藏着概率</a><a class="next" href="#ch5"><small>下一章</small>第 5 章　不要 all in</a></nav></article>
+
+<article id="ch5" data-title="第 5 章　不要 all in"><p class="chno">第 5 章</p><h1>不要 all in</h1>
+<p class="lead">期权可以赢很多次，输一次就清空。所以每次只押一小份。</p>
+<figure class="comic"><img src="img/ch05.webp" width="1000" height="836" alt="四格漫画：德扑拿到一对 A，赢面 85%，连着全押 5 次全赢的机会只有 44%，输一次就清空。"></figure>
+<h2>胜率高也不能全押</h2>
+<p>德州扑克里最好的起手牌是一对 A。对一手随机的牌，它的赢面大约是 85%。就算每次都拿到这样的牌，连着全押 5 次，全赢的机会是</p>
+<p class="formula">0.85<sup>5</sup> ≈ 44%</p>
+<p>不到一半。</p>
+<figure class="chart"><img src="img/allin.svg" width="338" height="180" loading="lazy" alt="左：每次都押上全部，账户还在的概率。右：亏掉一部分之后，要涨多少才回本。"><figcaption><b>图 5.1</b>　左：每次都押上全部，账户还在的概率。右：亏掉一部分之后，要涨多少才回本。</figcaption></figure>
+<p>图 5.1 左边是三种胜率下，连续全押之后账户还在的概率。胜率 90%，押到第 7 次，活下来的机会就不到一半了。</p>
+<p>全押赢了能翻倍，这是真的。但只要一直这么押，归零只是时间问题。</p>
+<h2>亏了之后，回本更难</h2>
+<p>图 5.1 右边：亏 10% 要涨 11% 才回本，亏 50% 要涨 100%，亏 90% 要涨 900%。亏得越多，坑越深。所以下单前先看可能亏多少，再看可能赚多少。</p>
+<p>小概率的事不要去赌。以小博大，算起来可能赚钱，但我没有那么多本钱一次次去试。保住本钱，比大赚一笔重要。</p>
+<h2>我的仓位规矩</h2>
+<ul><li>一笔单子最多亏掉账户的 2%。这一条写在我日记的开仓清单里。</li><li>所有期权仓位同时亏光，账户最多少 20%。</li><li>没有思路的时候不开单。空着不亏钱。</li></ul>
+<h2>沉得住气</h2>
+<p>做期权和炒股一样，大部分时间是在等。等一个说得服自己的理由，等价格到自己想要的位置。</p>
+<p>我亏得最快的时候，都是坐不住的时候。日记里有一栏填当时的心情。标了「报复」「生气」「恐慌」的单子，每一类合起来都是亏的。</p>
+<p>亏了之后马上开一单想赢回来，和在牌桌上输急了全押是一回事。现在我亏了，当天就不再开新单。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>胜率 85%，连续全押 5 次，全赢的机会只有 44%。</li><li>亏 50% 要涨 100% 才回本。先看最多亏多少。</li><li>一笔最多亏账户的 2%。</li><li>没思路不开单。亏了，当天不再开。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch4"><small>上一章</small>第 4 章　时间是敌人，也是朋友</a><a class="next" href="#ch6"><small>下一章</small>第 6 章　四个动作里，只学三样</a></nav></article>
+
+<article id="ch6" data-title="第 6 章　四个动作里，只学三样"><p class="chno">第 6 章</p><h1>四个动作里，只学三样</h1>
+<p class="lead">期权只有四个基本动作。单独买，时间天天吃我。单独卖，亏起来没有底。所以要么成对用，要么备足了再卖。</p>
+<figure class="comic"><img src="img/ch06.webp" width="1000" height="836" alt="四格漫画：买 Call 是付定金的买家，卖 Call 是收定金的房东，买 Put 是买保险的车主，卖 Put 是开保险公司的。"></figure>
+<h2>四个动作</h2>
+<figure class="chart"><img src="img/four.svg" width="339" height="267" loading="lazy" alt="四个基本动作到期时的盈亏。横轴是到期时的股价，行权价都是 100。"><figcaption><b>图 6.1</b>　四个基本动作到期时的盈亏。横轴是到期时的股价，行权价都是 100。</figcaption></figure>
+<p>图 6.1 画的是四个动作到期时的盈亏。下面的表是文字版。</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>动作</th><th>先付还是先收</th><th>什么时候赚</th><th>最多亏</th><th>时间帮谁</th></tr></thead><tbody><tr><td>买 Call</td><td>付钱</td><td>大涨</td><td>付出去的钱</td><td>对面</td></tr><tr><td>买 Put</td><td>付钱</td><td>大跌</td><td>付出去的钱</td><td>对面</td></tr><tr><td>卖 Call</td><td>收钱</td><td>没大涨</td><td>没有上限</td><td>我</td></tr><tr><td>卖 Put</td><td>收钱</td><td>没大跌</td><td>一直亏到股票归零</td><td>我</td></tr></tbody></table></div>
+<p>买的两个，亏损有限，但时间每天在吃。卖的两个，时间帮我，但亏起来可以很大。</p>
+<h2>三样</h2>
+<p>把缺点补上，剩下三种做法。</p>
+<ol><li>卖 Put，账户里放好买股票的现金。</li><li>卖 Call，手里已经有那 100 股。</li><li>价差：同时一买一卖，买的那张给卖的那张兜底。</li></ol>
+<p>这三样有一个共同点：下单的那一刻，最坏的情况已经备好了。备的是现金、股票，或者另一张期权。前两种的英文名是 cash-secured put 和 covered call。</p>
+<p>备足的好处是，行情再坏，券商也不会追着我补钱。最坏的结果在下单前就写在纸上了。</p>
+<h2>为什么别的不用学</h2>
+<p>期权书里还有几十个名字：铁鹰、蝶式、跨式、日历。拆开看，都是这四个动作再多拼几条腿。腿越多，成交越贵，第 12 章有数字。</p>
+<p>我试过。铁鹰做了几笔，全亏。腿一多，单子很难成交。</p>
+<p>所以我只做最简单的那种价差，英文叫 vertical spread，第 9 章讲。</p>
+<p>单独买 Call、买 Put 也不用另学。价差里已经有「买」这个动作，只是多卖一张，把成本降下来，把时间吃掉的那部分抵掉一些。</p>
+<p>先交代一句。我做的几乎全是价差，卖 Put 和卖 Call 我做得少。所以下面两章的数据用的是 SPY 二十一年的历史，价差那一章用我自己的单子。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>四个动作：买 Call、买 Put、卖 Call、卖 Put。</li><li>买的怕时间，卖的怕大亏。</li><li>只做三样：备好现金卖 Put，拿着股票卖 Call，一买一卖做价差。</li><li>下单那一刻，最坏的情况已经备好。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch5"><small>上一章</small>第 5 章　不要 all in</a><a class="next" href="#ch7"><small>下一章</small>第 7 章　卖 Put：收钱，等着便宜买</a></nav></article>
+
+<article id="ch7" data-title="第 7 章　卖 Put：收钱，等着便宜买"><p class="chno">第 7 章</p><h1>卖 Put：收钱，等着便宜买</h1>
+<p class="lead">卖 Put 就是收一笔钱，答应别人：跌到这个价，我来接。</p>
+<figure class="comic"><img src="img/ch07.webp" width="1000" height="836" alt="四格漫画：邻居的车要价 10 万，我答应一个月内按 9.5 万收，先拿 1,500。没跌白拿，跌到 8 万也得按 9.5 万收。"></figure>
+<h2>换成股票</h2>
+<p>一只股票现在 100 块，我本来就想在 95 买。我卖一张 35 天后到期、行权价 95 的 Put，收 1.50，一张是 $150。同时在账户里放好 $9,500，这笔钱到期前不动。</p>
+<figure class="chart"><img src="img/csp.svg" width="341" height="184" loading="lazy" alt="卖一张行权价 95 的 Put，收 1.50。虚线是当时直接花 100 块买股票。"><figcaption><b>图 7.1</b>　卖一张行权价 95 的 Put，收 1.50。虚线是当时直接花 100 块买股票。</figcaption></figure>
+<p>到期那天只有两种结果（图 7.1）。</p>
+<ul><li>股价在 95 以上。Put 作废，$150 归我，$9,500 可以动了。</li><li>股价在 95 以下。我必须按 95 买进 100 股。算上收的 1.50，实际成本是 93.50。</li></ul>
+<p>最多赚 $150。最坏的情况是买进之后股票一路跌到零，亏 $9,350。直接买股票的人最坏也是这样，只是他多亏 $650。</p>
+<p>和图 7.1 里的虚线比：股价只要没涨过 101.50，卖 Put 都比当时直接买股票强。涨过了，就是直接买的人赚得多。</p>
+<h2>胜率很高，但不是白捡</h2>
+<p>行权价 95 的 Put，delta 大约 0.29。按第 3 章的读法，大约七成的时候我白收钱。</p>
+<p>我用 SPY 回头算过：2005 年到 2026 年，每个月卖一张 30 天左右到期、delta 0.30 的 Put，一共 261 个月。</p>
+<figure class="chart"><img src="img/cspbt.svg" width="331" height="166" loading="lazy" alt="SPY，每个月卖一张 Put，每个月的盈亏。蓝色是赚的月份，红色是亏的月份。"><figcaption><b>图 7.2</b>　SPY，每个月卖一张 Put，每个月的盈亏。蓝色是赚的月份，红色是亏的月份。</figcaption></figure>
+<p>图 7.2 是每个月的结果。85% 的月份赚钱，平均每次收 $276。看着很舒服。但赚的月份平均赚 $268，亏的月份平均亏 $691。2020 年 3 月一个月亏了 $4,307，等于 16 个月的平均盈利。</p>
+<p>二十一年合计赚 $32,646。按占用的现金算，一年大约 5.4%，比同期一直拿着 SPY 的 8.7% 低。</p>
+<p>所以卖 Put 不是印钞机。它适合一种情况：我本来就想在这个价买这只股票。没跌到，我白收一笔钱。跌到了，我按想要的价格买进，还多收了权利金。</p>
+<h2>我的规矩</h2>
+<ul><li>只卖自己愿意长期拿着的东西，比如指数。被要求买进之后要拿得住。</li><li>行权价定在自己真愿意买的价格，不看哪个权利金多。</li><li>现金备足。不借钱。</li><li>先想好：这 100 股买下来，占我账户多大一块。</li></ul>
+<aside class="keep"><h3>这一章记住</h3><ul><li>卖 Put：收权利金，答应在行权价买进。</li><li>最多赚收的钱。最坏是按行权价买进之后，股票继续跌。</li><li>SPY 二十一年：85% 的月份赚钱，但一次大亏吃掉 16 个月的盈利，总回报不如一直拿着。</li><li>只在「本来就想在这个价买」的时候用，现金备足。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch6"><small>上一章</small>第 6 章　四个动作里，只学三样</a><a class="next" href="#ch8"><small>下一章</small>第 8 章　卖 Call：把手里的股票租出去</a></nav></article>
+
+<article id="ch8" data-title="第 8 章　卖 Call：把手里的股票租出去"><p class="chno">第 8 章</p><h1>卖 Call：把手里的股票租出去</h1>
+<p class="lead">手里有 100 股，卖一张 Call，收一笔钱，答应别人：涨到这个价，我卖。</p>
+<figure class="comic"><img src="img/ch08.webp" width="1000" height="836" alt="四格漫画：我有一套 100 万的房，收 2 万定金，答应三个月内按 105 万卖。没涨到，2 万归我；涨到 130 万，多出来的不是我的。"></figure>
+<h2>换成股票</h2>
+<p>我有 100 股，成本 100 块。我卖一张 35 天后到期、行权价 105 的 Call，收 2.00，一张是 $200。</p>
+<figure class="chart"><img src="img/cc.svg" width="340" height="184" loading="lazy" alt="拿着 100 股，再卖一张行权价 105 的 Call，收 2.00。虚线是只拿着股票。"><figcaption><b>图 8.1</b>　拿着 100 股，再卖一张行权价 105 的 Call，收 2.00。虚线是只拿着股票。</figcaption></figure>
+<p>到期那天也只有两种结果（图 8.1）。</p>
+<ul><li>股价在 105 以下。Call 作废，$200 归我，股票还在。下个月可以再卖一张。</li><li>股价在 105 以上。股票按 105 被买走。我赚 5 块差价加 2 块权利金，一共 $700。再往上涨多少，都和我没关系了。</li></ul>
+<p>股票下跌的时候我照样亏，只是少亏 2 块。跌破 98 才开始亏钱。</p>
+<h2>代价是封顶</h2>
+<p>第 4 章说过，指数的回报来自少数几天的大涨。卖 Call 最怕的就是那几天：股票涨了 30%，我只拿到 7%。</p>
+<p>所以行权价要定在「这个价卖掉我也愿意」的位置。舍不得卖的股票，就不要在它身上卖 Call。</p>
+<h2>不要裸卖</h2>
+<p>手里没有股票就卖 Call，叫裸卖。股票涨多少我就亏多少，没有上限。一条利好消息，一个晚上就能把账户清空。这是第 5 章说的 all in 里最糟的一种，这本书里没有这个动作。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>卖 Call：手里有股票，收权利金，答应在行权价卖出。</li><li>最多赚到行权价为止。下跌照样亏，只是少亏收的那一点。</li><li>行权价定在愿意卖的位置。</li><li>没有股票，不卖 Call。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch7"><small>上一章</small>第 7 章　卖 Put：收钱，等着便宜买</a><a class="next" href="#ch9"><small>下一章</small>第 9 章　价差：先把最坏的情况封顶</a></nav></article>
+
+<article id="ch9" data-title="第 9 章　价差：先把最坏的情况封顶"><p class="chno">第 9 章</p><h1>价差：先把最坏的情况封顶</h1>
+<p class="lead">价差是同时一买一卖两张期权。买的那张管方向，卖的那张帮我出一部分钱。</p>
+<figure class="comic"><img src="img/ch09.webp" width="1000" height="836" alt="四格漫画：花 3 万定金锁住一套房，再把 120 万以上的涨幅卖给别人收 1 万，定金变成 2 万，最多亏 2 万，最多赚 18 万。"></figure>
+<h2>价差长什么样</h2>
+<figure class="chart"><img src="img/spreads.svg" width="348" height="180" loading="lazy" alt="左：看涨的价差。右：看跌的价差。亏和赚都有上限。"><figcaption><b>图 9.1</b>　左：看涨的价差。右：看跌的价差。亏和赚都有上限。</figcaption></figure>
+<p>图 9.1 是两个方向的价差到期时的盈亏。</p>
+<p><strong>看涨。</strong>买一张行权价 100 的 Call，付 4.40；同时卖一张行权价 110 的 Call，收 1.20。净付 3.20，一张 $320。</p>
+<p><strong>看跌。</strong>把 Call 换成 Put，方向反过来。买一张行权价 100 的 Put，付 4.00；同时卖一张行权价 90 的 Put，收 1.00。净付 3.00，一张 $300。</p>
+<p>两种都是开仓时付钱，所以叫付钱的价差，英文是 debit spread。</p>
+<h2>下单前写下四个数</h2>
+<p>拿看涨的那一张算：</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th></th><th>怎么算</th><th class=num>这一张</th></tr></thead><tbody><tr><td>最多亏</td><td>付出去的钱</td><td class=num>$320</td></tr><tr><td>最多赚</td><td>两个行权价的差减去付的钱</td><td class=num>$680</td></tr><tr><td>不赚不亏的位置</td><td>低的行权价加付的钱</td><td class=num>103.20</td></tr><tr><td>盈利概率</td><td>软件里直接看</td><td class=num>大约四成</td></tr></tbody></table></div>
+<p>盈利概率只有四成，但赢一次赚的是输一次的两倍多。这就是第 3 章说的：价格是按概率定的，没有白拿的。</p>
+<h2>为什么比单买一张好</h2>
+<p>单买那张 Call 要 $440，价差只要 $320。卖出去的那张每天也在变便宜，这部分是我赚的，抵掉了一些时间损耗。最坏亏多少，下单时就定死了。</p>
+<p>代价是赚的也封了顶。股票涨到 150，我也只赚 $680。</p>
+<h2>只买，不卖</h2>
+<p>价差也可以反过来做：卖一张离现价近的，买一张更远的，开仓时先收钱。英文叫 credit spread。这一种我不做。</p>
+<p>举个例子。股票 100 块，卖一张行权价 95 的 Put，收 1.50；同时买一张行权价 90 的 Put，付 0.50。净收 1.00，一张 $100。盈利概率大约七成半，看着很舒服。</p>
+<p>但它最多只赚这 $100，最多要亏 $400。赢四次，才够输一次。平时一直小赚，碰上一次大跌，几个月赚的就吐回去了。</p>
+<p>想收权利金，用第 7 章的卖 Put 和第 8 章的卖 Call。卖 Put 亏了，换来的是一只我本来就想买的股票，可以拿着等。收钱的价差亏了，钱就没了。</p>
+<h2>三个教训</h2>
+<p>这三条是我自己踩出来的。</p>
+<p><strong>别买太远的。</strong>两个行权价都离现价很远的价差很便宜，看着赚头大。开仓时盈利概率不到 30% 的那些，到期真正盈利的不到两成。这种单子基本是送钱。</p>
+<p><strong>时间给够。</strong>第 4 章的数字：30 天以内到期的亏，30 天以上的赚。</p>
+<p><strong>少做空。</strong>看涨的价差胜率 40%，看跌的只有 22%。看跌的单子少得多，亏的钱反而更多。我以前一看到大涨就去做空。涨得急不等于马上要跌。除非公司本身出了问题，不要因为价格高就去做空。</p>
+<h2>到期前一定平掉</h2>
+<p>价差不要拿到到期日。到期那天股价如果正好落在两个行权价中间，一张被执行，另一张作废，星期一醒来账户里会多出几百股股票，或者欠着几百股。离到期还有一周左右，不管赚亏我都平掉。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>价差就是一买一卖。最多亏和最多赚，下单前都是定死的。</li><li>只买不卖：只做开仓时付钱的那一种。</li><li>下单前写下四个数：最多亏、最多赚、不赚不亏的位置、盈利概率。</li><li>不买太远的，时间给够 30 天以上，少做空。</li><li>不拿到到期日。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch8"><small>上一章</small>第 8 章　卖 Call：把手里的股票租出去</a><a class="next" href="#ch10"><small>下一章</small>第 10 章　三样怎么组合</a></nav></article>
+
+<article id="ch10" data-title="第 10 章　三样怎么组合"><p class="chno">第 10 章</p><h1>三样怎么组合</h1>
+<p class="lead">先想清楚自己的看法，再挑工具。没有看法，就不挑。</p>
+<figure class="comic"><img src="img/ch10.webp" width="1000" height="836" alt="漫画：五金店一墙的工具，我的工具箱只放三样。卖 Put 和卖 Call 接起来是一个轮子。"></figure>
+<h2>看法对应工具</h2>
+<p>表 10.1 把看法和工具对上。先在左边找到自己的看法，再往右看用什么。</p>
+<figure class="chart"><figcaption class="top"><b>表 10.1</b>　看法对应工具</figcaption><div class="tablewrap"><table class="tbl"><thead><tr><th>我的看法</th><th>用什么</th><th>最坏的情况</th></tr></thead><tbody><tr><td>想便宜点买进，长期拿</td><td>卖 Put</td><td>买进之后继续跌</td></tr><tr><td>有股票，短期涨不动</td><td>卖 Call</td><td>大涨时被按行权价买走</td></tr><tr><td>一两个月内会涨，我有理由</td><td>付钱的价差（Call）</td><td>亏掉付的钱</td></tr><tr><td>有股票，怕大跌</td><td>付钱的价差（Put），当保险</td><td>亏掉保费</td></tr><tr><td>没有看法</td><td>不开单，拿着指数</td><td></td></tr></tbody></table></div></figure>
+<h2>轮子</h2>
+<p>漫画最后一格的那个圈，英文叫 wheel。</p>
+<ol><li>卖 Put，收钱。没跌到行权价，就再卖一张。</li><li>跌破了，按行权价买进 100 股。</li><li>拿着股票卖 Call，收钱。没涨到行权价，就再卖一张。</li><li>涨过了，股票按行权价卖出。回到第 1 步。</li></ol>
+<p>每转一圈收两次权利金，这是它吸引人的地方。风险在第 2 步之后：股票买进来继续大跌，卖 Call 收的那点钱补不回来。所以轮子只在我愿意长期拿的东西上转。</p>
+<h2>组合的规矩</h2>
+<ul><li>一个仓位最多两条腿。</li><li>同一只股票上不叠三四个仓位。叠多了，自己都算不清最坏亏多少。</li><li>每开一个新仓，把所有仓位的「最多亏」加一遍。</li><li>想对冲，先把已有的仓位减小，不要再开一个反方向的赌。</li></ul>
+<p>我标了「对冲」的那些单子，胜率 36%，合起来是亏的。它们其实是一个个新的赌。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>先有看法，再挑工具。没有看法就不开单。</li><li>卖 Put 和卖 Call 可以接成一个轮子，只用在愿意长期拿的东西上。</li><li>一个仓位最多两条腿。</li><li>想对冲，先减仓。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch9"><small>上一章</small>第 9 章　价差：先把最坏的情况封顶</a><a class="next" href="#ch11"><small>下一章</small>第 11 章　开仓前问自己五个问题</a></nav></article>
+
+<article id="ch11" data-title="第 11 章　开仓前问自己五个问题"><p class="chno">第 11 章</p><h1>开仓前问自己五个问题</h1>
+<p class="lead">五个问题里有一个答不上来，这一单就不开。</p>
+<figure class="comic"><img src="img/ch11.webp" width="1000" height="836" alt="四格漫画：出门旅行会列清单，以前下一单期权只花 30 秒。现在下单前先答五个问题。"></figure>
+<h2>一、为什么是现在</h2>
+<p>我要说得出一个自己的理由。「有人买了大单」不算，「跌了很多」也不算。</p>
+<p>说不服自己的单子，一亏就慌，一慌就乱平。所以理由要在下单前写下来，一两句就够。</p>
+<h2>二、要等多久</h2>
+<p>我的理由需要多少天才能兑现？到期日要比这个天数长。</p>
+<p>第 4 章的数字：开仓时离到期 31 到 45 天的单子，胜率 46%，合起来赚钱。15 到 30 天的，胜率 28%，合起来亏钱。所以我现在最少留 30 天，一般选 45 天左右。</p>
+<h2>三、中间有没有财报</h2>
+<p>财报前，大家都在抢着买期权，价格很贵。财报一出，不确定的事没了，期权当天就变便宜。方向看对了，也可能亏钱。</p>
+<p>我押过好几次财报，赢的不到三成，合起来是亏的。这是我犯过的最大的错之一。</p>
+<p>到期日之前有财报的，我要么不开，要么在财报前一天平掉。</p>
+<h2>四、最多亏多少</h2>
+<p>先算一张最多亏多少，再算能开几张。</p>
+<p>比如账户有 $20,000，一笔最多亏 2%，就是 $400。第 9 章那张付钱的价差，一张最多亏 $320。所以只能开 1 张。想开 5 张的时候，回头再看一遍第 5 章。</p>
+<h2>五、什么情况下走</h2>
+<p>下单前写下三件事。</p>
+<ul><li>赚到多少就走。第 13 章讲。</li><li>理由不成立了是什么样子。比如「跌破某个价位」「消息被否认了」。</li><li>最晚哪天走。不管赚亏。</li></ul>
+<p>这三件事要在开仓前写。开仓之后，人会给自己找理由。</p>
+<h2>一张卡片</h2>
+<p>我现在每一单开仓前填这样一张卡片。填不满就不下单。</p>
+<div class="sample"><div class="tablewrap"><table class="plain"><tbody><tr><td>标的和做法</td><td>ABC，买 100 / 卖 110 的 Call 价差，45 天后到期，1 张</td></tr><tr><td>为什么是现在</td><td><span class="hw">站上了半年的高点，下个月有新品发布</span></td></tr><tr><td>要等多久</td><td><span class="hw">三到四周</span></td></tr><tr><td>中间有没有财报</td><td><span class="hw">没有，下次财报在到期之后</span></td></tr><tr><td>最多亏 / 最多赚</td><td><span class="hw">$320 / $680，账户的 1.6%</span></td></tr><tr><td>什么情况下走</td><td><span class="hw">赚到 $160 走；跌回 97 以下走；最晚到期前 7 天走</span></td></tr></tbody></table></div></div>
+<aside class="keep"><h3>这一章记住</h3><ul><li>开仓前答五个问题：为什么是现在，要等多久，有没有财报，最多亏多少，什么情况下走。</li><li>理由要是自己的，写下来。</li><li>至少留 30 天。不押财报。</li><li>先算最多亏多少，再定开几张。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch10"><small>上一章</small>第 10 章　三样怎么组合</a><a class="next" href="#ch12"><small>下一章</small>第 12 章　怎么成交</a></nav></article>
+
+<article id="ch12" data-title="第 12 章　怎么成交"><p class="chno">第 12 章</p><h1>怎么成交</h1>
+<p class="lead">永远用限价单。从中间价便宜的一侧开始，一点点试。差价太宽的，不做。</p>
+<figure class="comic"><img src="img/ch12.webp" width="1000" height="836" alt="四格漫画：菜市场家家差不多，古董店卖 150 收 100。所以不按标价买，从低价开始一点点往上加。"></figure>
+<h2>两种单子</h2>
+<p><strong>市价单</strong>（market order）：马上成交，对面开什么价就是什么价。</p>
+<p><strong>限价单</strong>（limit order）：我写一个价，不比这个价差才成交。</p>
+<p>期权只用限价单。期权的买价和卖价之间常常差得很远，下市价单等于在古董店里说「你说多少就多少」。</p>
+<h2>限价单怎么下</h2>
+<p>限价单有一个毛病：价格写得太好，可能一直没人成交。所以要试。</p>
+<figure class="chart"><img src="img/ladder.svg" width="344" height="194" loading="lazy" alt="买的时候，从中间价下面一点开始挂，没成交就往上加一格。数字是先后顺序。"><figcaption><b>图 12.1</b>　买的时候，从中间价下面一点开始挂，没成交就往上加一格。数字是先后顺序。</figcaption></figure>
+<p>买的时候（图 12.1）：</p>
+<ol><li>先看买价、卖价，算出中间价。</li><li>第一张单挂在中间价下面一点。</li><li>等一两分钟。没成交，撤掉，加一小格，再挂。</li><li>加到自己的底线还没成交，就撤单。今天不做了。</li></ol>
+<p>卖的时候反过来：从中间价上面一点开始，一格一格往下让。</p>
+<p>底线要在下单前定好。常见的结果是在中间价附近成交。对面不肯让，就说明这张期权现在不值得做。错过一单不亏钱。</p>
+<h2>差价多宽算宽</h2>
+<p>看差价占中间价的比例。图 12.1 里上面那张，买价 2.48，卖价 2.52，差价是中间价的 1.6%。下面那张，买价 1.00，卖价 1.50，差价是中间价的 40%。</p>
+<p>下面那张如果按卖价 1.50 买进，马上想卖，只能按 1.00 卖，亏三分之一。就算运气好在中间价 1.25 买到，按 1.00 卖出，也亏 20%。股价一分没动，钱已经少了两三成。</p>
+<p>所以差价宽的期权，一进场就输了一大截。我的做法是差价超过中间价一成的，直接跳过。</p>
+<p>哪些期权差价窄：</p>
+<ul><li>指数和大公司。SPY 行权价在现价附近的期权，差价大约是中间价的 0.8%。</li><li>行权价离现价近的。SPY 很远的价外期权，差价是 2% 以上，QQQ 是 6% 以上。</li><li>成交量和未平仓量大的。每月第三个星期五到期的那一批通常最多人做。</li></ul>
+<p>小公司的期权、离现价很远的行权价、没什么人做的到期日，差价都宽。</p>
+<h2>腿越多，让得越多</h2>
+<p>一张期权叫一条腿。价差是两条腿，铁鹰是四条腿。每条腿都有自己的差价，加在一起付。</p>
+<figure class="chart"><img src="img/legs.svg" width="279" height="175" loading="lazy" alt="按对手价成交，比按中间价成交多付出去的比例。2026 年 8 月到 11 月，25 到 50 天到期的期权。"><figcaption><b>图 12.2</b>　按对手价成交，比按中间价成交多付出去的比例。2026 年 8 月到 11 月，25 到 50 天到期的期权。</figcaption></figure>
+<p>图 12.2 是我用 SPY 和 QQQ 算的。SPY 的差价是最窄的那一类，四条腿也要多让 1.6%。QQQ 是 3.5%。换成个股，只会更多。进场付一次，出场再付一次。</p>
+<p>所以我最多做两条腿。</p>
+<h2>三个细节</h2>
+<p><strong>价差用一张组合单下。</strong>券商软件里选「价差」这一类的单子，两条腿一起报一个净价，要么都成交，要么都不成交。分开下，可能只成交一条腿，剩下那条就是没兜底的仓位。</p>
+<p><strong>避开刚开盘的时候。</strong>开盘后头半个小时，差价最宽，价格跳得厉害，期权也偏贵。我现在尽量等到下午再下单。</p>
+<p><strong>别在大涨大跌的当口追。</strong>那时候大家都在抢，价格最贵。大跌的时候 Put 尤其贵。要有耐心。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>只用限价单。</li><li>买：从中间价下面开始，一格一格往上加，到底线就撤。卖反过来。</li><li>差价超过中间价一成的不做。按卖价买、按买价卖，一进一出就亏两三成。</li><li>最多两条腿，价差用组合单下。</li><li>避开开盘头半小时。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch11"><small>上一章</small>第 11 章　开仓前问自己五个问题</a><a class="next" href="#ch13"><small>下一章</small>第 13 章　止盈</a></nav></article>
+
+<article id="ch13" data-title="第 13 章　止盈"><p class="chno">第 13 章</p><h1>止盈</h1>
+<p class="lead">账面上的盈利不是我的，平了仓才是。</p>
+<figure class="comic"><img src="img/ch13.webp" width="1000" height="836" alt="四格漫画：买了一笔 XYZ 的价差，第 7 天浮盈到成本的 91% 没走，第 12 天亏掉成本的 83% 平仓。"></figure>
+<h2>这一单后来怎样了</h2>
+<figure class="chart"><img src="img/onetrade.svg" width="331" height="195" loading="lazy" alt="漫画里 XYZ 这一单每天收盘时的浮动盈亏，按成本的比例算。"><figcaption><b>图 13.1</b>　漫画里 XYZ 这一单每天收盘时的浮动盈亏，按成本的比例算。</figcaption></figure>
+<p>图 13.1 是这一单每天的浮动盈亏。第 7 天，浮盈到了成本的 91%，已经是最多能赚的八成。我没走。到第 12 天，亏掉成本的 83% 平仓。</p>
+<p>那天之后，我给自己定了一条：浮盈到成本的 50% 就走。</p>
+<h2>这不是一次</h2>
+<p>我把每一笔亏损单持有期间每天的收盘价都调出来看了一遍。</p>
+<figure class="chart"><img src="img/tp.svg" width="339" height="182" loading="lazy" alt="左：我的亏损单里，中途某一天收盘时浮盈到过某个水平的比例。右：同一批交易，如果统一在浮盈到某个比例时平仓，合计盈亏是多少。我实际的亏损算 100。"><figcaption><b>图 13.2</b>　左：我的亏损单里，中途某一天收盘时浮盈到过某个水平的比例。右：同一批交易，如果统一在浮盈到某个比例时平仓，合计盈亏是多少。我实际的亏损算 100。</figcaption></figure>
+<p>图 13.2 左边是结果。亏损单里，37% 中途赚过成本的 10% 以上，21% 赚过 25% 以上，8% 赚过 50% 以上。它们最后都是亏着走的。浮盈最高的几笔，按成本的比例算：</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>单子</th><th class=num>中途最高浮盈</th><th class=num>最后</th></tr></thead><tbody><tr><td>第一笔</td><td class=num>赚 114%</td><td class=num>亏 50%</td></tr><tr><td>第二笔</td><td class=num>赚 107%</td><td class=num>亏 69%</td></tr><tr><td>第三笔</td><td class=num>赚 160%</td><td class=num>亏 22%</td></tr><tr><td>第四笔</td><td class=num>赚 93%</td><td class=num>亏 77%</td></tr><tr><td>XYZ</td><td class=num>赚 91%</td><td class=num>亏 83%</td></tr></tbody></table></div>
+<h2>止盈线定在哪</h2>
+<p>图 13.2 右边是一个回头算的账：同一批交易，如果我统一在浮盈到成本的某个比例时就平仓，合计盈亏是多少。</p>
+<p>我实际是亏的。从 25% 到 100%，不管定哪一条线，亏的都比我实际的少。哪一条最好，数据说不清，30% 和 75% 都接近不亏。</p>
+<p>所以有一条线，比没有强。我现在用 50%。</p>
+<h2>怎么做</h2>
+<ol><li>开仓前，把止盈的价格算出来，写在卡片上。成本 3.20 的价差，赚 50% 就是 4.80。</li><li>开仓成交之后，马上挂一张 4.80 的限价卖单，有效期选「撤销前一直有效」（GTC）。价格到了它自己成交，不给我犹豫的机会。</li><li>开了好几张的，可以先走一半，剩下的把止盈线抬高。</li></ol>
+<p>价差最多能赚的钱是封顶的。已经赚到一大半的时候，再等下去，能多赚的很少，能吐回去的很多。XYZ 那一单就是这样：再等，最多多赚成本的两成多，结果吐回去的是成本的 1.7 倍。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>我的亏损单里，两成中途赚过成本的 25% 以上。</li><li>随便定一条止盈线，结果都比我实际做的好。</li><li>开仓后马上挂好止盈的限价单。</li><li>赚到大半，就不值得再等了。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch12"><small>上一章</small>第 12 章　怎么成交</a><a class="next" href="#ch14"><small>下一章</small>第 14 章　止损和盯盘</a></nav></article>
+
+<article id="ch14" data-title="第 14 章　止损和盯盘"><p class="chno">第 14 章</p><h1>止损和盯盘</h1>
+<p class="lead">期权像灶上烧着的水。开着仓，就得有人看着。</p>
+<figure class="comic"><img src="img/ch14.webp" width="1000" height="836" alt="四格漫画：灶上烧着水人不能走远。开着仓出门旅游，回来已经到期亏光。三道保险。"></figure>
+<h2>一定要走</h2>
+<p>第 4 章算过：我的价差如果都不管，放到到期，亏的钱是我实际亏的六倍。多出来的那五倍，是提前走省下来的。</p>
+<p>所以走是一定要走的。问题是按什么走。</p>
+<h2>按价格走，线不能太紧</h2>
+<p>最容易想到的办法是定一条线：亏到成本的三成就走。我回头算过，结果比我实际做的还差。</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>统一的止损线</th><th class=num>合计亏损（我实际的算 100）</th></tr></thead><tbody><tr><td>亏到成本的 30% 就走</td><td class=num>154</td></tr><tr><td>亏到成本的 40% 就走</td><td class=num>217</td></tr><tr><td>亏到成本的 50% 就走</td><td class=num>93</td></tr><tr><td>亏到成本的 60% 就走</td><td class=num>69</td></tr><tr><td>亏到成本的 70% 就走</td><td class=num>104</td></tr><tr><td>我实际的做法</td><td class=num>100</td></tr></tbody></table></div>
+<p>线定在三成、四成，明显更差。定在五成到七成，和我实际做的差不多。</p>
+<p>原因是价差的价格晃得厉害。今天亏三成，过两天可能又回来了。我的亏损单平仓之后，四成在到期前至少有一天回到过盈利。线定得太紧，会被晃出去。</p>
+<p>持有天数也说明同一件事。拿了不到一周就平掉的单子，合起来亏钱。拿了一周以上的，合起来赚钱。</p>
+<p>所以价格线要有，但要宽。我现在定的是亏到成本的一半。它是最后一道保险，前面还有三道。</p>
+<h2>三道保险</h2>
+<p><strong>一、仓位小到亏光也没事。</strong>这是最重要的一道，在下单那一刻就起作用。仓位太大，一晃就怕，一怕就乱动。我有过开仓理由没错的单子，只是仓位太大，浮亏一多就不敢拿了。</p>
+<p><strong>二、理由没了就走。</strong>开仓卡片上写了「什么样算理由不成立」。那件事发生了，不管现在赚还是亏，都走。反过来，理由还在，只是价格晃了一下，就不动。</p>
+<p><strong>三、到期前一定走。</strong>离到期还有一周左右，不管怎样都平掉。最后一周时间吃得最快，还有第 9 章说的那种被执行一条腿的麻烦。</p>
+<h2>盯盘</h2>
+<p>不用整天看。我每天收盘前看一次，每个仓位只看三件事：</p>
+<ul><li>理由还在吗？</li><li>到止盈或者止损的线了吗？</li><li>离到期还有几天？</li></ul>
+<p>券商软件里可以设价格提醒，到了线它会通知我。</p>
+<p>看不了盘的日子，就不留仓。我在旅游的时候留过仓，行情变了，没法及时调整。现在出门之前，有盈利的仓位我会先平掉。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>期权不能不管。全部放到到期，亏的钱是我实际的六倍。</li><li>价格止损线要宽。定在亏三成，结果比不定还差。我用的是亏到成本的一半。</li><li>三道保险：仓位小，理由没了就走，到期前一周一定走。</li><li>每天收盘前看一次。看不了盘的日子不留仓。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch13"><small>上一章</small>第 13 章　止盈</a><a class="next" href="#ch15"><small>下一章</small>第 15 章　我犯得最多的错</a></nav></article>
+
+<article id="ch15" data-title="第 15 章　我犯得最多的错"><p class="chno">第 15 章</p><h1>我犯得最多的错</h1>
+<p class="lead">我亏的钱，大部分来自同样的几个错。没犯这些错的单子是赚钱的。</p>
+<figure class="comic"><img src="img/ch15.webp" width="1000" height="836" alt="四格漫画：三种最常见的错，别人晒单就跟、大跌就抄底、亏了马上想赢回来。没犯这些错的单子胜率 70%。"></figure>
+<h2>错误排行</h2>
+<p>每一笔平仓之后，我会给它贴上「错在哪」的标签。一笔可以贴好几个。下面按亏掉的钱从多到少排。</p>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>我贴的标签</th><th class=num>胜率</th></tr></thead><tbody><tr><td>乱跟单</td><td class=num>5%</td></tr><tr><td>乱抄底</td><td class=num>7%</td></tr><tr><td>开单时间太短</td><td class=num>16%</td></tr><tr><td>没拿住</td><td class=num>33%</td></tr><tr><td>无清晰开单逻辑</td><td class=num>4%</td></tr><tr><td>胡乱开单</td><td class=num>2%</td></tr><tr><td>没有提前止盈</td><td class=num>22%</td></tr><tr class=sep><td>没有贴任何标签</td><td class=num>70%</td></tr></tbody></table></div>
+<p>读这张表要小心一件事。标签是平仓之后贴的，亏了才会回头找错，所以贴了标签的单子大多是亏的，这不奇怪。这张表有用的地方是看哪种错最贵。</p>
+<h2>每个错，对应一条规矩</h2>
+<p><strong>乱跟单。</strong>看到别人晒大单就跟。那张单子背后的理由我不知道，他什么时候走我也不知道。大家一起看涨，不代表会涨。对应第 2 章和第 11 章：理由要是自己的。</p>
+<p><strong>乱抄底。</strong>跌多了就觉得便宜。大跌一般都有原因。</p>
+<p>抄底也有做对的时候，区别在于我知不知道它为什么跌、凭什么涨回来。好公司，后面又有一件看得见的好事，这样的抄底我赢得多。</p>
+<p><strong>开单时间太短。</strong>对应第 4 章：至少留 30 天。</p>
+<p><strong>没拿住，和没有提前止盈。</strong>这两个看着相反，其实是一回事：开仓前没定好什么时候走。所以该走的时候没走，不该走的时候走了。对应第 11 章的第五个问题，和第 13、14 章。</p>
+<p><strong>无清晰逻辑，胡乱开单。</strong>这两类的胜率只有 3%。对应第 5 章：没思路不开单。</p>
+<p><strong>亏了马上想赢回来。</strong>这一条我记在心情那一栏。标了「报复」的单子，合起来是亏的。对应第 5 章：亏了，当天不再开。</p>
+<h2>看决定，不看结果</h2>
+<p>每一笔平仓之后，我还会填两栏：这一笔的决定是好是坏，结果是好是坏。</p>
+<p>我自己认为是好决定的单子，合起来是赚的。我自己认为是坏决定的，合起来是亏的，亏掉的和前面赚到的差不多一样多。</p>
+<p>也就是说，哪些单子不该开，我自己是知道的。难的是在下单那一刻拦住自己。第 11 章的那张卡片就是干这个用的。</p>
+<p>最要小心的是「坏决定，好结果」那几笔。赌赢了，会让人下次赌得更大。我赌过当天到期的期权，赢了。那是碰巧，不代表做对了。</p>
+<h2>记日记</h2>
+<p>这本书里关于我自己的结论，都是从日记里算出来的。不记，我只知道自己亏了钱，不知道亏在哪。</p>
+<p>每一笔开仓时写三行：理由，最多亏多少，什么情况下走。平仓时再写三行：为什么平，决定好不好，学到一句什么。附录里有一张模板。</p>
+<aside class="keep"><h3>这一章记住</h3><ul><li>我最贵的两个错：跟别人的单，大跌抄底。这两类的胜率只有 6%。</li><li>没贴任何错误标签的单子，胜率 70%，合起来是赚的。</li><li>哪些单不该开，自己其实知道。开仓前填卡片，是为了拦住自己。</li><li>每一笔都记日记。</li></ul></aside>
+<nav class="pn"><a class="prev" href="#ch14"><small>上一章</small>第 14 章　止损和盯盘</a><a class="next" href="#last"><small>下一章</small>最后</a></nav></article>
+
+<article id="last" data-title="最后"><h1>最后</h1>
+<p>把这本书再压短，是下面这几句话。</p>
+<p>期权是工具。它能让我用小钱押一个方向，也能给手里的股票买保险。它的价格里有市场算好的概率，这个概率是准的。</p>
+<p>对面坐的是华尔街。我没有比它多知道什么的时候，不开单。</p>
+<p>它有到期日。时间给够，仓位放小，开仓前想好什么时候走。</p>
+<p>做法只学三样：价差、卖 Put、卖 Call。最坏的情况在下单前备好。</p>
+<p>下单只用限价单，差价宽的不碰。</p>
+<p>大部分的钱放在指数里，一直拿着。</p>
+<nav class="pn"><a class="prev" href="#ch15"><small>上一章</small>第 15 章　我犯得最多的错</a><a class="next" href="#a1"><small>下一章</small>附录 A　一页速查</a></nav></article>
+
+<article id="a1" data-title="附录 A　一页速查"><p class="chno">附录 A</p><h1>一页速查</h1>
+<h2>三样，各记四个数</h2>
+<div class="tablewrap"><table class="tbl"><thead><tr><th></th><th>卖 Put</th><th>卖 Call</th><th>价差（只买）</th></tr></thead><tbody><tr><td>要备好什么</td><td>行权价 × 100 的现金</td><td>100 股股票</td><td>付出去的钱</td></tr><tr><td>最多赚</td><td>收的权利金</td><td>到行权价的差价，加权利金</td><td>行权价的差减去付的钱</td></tr><tr><td>最多亏</td><td>按行权价买进后，股票跌掉的部分</td><td>股票跌掉的部分，减去权利金</td><td>付出去的钱</td></tr><tr><td>什么时候用</td><td>本来就想在这个价买</td><td>这个价卖掉也愿意</td><td>有自己的理由，想把最坏的情况封顶</td></tr></tbody></table></div>
+<h2>开仓前五个问题</h2>
+<ol><li>为什么是现在？理由是不是我自己的？</li><li>要等多久？到期日够不够长（至少 30 天）？</li><li>中间有没有财报？</li><li>最多亏多少？有没有超过账户的 2%？</li><li>什么情况下走？止盈点、理由失效的样子、最晚哪天。</li></ol>
+<h2>下单</h2>
+<ul><li>只用限价单。</li><li>差价超过中间价一成的不做。</li><li>买：从中间价下面开始，一格一格往上加，到底线就撤。卖反过来。</li><li>最多两条腿，用组合单下。</li><li>避开开盘头半小时。</li></ul>
+<h2>开仓之后</h2>
+<ul><li>成交后马上挂止盈的限价单。</li><li>三道保险：仓位小，理由没了就走，到期前一周一定走。</li><li>亏到成本的一半，走。</li><li>每天收盘前看一次。看不了盘的日子不留仓。</li><li>亏了，当天不再开新单。</li></ul>
+<nav class="pn"><a class="prev" href="#last"><small>上一章</small>最后</a><a class="next" href="#a2"><small>下一章</small>附录 B　日记模板</a></nav></article>
+
+<article id="a2" data-title="附录 B　日记模板"><p class="chno">附录 B</p><h1>日记模板</h1>
+<h2>开仓时填</h2>
+<div class="tablewrap"><table class="tbl"><tbody><tr><td>日期、标的</td><td></td></tr><tr><td>做法</td><td>卖 Put / 卖 Call / 价差（看涨还是看跌）</td></tr><tr><td>行权价、到期日、张数</td><td></td></tr><tr><td>成交价</td><td>买价、卖价、中间价各是多少，我成交在哪</td></tr><tr><td>最多亏 / 最多赚</td><td>各占账户的百分之几</td></tr><tr><td>盈利概率</td><td>软件给的数</td></tr><tr><td>把握</td><td>有把握 / 一般 / 没把握 / 纯赌</td></tr><tr><td>理由从哪来</td><td>自己看图 / 基本面 / 新闻 / 跟别人的单</td></tr><tr><td>为什么是现在</td><td>一两句话</td></tr><tr><td>中间有没有财报</td><td></td></tr><tr><td>什么情况下走</td><td>止盈点；理由失效的样子；最晚哪天</td></tr><tr><td>现在的心情</td><td>平静 / 兴奋 / 怕错过 / 想赢回来 / 生气</td></tr></tbody></table></div>
+<h2>平仓时填</h2>
+<div class="tablewrap"><table class="tbl"><tbody><tr><td>日期、盈亏</td><td></td></tr><tr><td>为什么平</td><td>到止盈点 / 理由没了 / 到时间了 / 到止损线 / 慌了</td></tr><tr><td>中途最高浮盈</td><td></td></tr><tr><td>决定和结果</td><td>好决定好结果 / 好决定坏结果 / 坏决定好结果 / 坏决定坏结果</td></tr><tr><td>错在哪</td><td>可以不填。填的时候用固定的几个词，方便以后数</td></tr><tr><td>一句教训</td><td>用自己的话写</td></tr></tbody></table></div>
+<p>每个周末把这一周的单子翻一遍，写一句话：这周亏得最多的是哪种错。</p>
+<nav class="pn"><a class="prev" href="#a1"><small>上一章</small>附录 A　一页速查</a><a class="next" href="#a3"><small>下一章</small>附录 C　词汇对照</a></nav></article>
+
+<article id="a3" data-title="附录 C　词汇对照"><p class="chno">附录 C</p><h1>词汇对照</h1>
+<div class="tablewrap"><table class="tbl"><thead><tr><th>英文</th><th>中文</th><th>一句话</th></tr></thead><tbody><tr><td>Call</td><td>看涨期权</td><td>到期前按行权价买的权利</td></tr><tr><td>Put</td><td>看跌期权</td><td>到期前按行权价卖的权利</td></tr><tr><td>Strike</td><td>行权价</td><td>合同里说好的那个价格</td></tr><tr><td>Expiration</td><td>到期日</td><td>合同作废的那一天</td></tr><tr><td>DTE</td><td>剩余天数</td><td>离到期还有几天</td></tr><tr><td>Premium</td><td>权利金</td><td>买这张合同付的钱</td></tr><tr><td>Underlying</td><td>标的</td><td>合同说的是哪只股票</td></tr><tr><td>Bid / Ask / Mid</td><td>买价 / 卖价 / 中间价</td><td>我卖只能按买价，买只能按卖价</td></tr><tr><td>Bid-ask spread</td><td>买卖差价</td><td>卖价减买价。注意它和下面的「价差」是两回事</td></tr><tr><td>Vertical spread</td><td>价差</td><td>同一到期日，一买一卖两张行权价不同的期权</td></tr><tr><td>Debit / Credit</td><td>付钱 / 收钱</td><td>开仓时是净付出去还是净收进来</td></tr><tr><td>Cash-secured put</td><td>备好现金的卖 Put</td><td>第 7 章</td></tr><tr><td>Covered call</td><td>持股卖 Call</td><td>第 8 章</td></tr><tr><td>Wheel</td><td>轮子</td><td>卖 Put 和卖 Call 接着做，第 10 章</td></tr><tr><td>Leg</td><td>腿</td><td>一个仓位里的一张期权</td></tr><tr><td>Limit order</td><td>限价单</td><td>不比我写的价格差才成交</td></tr><tr><td>Market order</td><td>市价单</td><td>马上成交，价格不管</td></tr><tr><td>GTC</td><td>撤销前有效</td><td>这张单一直挂着，直到成交或者我撤掉</td></tr><tr><td>ITM / OTM / ATM</td><td>价内 / 价外 / 平值</td><td>现在行权有没有赚头；平值是行权价等于股价</td></tr><tr><td>Delta</td><td>方向</td><td>股价动 1 块，期权价格动多少。也可以粗略读成到期时价内的概率</td></tr><tr><td>Theta</td><td>时间损耗</td><td>期权每过一天掉多少钱</td></tr><tr><td>Vega</td><td>波动率</td><td>隐含波动率变 1 个点，期权价格动多少</td></tr><tr><td>IV</td><td>隐含波动率</td><td>市场估计这只股票接下来晃得多厉害。IV 高，期权就贵</td></tr><tr><td>POP</td><td>盈利概率</td><td>软件算的，这一单到期时赚钱的概率</td></tr><tr><td>Assignment</td><td>被行权</td><td>卖出去的期权被对方执行，我要买进或者卖出股票</td></tr><tr><td>Volume</td><td>成交量</td><td>今天成交了多少张</td></tr><tr><td>Open interest</td><td>未平仓量</td><td>市场上还有多少张没了结</td></tr><tr><td>OCC</td><td>清算所</td><td>担保每张合同兑现的机构</td></tr><tr><td>Iron condor</td><td>铁鹰</td><td>四条腿的做法，本书不做</td></tr><tr><td>0DTE</td><td>当天到期</td><td>当天就作废的期权，本书不做</td></tr></tbody></table></div>
+<nav class="pn"><a class="prev" href="#a2"><small>上一章</small>附录 B　日记模板</a><a class="next" href="#a4"><small>下一章</small>附录 D　数字从哪来</a></nav></article>
+
+<article id="a4" data-title="附录 D　数字从哪来"><p class="chno">附录 D</p><h1>数字从哪来</h1>
+<p><strong>我的日记。</strong>每一笔平仓的期权交易，我都记了日记。把握、心情、理由来源、错误标签都是我自己填的，其中错误标签和「决定好坏」是平仓之后填的，会受结果影响。</p>
+<p><strong>拿到到期会怎样。</strong>我做过的付钱的价差，用到期日那天股票的收盘价，算出如果不平仓会是什么结果。</p>
+<p><strong>止盈线和止损线的账。</strong>同样是付钱的价差，用持有期间每天收盘时的期权价格，算出每天的浮动盈亏。价格按中间价，没有算成交时让出去的差价，所以实际会比算的差一点。这是回头算的，拿同一批交易挑出来的最好的那条线，放到以后不一定还是最好的。</p>
+<p><strong>SPY 和 QQQ。</strong>2005 年 1 月到 2026 年 11 月每天收盘时的期权报价。指数的涨幅没有算分红。「每月卖一张 Put」是每个月选一张 30 天左右到期、delta 最接近 0.30 的 Put，按买价卖出，一直拿到到期，没有算手续费和现金的利息。差价的数字来自 2026 年 8 月到 11 月、25 到 50 天到期的报价。</p>
+<p><strong>例子里的价格。</strong>股价 100 的那些例子，是用常见的期权定价公式算出来再取整的。第 12 章里买价 1.00、卖价 1.50 的那张是为了说明道理编的。</p>
+<p><strong>声明。</strong>这本书是我自己的交易笔记，写的是我做过的事和我算出来的数，不是投资建议。期权可能亏掉全部投入的钱，卖期权可能亏得更多。过去的数字不代表以后。每个人的钱和处境不一样，请自己判断。</p>
+<nav class="pn"><a class="prev" href="#a3"><small>上一章</small>附录 C　词汇对照</a><a class="next" href="#a5"><small>下一章</small>附录 E　我做的工具</a></nav></article>
+
+<article id="a5" data-title="附录 E　我做的工具"><p class="chno">附录 E</p><h1>我做的工具</h1>
+<p>我不喜欢推销太多。是金子总会发光。所以这个工具我只写这一页。</p>
+<p>我做了一个期权软件，叫 ZEUS Options Terminal，中文名是宙斯期权终端。它装在你自己的电脑上跑，个人用免费，代码是公开的。</p>
+<p>这本书里讲的几件事，它能帮上忙：看每一笔持仓的盈亏和风险，用模拟盘练手，回测 2005 年以来的期权策略，写交易日记。</p>
+<ul><li>网站：<a href="https://jackson-cmd.github.io/zeus-options-terminal/zh/">https://jackson-cmd.github.io/zeus-options-terminal/zh/</a></li><li>代码：<a href="https://github.com/jackson-cmd/zeus-options-terminal">https://github.com/jackson-cmd/zeus-options-terminal</a></li></ul>
+<nav class="pn"><a class="prev" href="#a4"><small>上一章</small>附录 D　数字从哪来</a><span></span></nav></article>
+  </main>
+</div>
+
+<script src="../../book/book.js"></script>
+</body>
+</html>

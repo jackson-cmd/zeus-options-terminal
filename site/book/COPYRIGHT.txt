@@ -1,0 +1,8 @@
+The book in this folder and in ../zh/book/ ("Options: Learn Only Three Things" / 《期权只学三样》: its text,
+figures, comics and PDF files) is Copyright (c) 2026 ZEUS Options Terminal. All rights reserved.
+
+It is not covered by the PolyForm Noncommercial license of the software in this repository. You may read it
+online, download the PDF for your own use and link to it. Do not repost, translate or sell it without the
+author's written permission. Short quotations in a review are fine if the source is named.
+
+The book is the author's personal trading notes. It is not investment advice.
