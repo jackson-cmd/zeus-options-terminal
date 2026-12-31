@@ -47,6 +47,8 @@ ME_PANE_HTML = r"""
   <style>
     .me-pill{background:transparent;color:#8b949e;border:1px solid #30363d;padding:6px 14px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600}
     .me-pill.active{background:#1f6feb;color:#fff;border-color:#1f6feb}
+    /* the box upper-cases typed tickers; its hint stays in normal case, or the English one is cut off */
+    #meTickers::placeholder{text-transform:none}
     #meTable{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
     #meTable th{position:sticky;top:0;background:#161b22;color:#8b949e;text-align:left;padding:8px 10px;border-bottom:1px solid #30363d;white-space:nowrap}
     #meTable td{padding:6px 10px;border-bottom:1px solid #161b22;color:#c9d1d9}

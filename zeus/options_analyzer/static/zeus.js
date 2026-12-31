@@ -441,7 +441,10 @@
       var a = strip.querySelector('.top-nav-tab.active');
       if (a) {
         var s = strip.getBoundingClientRect(), r = a.getBoundingClientRect();
-        if (r.left < s.left) strip.scrollLeft -= (s.left - r.left) + 32;
+        // On a phone the strip can be narrower than one tab plus its 32px margin. Then the two
+        // branches below would undo each other for ever, so the tab's start is lined up once.
+        if (r.width + 32 > s.width) { if (Math.abs(r.left - s.left) > 1) strip.scrollLeft += r.left - s.left; }
+        else if (r.left < s.left) strip.scrollLeft -= (s.left - r.left) + 32;
         else if (r.right > s.right) strip.scrollLeft += (r.right - s.right) + 32;
       }
       edges();
@@ -454,7 +457,11 @@
       strip.scrollLeft += e.deltaY;
       e.preventDefault();
     }, { passive: false });
-    new MutationObserver(showActive).observe(strip, { subtree: true, attributes: true, attributeFilter: ['class', 'data-zs-en'] });
+    // edges() changes the strip's own class; only a change on a tab (another one active, a longer
+    // label) is a reason to scroll, otherwise showActive would keep calling itself
+    new MutationObserver(function (recs) {
+      for (var i = 0; i < recs.length; i++) if (recs[i].target !== strip) { showActive(); return; }
+    }).observe(strip, { subtree: true, attributes: true, attributeFilter: ['class', 'data-zs-en'] });
     // the strip also narrows when the buttons on the right grow (bilingual labels, a longer badge)
     if (window.ResizeObserver) new ResizeObserver(edges).observe(strip);
     setTimeout(showActive, 0);

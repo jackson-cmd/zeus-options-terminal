@@ -750,6 +750,10 @@ body {
   display: flex;
   flex-direction: column;
 }
+/* Numbers that change with every quote keep one width per digit, so a 1 turning into an 8 does not
+   push the items next to it sideways. (The P/L table has fixed columns and needs none of this.) */
+.dash-summary, .dashboard-table, .sidebar, .legs-detail, .summary-bar, .greeks-bar,
+.risk-summary, #portfolioGreeksBlock, #livePrice { font-variant-numeric: tabular-nums; }
 /* Sidebar */
 .layout { display: flex; flex: 1; min-height: 0; position: relative; }
 .sidebar {
@@ -910,11 +914,11 @@ body {
   z-index: 3;
   font-weight: 700;
   text-align: left;
-  width: 60px; min-width: 60px; max-width: 60px;
+  width: 68px; min-width: 68px; max-width: 68px;   /* fits "▶ $1234.56" on the current-price row */
 }
 .pl-table .pct-col {
   position: sticky;
-  left: 60px;
+  left: 68px;
   background: var(--bg2);
   z-index: 3;
   color: var(--text2);
@@ -1053,6 +1057,7 @@ input[type="range"]::-webkit-slider-thumb {
 /* Responsive */
 @media (max-width: 900px) {
   .sidebar { width: 140px; min-width: 140px; }
+  .sidebar-toggle { left: 140px; }   /* stays on the sidebar's edge, off the table's first column */
   .summary-item { min-width: 100px; padding: 4px 8px; }
 }
 
@@ -5375,7 +5380,7 @@ function toggleSidebar() {
   sb.classList.toggle('collapsed');
   const hidden = sb.classList.contains('collapsed');
   btn.innerHTML = hidden ? '&#9654;' : '&#9664;';
-  btn.style.left = hidden ? '0' : '150px';
+  btn.style.left = '';   // the style sheet places it: 0 when collapsed, else the sidebar's width
 }
 
 function refreshPositions() {
@@ -5894,7 +5899,7 @@ function renderSummary(strat, analysis) {
         ${analysis.unrealizedPnl >= 0 ? '&#128200;' : '&#128201;'} ${analysis.unrealizedPnl >= 0 ? '+' : ''}$${analysis.unrealizedPnl.toFixed(2)}
         (${analysis.unrealizedPct >= 0 ? '+' : ''}${analysis.unrealizedPct.toFixed(1)}%)
       </div>
-      <div class="summary-sub">entry vs mid (TastyTrade)</div>
+      <div class="summary-sub">entry vs mid</div>
     </div>
   `;
 }
