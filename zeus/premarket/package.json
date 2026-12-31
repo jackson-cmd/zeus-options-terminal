@@ -9,7 +9,7 @@
     "run": "node login.mjs && node fetch.mjs"
   },
   "dependencies": {
-    "puppeteer": "^21.0.0",
+    "puppeteer": "^26.3.0",
     "puppeteer-extra": "^3.3.6",
     "puppeteer-extra-plugin-stealth": "^2.11.2"
   },
