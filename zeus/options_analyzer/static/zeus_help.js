@@ -733,7 +733,26 @@
     }
   }
   var scheduled = false;
-  function schedule() { if (!scheduled) { scheduled = true; setTimeout(decorate, 250); } }
+  // A page that redraws a row or a toolbar throws its ? icons away with the old markup.
+  function lostIcon(muts) {
+    for (var i = 0; muts && i < muts.length; i++) {
+      var gone = muts[i].removedNodes || [];
+      for (var j = 0; j < gone.length; j++) {
+        var n = gone[j];
+        if (n.nodeType === 1 && (n.classList.contains('zs-q') || n.querySelector('.zs-q'))) return true;
+      }
+    }
+    return false;
+  }
+  // New content gets its icons a quarter of a second later. Icons a redraw removed go back in a
+  // frame callback, before the page is painted without them: waiting for the timer made them
+  // blink once a second on a page that redraws with every quote. Frames stop in a window the
+  // browser is not drawing, so the timer stays as the fallback.
+  function schedule(muts) {
+    var now = lostIcon(muts) && document.visibilityState === 'visible' && window.requestAnimationFrame;
+    if (now) requestAnimationFrame(decorate);
+    if (!scheduled) { scheduled = true; setTimeout(decorate, 250); }
+  }
 
   // ---- the ? button: in the top bar, or round at the bottom right where there is no top bar
   function ensureButton() {

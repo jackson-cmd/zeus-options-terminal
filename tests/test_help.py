@@ -1,6 +1,7 @@
 """The ? help (options_analyzer/static/zeus_help.js): every card has Chinese and English text, the
 English has no Chinese in it, every heading exists, the elements the cards point at exist in the
-pages, the TA scanner's own ? icons open these cards, and zeus.js loads the file."""
+pages, the TA scanner's own ? icons open these cards, zeus.js loads the file, and a page that
+redraws keeps its ? icons without a blink."""
 import json
 import re
 import shutil
@@ -15,6 +16,7 @@ ZEUS_JS = (ROOT / "options_analyzer" / "static" / "zeus.js").read_text(encoding=
 ZEUS_CSS = (ROOT / "options_analyzer" / "static" / "zeus.css").read_text(encoding="utf-8")
 TA_PAGE = (ROOT / "ta_screener" / "page.py").read_text(encoding="utf-8")
 SERVER = (ROOT / "options_analyzer" / "optionstrat_server.py").read_text(encoding="utf-8")
+ANALYZER = (ROOT / "options_analyzer" / "optionstrat_analyzer.py").read_text(encoding="utf-8")
 # the page sources the cards point into
 PAGES = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in (
     "options_analyzer/optionstrat_server.py", "options_analyzer/optionstrat_analyzer.py",
@@ -154,3 +156,78 @@ def test_help_button_leaves_room_for_the_tabs():
     narrow = SERVER.split("@media (max-width: 1100px) {", 1)[1].split("\n}", 1)[0]
     assert "html.zs-lang-bi .top-nav-tab { padding: 0 6px; }" in wide
     assert "html.zs-lang-bi .top-nav-tab { padding: 0 6px; }" in narrow
+
+
+# The page as the help script sees it while it runs: one observer on the body, frame callbacks and
+# timers collected instead of run, and a count of how often the script looks for its elements.
+REDRAW = r"""
+const fs = require('fs'), vm = require('vm');
+const noop = function () {};
+const frames = [], timers = [], seen = { scans: 0 };
+let watch = null;
+function el() {
+  return { setAttribute: noop, getAttribute: () => null, appendChild: noop, addEventListener: noop, style: {},
+           classList: { toggle: noop, add: noop, remove: noop, contains: () => false } };
+}
+const doc = { readyState: 'complete', visibilityState: 'visible', body: el(), documentElement: el(),
+              addEventListener: noop, getElementById: () => null, querySelector: () => null,
+              querySelectorAll: () => { seen.scans++; return []; }, createElement: el };
+const box = {
+  document: doc, localStorage: { getItem: () => null, setItem: noop }, navigator: { language: 'en' },
+  location: { pathname: '/', search: '' }, addEventListener: noop, clearTimeout: noop,
+  setTimeout: (fn, ms) => { timers.push(ms); return timers.length; },
+  requestAnimationFrame: fn => { frames.push(fn); return frames.length; },
+  MutationObserver: function (cb) { watch = cb; this.observe = noop; },
+};
+box.window = box;
+vm.createContext(box);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), box);
+
+const icon = { nodeType: 1, classList: { contains: c => c === 'zs-q' }, querySelector: () => null };
+const cell = { nodeType: 1, classList: { contains: () => false }, querySelector: s => (s === '.zs-q' ? icon : null) };
+const plain = { nodeType: 1, classList: { contains: () => false }, querySelector: () => null };
+const text = { nodeType: 3 };
+function redraw(removed, added) {
+  const f = frames.length, t = timers.length;
+  watch([{ removedNodes: removed, addedNodes: added || [] }]);
+  return { frames: frames.length - f, timers: timers.slice(t) };
+}
+const out = { watching: typeof watch === 'function' };
+out.added = redraw([], [plain]);
+out.plain = redraw([plain, text]);
+out.icon = redraw([icon]);
+out.cell = redraw([text, cell], [plain]);
+const before = seen.scans;
+frames[frames.length - 1]();
+out.scans_in_frame = seen.scans - before;
+doc.visibilityState = 'hidden';
+out.hidden = redraw([cell]);
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+@needs_node
+def test_icons_a_redraw_removed_go_back_before_the_next_paint():
+    run = subprocess.run(["node", "-e", REDRAW, str(HELP)], capture_output=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0, run.stderr
+    out = json.loads(run.stdout)
+    assert out["watching"]
+    # new content: icons a quarter of a second later, as before
+    assert out["added"] == {"frames": 0, "timers": [250]}
+    # a redraw that threw no icon away asks for nothing more
+    assert out["plain"] == {"frames": 0, "timers": []}
+    # a redraw that threw an icon away, alone or inside a cell: a frame callback puts it back
+    assert out["icon"]["frames"] == 1 and out["cell"]["frames"] == 1
+    assert out["scans_in_frame"] > 0, "the frame callback has to add the icons"
+    # frames do not run in a hidden page; the timer does the work there
+    assert out["hidden"] == {"frames": 0, "timers": [250]}
+
+
+def test_positions_header_and_summary_are_not_rewritten_when_unchanged():
+    """Every quote redraws the Positions page. Writing the same header and summary again threw
+    their ? icons away about once a second."""
+    assert "th.innerHTML = th.dataset.label" not in ANALYZER
+    assert "if (th._head !== head) { th._head = head; th.innerHTML = head; }" in ANALYZER
+    summary = ANALYZER.split("function updateDashSummary() {", 1)[1].split("\n}\n", 1)[0]
+    assert summary.count("innerHTML") == 1
+    assert "if (el._html !== html) { el._html = html; el.innerHTML = html; }" in summary

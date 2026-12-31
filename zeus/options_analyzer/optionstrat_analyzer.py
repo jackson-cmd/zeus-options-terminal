@@ -4840,12 +4840,13 @@ function updateDashSummary() {
     + _chip('cut', '🔴', '深亏', '1', 'deep-loss') + _chip('tp', '🔵', '止盈', '2', 'take-profit')
     + _chip('near', '🟡', '接近', '3', 'near-take-profit') + _chip('hold', '🟢', '持有', '4', 'hold')
     + `<span onclick="setExitFilter('')" data-tip="显示全部(快捷键 0)" style="cursor:pointer;padding:2px 7px;border-radius:5px;font-size:11px;border:1px solid ${F ? '#30363d' : '#58a6ff'};background:${F ? 'transparent' : 'rgba(88,166,255,0.14)'};color:#8b949e">全部</span></span>`;
-  el.innerHTML =
+  const html =
     `<span class="dash-stat ${tickerCls}">${tickerWarn}<span class="lbl">Tickers</span><strong>${tickerCount}</strong></span>` +
     `<span class="dash-stat ${bpCls}" title="NLV − remaining derivative buying power (matches TastyTrade's BP-consumed calc)">${bpWarn}<span class="lbl">BP Used</span><strong>$${bpUsed.toFixed(0)}</strong> <span style="color:var(--text3);font-size:10px">${bpPct.toFixed(1)}% of NLV</span></span>` +
     `<span class="dash-stat ${cashCls}" title="账户现金余额 · 低于 50% NLV 触发预警(留半仓现金对冲急跌,低于 30% 转红)">${cashWarn}<span class="lbl">Cash</span><strong>$${cash.toFixed(0)}</strong> <span style="color:var(--text3);font-size:10px">${cashPct.toFixed(1)}% of NLV</span></span>` +
     `<span class="dash-stat"><span class="lbl">NLV</span><strong>$${NLV.toFixed(0)}</strong></span>` +
     filters;
+  if (el._html !== html) { el._html = html; el.innerHTML = html; }   // unchanged numbers keep their ? icons
 }
 
 // P/L at expiration at any underlying price. Pure leg payoffs minus net debit.
@@ -5233,7 +5234,8 @@ function renderDashboard(strategies) {
     const tog = (c === 'total')
       ? ` <span onclick="event.stopPropagation();toggleTotalMode()" data-tip="切换 $/% 主显示(并按主显示排序)" style="cursor:pointer;font-size:9px;padding:1px 4px;border:1px solid var(--border);border-radius:3px;color:var(--text2);margin-left:5px">${dashTotalMode === 'pct' ? '%▸$' : '$▸%'}</span>`
       : '';
-    th.innerHTML = th.dataset.label + (c === col ? arw : '') + tog;
+    const head = th.dataset.label + (c === col ? arw : '') + tog;
+    if (th._head !== head) { th._head = head; th.innerHTML = head; }   // an unchanged header keeps its ? icon
   });
 
   const tbody = document.getElementById('dashBody');
