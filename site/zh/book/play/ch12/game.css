@@ -1,0 +1,126 @@
+/* The chapter 12 practice page. Same paper, ink and two colours as the book's figures. */
+:root { --ink: #1d1b19; --soft: #5d5a55; --muted: #8a8782; --rule: #d9d6d0; --wash: #f5f4f1; --blue: #1F5A99; --red: #C0392B; }
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: #fff; color: var(--ink);
+  font: 16px/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+a { color: var(--blue); }
+button { font: inherit; color: inherit; }
+
+.bar { display: flex; gap: 14px; align-items: baseline; padding: 12px 20px; border-bottom: 1px solid var(--rule); font-size: 14.5px; }
+.bar a { color: var(--ink); font-weight: 600; text-decoration: none; }
+.bar a:hover { text-decoration: underline; }
+.bar span { color: var(--muted); }
+
+main { max-width: 720px; margin: 0 auto; padding: 30px 20px 10px; }
+h1 { font-size: clamp(25px, 5vw, 32px); line-height: 1.3; margin: 0 0 10px; }
+.lead { margin: 0 0 22px; color: var(--soft); }
+h2 { font-size: 20px; line-height: 1.4; margin: 0 0 8px; }
+.story { font: 17px/1.85 "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "STSong", "SimSun", serif; margin: 0 0 6px; }
+.how { margin: 0 0 4px; color: var(--soft); font-size: 15px; }
+
+/* the five steps */
+.steps { display: flex; flex-wrap: wrap; gap: 4px 6px; list-style: none; margin: 0 0 26px; padding: 0 0 14px; border-bottom: 1px solid var(--rule); font-size: 14.5px; }
+.steps button { border: 0; background: none; padding: 6px 8px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--soft); }
+.steps button .n { font-variant-numeric: tabular-nums; margin-right: 5px; color: var(--muted); }
+.steps button[aria-current] { color: var(--ink); font-weight: 600; border-bottom-color: var(--ink); }
+.steps button:disabled { color: #b9b6b0; cursor: default; }
+.steps button .ok { color: var(--blue); margin-left: 4px; }
+
+/* the quote */
+.board { margin: 18px 0 6px; border-top: 1.5px solid var(--ink); border-bottom: 1px solid var(--rule); padding: 12px 0 2px; }
+.board .head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.board .what { font-weight: 600; }
+.board .sub { color: var(--muted); font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.board .share { font-size: 13.5px; color: var(--soft); text-align: right; white-space: nowrap; }
+.board .share.wide { color: var(--red); }
+.line { width: 100%; touch-action: manipulation; }
+.line svg { display: block; width: 100%; height: auto; }
+.line.pick svg { cursor: pointer; }
+.line text { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; fill: var(--ink); }
+.line .axis { stroke: #b9b6b0; stroke-width: 1; }
+.line .tk { stroke: #b9b6b0; stroke-width: 1; }
+.line .sp { stroke: var(--ink); stroke-width: 6; }
+.line .cap { stroke: var(--ink); stroke-width: 2; }
+.line .name { font-size: 12.5px; fill: var(--soft); }
+.line .num { font-size: 15.5px; font-variant-numeric: tabular-nums; }
+.line .try { fill: #fff; stroke: var(--blue); stroke-width: 1.5; }
+.line .live { fill: var(--blue); stroke: var(--blue); stroke-width: 1.5; }
+.line .trynum { font-size: 12.5px; fill: var(--blue); }
+.line .want { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-dasharray: 3 2.5; }
+.line .floor { stroke: var(--soft); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.line .floorname { font-size: 12.5px; fill: var(--soft); }
+.line .done { fill: none; stroke: var(--blue); stroke-width: 2.5; }
+.line .donename { font-size: 14px; font-weight: 700; fill: var(--blue); }
+.line .donename, .line .trynum, .line .floorname { paint-order: stroke; stroke: #fff; stroke-width: 4px; stroke-linejoin: round; }
+
+/* controls */
+.ask { margin: 14px 0 8px; font-weight: 600; }
+.ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0 6px; }
+.stepper { display: inline-flex; align-items: stretch; border: 1px solid var(--ink); border-radius: 4px; overflow: hidden; }
+.stepper button { width: 46px; min-height: 46px; border: 0; background: #fff; font-size: 22px; line-height: 1; cursor: pointer; }
+.stepper button:hover:not(:disabled) { background: var(--wash); }
+.stepper output { min-width: 84px; padding: 0 8px; display: flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 600;
+  font-variant-numeric: tabular-nums; border-left: 1px solid var(--ink); border-right: 1px solid var(--ink); }
+.btn { min-height: 46px; padding: 0 16px; border: 1px solid var(--ink); border-radius: 4px; background: #fff; cursor: pointer; }
+.btn:hover:not(:disabled) { background: var(--wash); }
+.btn.main { background: var(--ink); color: #fff; font-weight: 600; }
+.btn.main:hover:not(:disabled) { background: #000; }
+.btn.plain { border-color: transparent; text-decoration: underline; text-underline-offset: 3px; padding: 0 8px; }
+.btn.mkt { border-color: var(--red); color: var(--red); }
+.btn:disabled, .stepper button:disabled { opacity: .38; cursor: default; }
+button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.note { margin: 4px 0 0; font-size: 14.5px; color: var(--soft); min-height: 1.7em; }
+.note.warn { color: var(--red); }
+
+/* what happened */
+.log { list-style: none; margin: 14px 0 0; padding: 10px 0 0; border-top: 1px solid var(--rule); font-size: 14.5px; color: var(--soft); }
+.log li { display: flex; gap: 12px; padding: 1px 0; }
+.log time { flex: 0 0 3.2em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.log li:last-child { color: var(--ink); }
+
+.result { margin: 22px 0 0; padding: 16px 0 0; border-top: 1.5px solid var(--ink); }
+.result .verdict { font-size: 19px; line-height: 1.6; font-weight: 600; margin: 0 0 8px; }
+.result p { margin: 0 0 10px; }
+.checks { list-style: none; margin: 12px 0 14px; padding: 0; }
+.checks li { display: flex; gap: 10px; padding: 3px 0; }
+.checks .mark { flex: 0 0 1.2em; font-weight: 700; }
+.checks .yes .mark { color: var(--blue); }
+.checks .no .mark, .checks .no { color: var(--red); }
+.again { margin: 16px 0 0; display: flex; flex-wrap: wrap; gap: 10px; }
+
+/* the last round */
+.tablewrap { overflow-x: auto; margin: 16px 0 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 15px; border-top: 1.5px solid var(--ink); border-bottom: 1.5px solid var(--ink); }
+th, td { text-align: right; padding: 8px 12px 8px 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; }
+th:last-child, td:last-child { padding-right: 0; }
+thead th { font-weight: 600; border-bottom: 1px solid var(--ink); }
+tbody tr + tr td { border-top: 1px solid var(--rule); }
+td.bad { color: var(--red); font-weight: 600; }
+.pick2 { display: inline-flex; border: 1px solid var(--ink); border-radius: 4px; overflow: hidden; }
+.pick2 button { min-height: 38px; padding: 0 12px; border: 0; background: #fff; cursor: pointer; }
+.pick2 button + button { border-left: 1px solid var(--ink); }
+.pick2 button[aria-pressed="true"] { background: var(--ink); color: #fff; }
+.pick2 button:disabled { cursor: default; }
+.answers { margin: 14px 0 0; padding-left: 1.3em; }
+.answers li { margin: 6px 0; }
+
+.rec { margin: 28px 0 0; font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+.rec button { border: 0; background: none; padding: 0; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; font-size: 13px; }
+.foot { max-width: 720px; margin: 34px auto 0; padding: 16px 20px 40px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--muted); }
+.foot p { margin: 0 0 4px; }
+
+@media (max-width: 480px) {
+  main { padding: 22px 16px 8px; }
+  .ctl { gap: 8px; }
+  .steps { gap: 4px 0; font-size: 13.5px; }
+  .steps button { padding: 6px 5px; }
+  .steps button .n { margin-right: 3px; }
+  .steps button .ok { margin-left: 2px; }
+  .btn { padding: 0 13px; }
+  th, td { padding-right: 9px; font-size: 14px; }
+}
+
+/* English page: a Latin text face for the scene, as in the English edition of the book */
+html:lang(en) .story { font: 17.5px/1.7 "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif; }
