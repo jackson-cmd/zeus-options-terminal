@@ -28,7 +28,7 @@ html { scroll-behavior: auto; }
 .js .paper article.on { display: block; }
 .paper a { color: #1F5A99; }
 
-.paper h1, .paper h2, .paper h3, .paper .lead, .paper .chno, .paper figcaption, .paper table, .paper .pn, .cover .sub, .cover .who, .cover .by,
+.paper h1, .paper h2, .paper h3, .paper .lead, .paper .chno, .paper figcaption, .paper table, .paper .pn, .paper .quiz, .cover .sub, .cover .who, .cover .by,
 .cover .acts, .cover .note { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
 .paper .chno { color: #8a8782; font-size: 15px; margin: 0 0 4px; }
 .paper h1 { font-size: clamp(27px, 4.4vw, 36px); line-height: 1.25; margin: 0 0 18px; letter-spacing: 0; }
@@ -76,6 +76,29 @@ html { scroll-behavior: auto; }
 .paper .keep h3 { margin: 0 0 6px; font-size: 16px; }
 .paper .keep ul { margin: 0; font-size: 16.5px; line-height: 1.75; }
 
+/* the questions after it: answers are plain bordered buttons, the right one turns blue, a wrong pick red */
+.paper .quiz { display: none; margin: 34px 0 0; }
+.js .paper .quiz { display: block; }
+.paper .quiz h3 { margin: 0 0 10px; font-size: 16px; }
+.paper .quiz ol { margin: 0; padding-left: 1.4em; font-size: 16px; line-height: 1.65; }
+.paper .quiz ol > li { margin: 0 0 20px; }
+.paper .quiz p { margin: 0 0 9px; text-align: left; }
+.paper .quiz .opts { display: flex; flex-wrap: wrap; gap: 8px; }
+.paper .quiz .opts button { font: inherit; font-size: 15px; line-height: 1.5; text-align: left; color: #1d1b19; background: #fff;
+  border: 1px solid #1d1b19; border-radius: 0; padding: 7px 13px; cursor: pointer; }
+.paper .quiz .opts button:hover { background: #f3f2ef; }
+.paper .quiz .opts button[aria-disabled] { cursor: default; color: #8a8782; border-color: #d9d6d0; background: #fff; }
+.paper .quiz .opts button.right { color: #1F5A99; border-color: #1F5A99; font-weight: 600; }
+.paper .quiz .opts button.wrong { color: #C0392B; border-color: #C0392B; }
+.paper .quiz .opts button.right::before { content: "\2713\00a0"; }
+.paper .quiz .opts button.wrong::before { content: "\2717\00a0"; }
+.paper .quiz .why { margin: 10px 0 0; font-size: 15px; line-height: 1.65; color: #5d5a55; }
+.paper .quiz .tally { margin: 0 0 0 1.4em; font-size: 15.5px; font-weight: 600; }
+.paper .quiz .tally button { font: inherit; font-weight: 400; color: #1F5A99; background: none; border: 0; padding: 0; margin-left: 12px;
+  text-decoration: underline; cursor: pointer; }
+.paper .quiz .play { margin: 18px 0 0; padding: 12px 16px; border: 1px solid #1d1b19; font-size: 16px; }
+.paper .quiz .play a { font-weight: 600; }
+
 /* previous and next chapter */
 .paper .pn { display: flex; justify-content: space-between; gap: 16px; margin-top: 44px; padding-top: 18px; border-top: 1px solid #d9d6d0;
   font-size: 15px; line-height: 1.5; }
@@ -120,7 +143,7 @@ html:lang(en) .cover h1 { font-size: clamp(34px, 6vw, 52px); line-height: 1.15; 
   .paper th, .paper td { padding-right: 10px; }
 }
 @media print {
-  header.top, .toc, .pn, .cover .acts { display: none; }
+  header.top, .toc, .pn, .cover .acts, .paper .quiz { display: none !important; }
   div.book { display: block; }
   .js .paper article { display: block; margin-bottom: 40px; }
 }

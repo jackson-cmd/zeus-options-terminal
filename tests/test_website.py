@@ -155,6 +155,31 @@ def test_the_book_is_published_in_both_languages():
     assert "All rights reserved" in (SITE / "book" / "COPYRIGHT.txt").read_text(encoding="utf-8")
 
 
+def test_every_chapter_ends_with_practice_in_both_languages():
+    """Each of the 15 chapters ends with three or four questions. Both languages have the same number of
+    questions and options with the right answer in the same place, and chapter 12 links to a practice
+    page that loads only its own files and stays out of search results."""
+    shapes = {}
+    for lang, (folder, _) in BOOKS.items():
+        html = (SITE / folder / "index.html").read_text(encoding="utf-8")
+        blocks = re.findall(r'<section class="quiz".*?</section>', html, re.DOTALL)
+        assert len(blocks) == 15
+        shapes[lang] = []
+        for block in blocks:
+            qs = re.findall(r'<li data-ok="(\d)">.*?<div class="opts">(.*?)</div>\s*<p class="why" hidden>(.*?)</p>',
+                            block, re.DOTALL)
+            assert 3 <= len(qs) <= 4 and all(why.strip() for _, _, why in qs)
+            assert all(2 <= opts.count("<button") <= 4 and int(ok) < opts.count("<button") for ok, opts, _ in qs)
+            shapes[lang].append([(ok, opts.count("<button")) for ok, opts, _ in qs])
+        play = SITE / folder / "play" / "ch12"
+        page = (play / "index.html").read_text(encoding="utf-8")
+        assert html.count('href="play/ch12/"') == 1 and '<meta name="robots" content="noindex">' in page
+        assert f'<html lang="{"en" if lang == "en" else "zh-CN"}" data-book="../../">' in page
+        refs = re.findall(r'(?:src|href)="([^"]+)"', page)
+        assert refs and all(":" not in r and (play / r).resolve().exists() for r in refs), f"{folder}/play/ch12"
+    assert shapes["en"] == shapes["zh"]
+
+
 def test_book_files_fit_the_commit_hook():
     """tools/privacy_check.py refuses any file over 3 MB, so the PDFs are compressed before they go in."""
     for folder, _ in BOOKS.values():

@@ -65,6 +65,49 @@
   window.addEventListener("hashchange", function () { show(current()); });
   show(current());
 
+  // The questions at the end of a chapter. Pick an answer and the right one is marked, with the reason
+  // under it. Nothing is stored: a reload starts the chapter's questions again.
+  function tally(quiz) {
+    var items = [].slice.call(quiz.querySelectorAll("ol > li"));
+    var got = items.filter(function (li) { return li.hasAttribute("data-got"); });
+    var line = quiz.querySelector(".tally");
+    if (got.length < items.length) { line.hidden = true; return; }
+    var right = got.filter(function (li) { return li.getAttribute("data-got") === "1"; }).length;
+    line.querySelector("span").textContent = quiz.getAttribute("data-score").replace("{n}", items.length).replace("{k}", right);
+    line.hidden = false;
+  }
+
+  document.querySelector(".paper").addEventListener("click", function (e) {
+    var b = e.target.closest ? e.target.closest(".quiz button") : null;
+    if (!b) return;
+    var quiz = b.closest(".quiz");
+    if (b.classList.contains("redo")) {
+      [].forEach.call(quiz.querySelectorAll("ol > li"), function (li) {
+        li.removeAttribute("data-got");
+        li.querySelector(".why").hidden = true;
+        [].forEach.call(li.querySelectorAll(".opts button"), function (o) {
+          o.className = "";
+          o.removeAttribute("aria-disabled");
+        });
+      });
+      tally(quiz);
+      quiz.querySelector(".opts button").focus();
+      return;
+    }
+    var li = b.closest("li");
+    if (li.hasAttribute("data-got")) return;
+    var opts = [].slice.call(li.querySelectorAll(".opts button"));
+    var ok = +li.getAttribute("data-ok"), pick = opts.indexOf(b);
+    opts.forEach(function (o, i) {
+      o.setAttribute("aria-disabled", "true");   // not disabled: the button keeps the keyboard focus
+      if (i === ok) o.className = "right";
+      else if (i === pick) o.className = "wrong";
+    });
+    li.setAttribute("data-got", pick === ok ? "1" : "0");
+    li.querySelector(".why").hidden = false;
+    tally(quiz);
+  });
+
   // left and right arrow keys turn the chapter
   window.addEventListener("keydown", function (e) {
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;

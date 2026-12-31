@@ -131,7 +131,7 @@
     <a class="go" href="#preface">从头开始读</a>
     <a href="options-learn-only-three-things-zh.pdf">下载 PDF（65 页）</a>
   </p>
-  <p class="note">一共 15 章。每章开头是一页漫画，最后有几句要记住的话。左边点章节，或者按键盘的左右方向键翻章。</p>
+  <p class="note">一共 15 章。每章开头是一页漫画，最后有几句要记住的话和几道练习题。左边点章节，或者按键盘的左右方向键翻章。</p>
   <p class="note">这是个人笔记，不是投资建议。</p>
   <p class="note">© 2026 ZEUS Options Terminal。保留所有权利，未经作者许可不得转载。</p>
 </article>
@@ -189,6 +189,15 @@
 <p>股票买了可以一直拿着。期权有到期日。到了那天，没用上的权利直接作废。</p>
 <p>漫画的最后一格就是这个意思：房价没涨，定金一分不退。这件事后面要用一整章来讲。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>期权是一张合同：付权利金，换一个到期前按行权价买（Call）或者卖（Put）的权利。</li><li>一张管 100 股，报价 3.00 就是 $300。</li><li>两个用处：押方向，或者给手里的股票买保险。</li><li>它有到期日，到期没用上就作废。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="2"><p>一张 Call 报价 2.50。买 1 张要付多少钱？</p><div class="opts"><button type="button">$2.50</button><button type="button">$25</button><button type="button">$250</button><button type="button">$2,500</button></div><p class="why" hidden>一张期权管 100 股，报价是每一股的价钱。2.50 乘 100，是 $250。</p></li>
+<li data-ok="0"><p>XYZ 现在 100 块。你花 $300 买了一张三个月后到期、行权价 100 的 Call。到期那天 XYZ 还是 100 块。这张 Call 还值多少？</p><div class="opts"><button type="button">一分不值</button><button type="button">$300，原样拿回来</button><button type="button">$100</button></div><p class="why" hidden>到期时没用上的权利直接作废。股价没涨过行权价，这张纸就没用了，$300 不退。</p></li>
+<li data-ok="1"><p>你有 100 股 XYZ，怕它下个月大跌，又不想卖。该用哪一种？</p><div class="opts"><button type="button">买 Call</button><button type="button">买 Put</button><button type="button">两种都不行</button></div><p class="why" hidden>Put 就是保险。付一笔保费，跌下去也能按行权价卖。没跌，保费就没了。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#preface"><small>上一章</small>写在前面</a><a class="next" href="#ch2"><small>下一章</small>第 2 章　对面是谁</a></nav></article>
 
 <article id="ch2" data-title="第 2 章　对面是谁"><p class="chno">第 2 章</p><h1>对面是谁</h1>
@@ -217,6 +226,16 @@
 <ul><li><strong>可以不做。</strong>基金经理每个季度要交成绩，不能空着手。我可以等一个月，只在说得服自己的时候下一单。</li><li><strong>钱少。</strong>我的单子只有几张，进出都推不动价格。机构要买几万张，进场要好几天。</li></ul>
 <p>这本书后面的办法，都是绕着华尔街走的。大部分钱放在指数里，跟着所有公司一起赚，不用赢谁。期权只在自己有理由的时候用，时间给够。下单只用限价单，只做差价窄的，在成本上少吃亏。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>对面通常是做市商。它不赌方向，赚买价和卖价之间的差。</li><li>清算所担保合同兑现，不用担心对方赖账。</li><li>买只能按卖价（Ask），卖只能按买价（Bid）。差价是我的成本。</li><li>期权是零和的。没有比别人多知道什么，也不是来买保险，就不该进场。</li><li>散户的消息、速度、成本都比不过华尔街，不要想着赢它。散户能做的是少做、多等、少付差价。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="2"><p>一张期权买价 1.20，卖价 1.40。你现在马上要买，会成交在哪？</p><div class="opts"><button type="button">1.20</button><button type="button">1.30</button><button type="button">1.40</button></div><p class="why" hidden>马上买只能按卖价，马上卖只能按买价。中间的差是柜台赚的，也是你一进一出的成本。</p></li>
+<li data-ok="0"><p>屏幕上最新成交价（Last）是 2.10，买价 1.50，卖价 1.70。这张期权现在大概值多少？</p><div class="opts"><button type="button">1.60 上下</button><button type="button">2.10</button><button type="button">1.50 和 2.10 的平均</button></div><p class="why" hidden>最新成交价可能是几小时前的，不能当现在的价格用。现在的价格看买价和卖价。</p></li>
+<li data-ok="2"><p>网上有人晒了一张看涨的大单。该怎么看它？</p><div class="opts"><button type="button">这是内部消息，赶紧跟</button><button type="button">反着做</button><button type="button">这是公开的，所有人同时看得到。他是押方向还是买保险，你不知道</button></div><p class="why" hidden>那张单子背后的理由你不知道，他什么时候走你也不知道。理由要是自己的。</p></li>
+<li data-ok="1"><p>期权是零和的。扣掉差价和手续费，所有人加起来是亏的。什么时候才该进场？</p><div class="opts"><button type="button">手里有闲钱的时候</button><button type="button">比对面多知道点什么，或者是来买保险的时候</button><button type="button">行情好的时候</button></div><p class="why" hidden>两条都不占的时候，你就是在机场柜台来回换钱的那个人。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch1"><small>上一章</small>第 1 章　期权是一份带日期的合同</a><a class="next" href="#ch3"><small>下一章</small>第 3 章　价格里藏着概率</a></nav></article>
 
 <article id="ch3" data-title="第 3 章　价格里藏着概率"><p class="chno">第 3 章</p><h1>价格里藏着概率</h1>
@@ -245,6 +264,15 @@
 <p>信号从哪来，结果也不一样。自己看图得出结论的单子，胜率 52%，合起来赚钱。在网上看别人的大单、跟进去的，胜率 34%，合起来亏钱。一笔可以有几个来源，所以这两类有重叠。</p>
 <p>跟单的胜率是 34%，和软件给这些单子算的盈利概率差不多。别人的单子里没有我自己的信息，所以结果就是概率本身。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>期权的价格里有市场算好的概率。delta 可以粗略当概率读。</li><li>这个概率是准的：SPY 二十一年里，delta 0.30 的期权有 29% 到期价内。</li><li>没有自己的理由，结果就是概率本身，再扣掉成本。</li><li>说得服自己的单子才值得开。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>一张期权的 delta 是 0.30。粗略地读，它到期时还值钱的可能有多大？</p><div class="opts"><button type="button">七成</button><button type="button">三成</button><button type="button">看不出来</button></div><p class="why" hidden>delta 可以粗略当概率读。书里拿 SPY 二十一年的数据对过，delta 0.30 的期权有 29% 到期时还值钱。</p></li>
+<li data-ok="2"><p>有一种单子，赢一次赚 150，输一次亏 100，胜率 36%。做很多笔，平均每笔怎样？</p><div class="opts"><button type="button">赚</button><button type="button">不赚不亏</button><button type="button">亏</button></div><p class="why" hidden>0.36 × 150 − 0.64 × 100 = −10，平均每笔亏 10 块。这个赔率，胜率要到 40% 才打平。</p></li>
+<li data-ok="0"><p>软件说这一单的盈利概率是 34%。你没有自己的理由，只是跟着别人买。做一百笔，大概赢多少笔？</p><div class="opts"><button type="button">34 笔上下</button><button type="button">50 笔上下</button><button type="button">比 34 笔多，大户懂得多</button></div><p class="why" hidden>别人的单子里没有你自己的信息，结果就是概率本身，还要再扣掉成本。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch2"><small>上一章</small>第 2 章　对面是谁</a><a class="next" href="#ch4"><small>下一章</small>第 4 章　时间是敌人，也是朋友</a></nav></article>
 
 <article id="ch4" data-title="第 4 章　时间是敌人，也是朋友"><p class="chno">第 4 章</p><h1>时间是敌人，也是朋友</h1>
@@ -273,6 +301,16 @@
 <p>人也差不多。大部分日子平平常常，改变结果的就那么几次。能做的是别在那几次到来之前出局。</p>
 <p>期权做不到一直在场，它到期就结束了。所以我的大部分钱放在指数里不动，期权只用一小部分。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>期权每天都在变便宜，最后一个月最快。</li><li>我 30 天内到期的单子合起来亏钱，30 天以上的合起来赚钱。时间要给够。</li><li>期权不能放着不管：全部拿到到期，56% 归零。</li><li>指数的回报来自少数几天。预测不了，就一直拿着。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>你买了一张 Call。之后一个月，股价一动不动。这张 Call 的价格会怎样？</p><div class="opts"><button type="button">不变</button><button type="button">变便宜</button><button type="button">变贵</button></div><p class="why" hidden>时间每天都在吃期权。书里那张 Call，剩 90 天值 6.41，剩 30 天只值 3.59，股价一分没动。</p></li>
+<li data-ok="1"><p>你觉得 XYZ 会涨，但说不准是哪一周。选哪个到期日？</p><div class="opts"><button type="button">两周后，便宜</button><button type="button">45 天后</button></div><p class="why" hidden>方向看对了，它晚两周才涨，短的那张已经作废了。时间要给够，至少 30 天。</p></li>
+<li data-ok="0"><p>买了一张价差，打算放着不管，到期再看。这样行吗？</p><div class="opts"><button type="button">不行，期权要盯着，要有止盈和止损</button><button type="button">行，和股票一样可以放着</button></div><p class="why" hidden>股票可以买了不看，期权到期就结束。书里算过，价差全部放到到期，过半会归零。</p></li>
+<li data-ok="2"><p>指数二十一年的回报，大部分来自少数几天的大涨。没人能提前知道是哪几天。怎么办？</p><div class="opts"><button type="button">等大跌过去再进场</button><button type="button">每天进进出出，去抓那几天</button><button type="button">一直在场</button></div><p class="why" hidden>涨得最多的那几天都在大跌当中。错过涨得最多的 10 天，6.2 倍变成 2.7 倍。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch3"><small>上一章</small>第 3 章　价格里藏着概率</a><a class="next" href="#ch5"><small>下一章</small>第 5 章　不要 all in</a></nav></article>
 
 <article id="ch5" data-title="第 5 章　不要 all in"><p class="chno">第 5 章</p><h1>不要 all in</h1>
@@ -295,6 +333,16 @@
 <p>我亏得最快的时候，都是坐不住的时候。日记里有一栏填当时的心情。标了「报复」「生气」「恐慌」的单子，每一类合起来都是亏的。</p>
 <p>亏了之后马上开一单想赢回来，和在牌桌上输急了全押是一回事。现在我亏了，当天就不再开新单。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>胜率 85%，连续全押 5 次，全赢的机会只有 44%。</li><li>亏 50% 要涨 100% 才回本。先看最多亏多少。</li><li>一笔最多亏账户的 2%。</li><li>没思路不开单。亏了，当天不再开。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="2"><p>一手牌的赢面是 85%。连着全押 5 次，全赢的机会大约是多少？</p><div class="opts"><button type="button">85%</button><button type="button">65%</button><button type="button">44%</button></div><p class="why" hidden>0.85 连乘 5 次，大约是 44%，不到一半。一直全押，归零只是时间问题。</p></li>
+<li data-ok="1"><p>账户亏了 50%。要涨多少才回本？</p><div class="opts"><button type="button">50%</button><button type="button">100%</button><button type="button">150%</button></div><p class="why" hidden>剩下一半的钱，要翻一倍才回到原来。亏得越多，坑越深。</p></li>
+<li data-ok="1"><p>账户有 $20,000。按「一笔最多亏账户的 2%」，一笔最多能亏多少？</p><div class="opts"><button type="button">$200</button><button type="button">$400</button><button type="button">$2,000</button></div><p class="why" hidden>20,000 × 2% = $400。先算最多亏多少，再定开几张。</p></li>
+<li data-ok="0"><p>上午一单亏了，你很想马上再开一单赢回来。书里的规矩是什么？</p><div class="opts"><button type="button">当天不再开新单</button><button type="button">开，趁着手热</button></div><p class="why" hidden>亏了马上想赢回来，和牌桌上输急了全押是一回事。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch4"><small>上一章</small>第 4 章　时间是敌人，也是朋友</a><a class="next" href="#ch6"><small>下一章</small>第 6 章　四个动作里，只学三样</a></nav></article>
 
 <article id="ch6" data-title="第 6 章　四个动作里，只学三样"><p class="chno">第 6 章</p><h1>四个动作里，只学三样</h1>
@@ -317,6 +365,15 @@
 <p>单独买 Call、买 Put 也不用另学。价差里已经有「买」这个动作，只是多卖一张，把成本降下来，把时间吃掉的那部分抵掉一些。</p>
 <p>先交代一句。我做的几乎全是价差，卖 Put 和卖 Call 我做得少。所以下面两章的数据用的是 SPY 二十一年的历史，价差那一章用我自己的单子。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>四个动作：买 Call、买 Put、卖 Call、卖 Put。</li><li>买的怕时间，卖的怕大亏。</li><li>只做三样：备好现金卖 Put，拿着股票卖 Call，一买一卖做价差。</li><li>下单那一刻，最坏的情况已经备好。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="3"><p>四个基本动作里，哪一个的亏损没有上限？</p><div class="opts"><button type="button">买 Call</button><button type="button">买 Put</button><button type="button">卖 Put</button><button type="button">卖 Call，手里没有股票</button></div><p class="why" hidden>股票涨多少，卖出去的 Call 就亏多少。卖 Put 最坏是亏到股票归零，买的两个最多亏掉付出去的钱。</p></li>
+<li data-ok="1"><p>期权每天都在变便宜。这对谁有利？</p><div class="opts"><button type="button">买的人</button><button type="button">卖的人</button></div><p class="why" hidden>买的人每天亏掉的那一点，是卖的人赚的。所以买的怕时间，卖的怕大亏。</p></li>
+<li data-ok="0"><p>书里的三样做法有一个共同点，是什么？</p><div class="opts"><button type="button">下单那一刻，最坏的情况已经备好了</button><button type="button">胜率都很高</button><button type="button">都不用盯盘</button></div><p class="why" hidden>备的是现金、股票，或者另一张期权。行情再坏，券商也不会追着你补钱。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch5"><small>上一章</small>第 5 章　不要 all in</a><a class="next" href="#ch7"><small>下一章</small>第 7 章　卖 Put：收钱，等着便宜买</a></nav></article>
 
 <article id="ch7" data-title="第 7 章　卖 Put：收钱，等着便宜买"><p class="chno">第 7 章</p><h1>卖 Put：收钱，等着便宜买</h1>
@@ -339,6 +396,16 @@
 <h2>我的规矩</h2>
 <ul><li>只卖自己愿意长期拿着的东西，比如指数。被要求买进之后要拿得住。</li><li>行权价定在自己真愿意买的价格，不看哪个权利金多。</li><li>现金备足。不借钱。</li><li>先想好：这 100 股买下来，占我账户多大一块。</li></ul>
 <aside class="keep"><h3>这一章记住</h3><ul><li>卖 Put：收权利金，答应在行权价买进。</li><li>最多赚收的钱。最坏是按行权价买进之后，股票继续跌。</li><li>SPY 二十一年：85% 的月份赚钱，但一次大亏吃掉 16 个月的盈利，总回报不如一直拿着。</li><li>只在「本来就想在这个价买」的时候用，现金备足。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="2"><p>XYZ 现在 100 块。你卖一张行权价 95 的 Put，收 1.50。账户里要放好多少现金？</p><div class="opts"><button type="button">$150</button><button type="button">$950</button><button type="button">$9,500</button></div><p class="why" hidden>你答应的是按 95 买进 100 股，所以要备好 95 × 100 = $9,500，到期前不动。</p></li>
+<li data-ok="1"><p>接上一题。到期那天 XYZ 跌到 90。结果是什么？</p><div class="opts"><button type="button">Put 作废，白收 $150</button><button type="button">按 95 买进 100 股，算上收的钱，成本是 93.50</button><button type="button">按 90 买进 100 股</button></div><p class="why" hidden>股价在行权价以下，你必须按 95 买进。收的 1.50 抵掉一点，实际成本 93.50。</p></li>
+<li data-ok="2"><p>哪种情况适合卖 Put？</p><div class="opts"><button type="button">权利金看着多的股票</button><button type="button">觉得它马上要大涨的股票</button><button type="button">本来就想在这个价买、愿意长期拿的东西</button></div><p class="why" hidden>没跌到，白收一笔钱。跌到了，按想要的价格买进。行权价定在真愿意买的价格，不看哪个权利金多。</p></li>
+<li data-ok="0"><p>书里用 SPY 算过：每个月卖一张 Put，二十一年里 85% 的月份赚钱。它的毛病在哪？</p><div class="opts"><button type="button">一次大亏能吃掉十几个月的盈利</button><button type="button">没毛病，胜率这么高</button></div><p class="why" hidden>赚的月份平均赚得少，亏的月份平均亏得多。2020 年 3 月一个月的亏损，等于 16 个月的平均盈利。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch6"><small>上一章</small>第 6 章　四个动作里，只学三样</a><a class="next" href="#ch8"><small>下一章</small>第 8 章　卖 Call：把手里的股票租出去</a></nav></article>
 
 <article id="ch8" data-title="第 8 章　卖 Call：把手里的股票租出去"><p class="chno">第 8 章</p><h1>卖 Call：把手里的股票租出去</h1>
@@ -356,6 +423,16 @@
 <h2>不要裸卖</h2>
 <p>手里没有股票就卖 Call，叫裸卖。股票涨多少我就亏多少，没有上限。一条利好消息，一个晚上就能把账户清空。这是第 5 章说的 all in 里最糟的一种，这本书里没有这个动作。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>卖 Call：手里有股票，收权利金，答应在行权价卖出。</li><li>最多赚到行权价为止。下跌照样亏，只是少亏收的那一点。</li><li>行权价定在愿意卖的位置。</li><li>没有股票，不卖 Call。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>你有 100 股 XYZ，成本 100 块。你卖一张行权价 105 的 Call，收 2.00。到期时 XYZ 涨到 120。你一共赚多少？</p><div class="opts"><button type="button">$2,000</button><button type="button">$700</button><button type="button">$200</button></div><p class="why" hidden>股票按 105 被买走：5 块差价加 2 块权利金，一共 $700。再往上涨多少，都和你没关系了。</p></li>
+<li data-ok="0"><p>同一单，到期时 XYZ 跌到 90。结果是什么？</p><div class="opts"><button type="button">股票每股亏 10 块，收的 2 块抵掉一点</button><button type="button">不亏，卖 Call 保护了你</button></div><p class="why" hidden>卖 Call 不防跌，只是少亏收的那一点。这一单跌破 98 就开始亏钱。</p></li>
+<li data-ok="1"><p>手里没有 XYZ 的股票，能卖它的 Call 吗？</p><div class="opts"><button type="button">能，先收钱再说</button><button type="button">不能。这叫裸卖，亏损没有上限</button></div><p class="why" hidden>股票涨多少你就亏多少。一条利好消息，一个晚上就能把账户清空。</p></li>
+<li data-ok="0"><p>有一只股票你舍不得卖。能在它身上卖 Call 吗？</p><div class="opts"><button type="button">不要。行权价要定在卖掉也愿意的位置</button><button type="button">能，多收一份钱</button></div><p class="why" hidden>卖 Call 的代价是封顶。股票涨了 30%，你只拿到行权价为止的那一段。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch7"><small>上一章</small>第 7 章　卖 Put：收钱，等着便宜买</a><a class="next" href="#ch9"><small>下一章</small>第 9 章　价差：先把最坏的情况封顶</a></nav></article>
 
 <article id="ch9" data-title="第 9 章　价差：先把最坏的情况封顶"><p class="chno">第 9 章</p><h1>价差：先把最坏的情况封顶</h1>
@@ -387,6 +464,16 @@
 <h2>到期前一定平掉</h2>
 <p>价差不要拿到到期日。到期那天股价如果正好落在两个行权价中间，一张被执行，另一张作废，星期一醒来账户里会多出几百股股票，或者欠着几百股。离到期还有一周左右，不管赚亏我都平掉。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>价差就是一买一卖。最多亏和最多赚，下单前都是定死的。</li><li>只买不卖：只做开仓时付钱的那一种。</li><li>下单前写下四个数：最多亏、最多赚、不赚不亏的位置、盈利概率。</li><li>不买太远的，时间给够 30 天以上，少做空。</li><li>不拿到到期日。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>买一张行权价 100 的 Call，付 4.40。同时卖一张行权价 110 的 Call，收 1.20。这张价差最多亏多少？</p><div class="opts"><button type="button">$120</button><button type="button">$320</button><button type="button">$440</button><button type="button">$1,000</button></div><p class="why" hidden>最多亏的就是付出去的钱：4.40 − 1.20 = 3.20，一张 $320。</p></li>
+<li data-ok="0"><p>同一张价差，最多赚多少？</p><div class="opts"><button type="button">$680</button><button type="button">$1,000</button><button type="button">没有上限</button></div><p class="why" hidden>两个行权价差 10 块，减去付的 3.20，剩 6.80，一张 $680。股票涨到 150 也只赚这么多。</p></li>
+<li data-ok="1"><p>同一张价差，到期时股价要高过多少才赚钱？</p><div class="opts"><button type="button">100</button><button type="button">103.20</button><button type="button">110</button></div><p class="why" hidden>不赚不亏的位置是低的行权价加付的钱：100 + 3.20。</p></li>
+<li data-ok="1"><p>另一种价差，开仓时先收 $100，盈利概率七成半，最多亏 $400。书里做不做？</p><div class="opts"><button type="button">做，胜率高</button><button type="button">不做</button></div><p class="why" hidden>赢四次才够输一次。平时一直小赚，碰上一次大跌，几个月赚的就吐回去了。书里只做开仓时付钱的那一种。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch8"><small>上一章</small>第 8 章　卖 Call：把手里的股票租出去</a><a class="next" href="#ch10"><small>下一章</small>第 10 章　三样怎么组合</a></nav></article>
 
 <article id="ch10" data-title="第 10 章　三样怎么组合"><p class="chno">第 10 章</p><h1>三样怎么组合</h1>
@@ -403,6 +490,16 @@
 <ul><li>一个仓位最多两条腿。</li><li>同一只股票上不叠三四个仓位。叠多了，自己都算不清最坏亏多少。</li><li>每开一个新仓，把所有仓位的「最多亏」加一遍。</li><li>想对冲，先把已有的仓位减小，不要再开一个反方向的赌。</li></ul>
 <p>我标了「对冲」的那些单子，胜率 36%，合起来是亏的。它们其实是一个个新的赌。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>先有看法，再挑工具。没有看法就不开单。</li><li>卖 Put 和卖 Call 可以接成一个轮子，只用在愿意长期拿的东西上。</li><li>一个仓位最多两条腿。</li><li>想对冲，先减仓。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="0"><p>你想长期拿 XYZ，但想比现在便宜一点买进。用哪一样？</p><div class="opts"><button type="button">卖 Put</button><button type="button">卖 Call</button><button type="button">付钱的 Call 价差</button></div><p class="why" hidden>卖 Put：没跌到，白收一笔钱。跌到了，按想要的价格买进。</p></li>
+<li data-ok="1"><p>你有 100 股 XYZ，觉得它短期涨不动。用哪一样？</p><div class="opts"><button type="button">卖 Put</button><button type="button">卖 Call</button><button type="button">付钱的 Put 价差</button></div><p class="why" hidden>卖 Call，把手里的股票租出去收钱。最坏是大涨时被按行权价买走。</p></li>
+<li data-ok="0"><p>你对 XYZ 没有看法，只是手痒想开一单。用哪一样？</p><div class="opts"><button type="button">不开单，拿着指数</button><button type="button">开一张小的试试</button></div><p class="why" hidden>先有看法，再挑工具。没有看法就不挑。</p></li>
+<li data-ok="1"><p>你有一张看涨的价差，现在有点担心。想对冲，先做什么？</p><div class="opts"><button type="button">再开一张看跌的</button><button type="button">把已有的仓位减小</button></div><p class="why" hidden>再开一个反方向的单子，其实是一个新的赌。想少担一点风险，先减仓。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch9"><small>上一章</small>第 9 章　价差：先把最坏的情况封顶</a><a class="next" href="#ch11"><small>下一章</small>第 11 章　开仓前问自己五个问题</a></nav></article>
 
 <article id="ch11" data-title="第 11 章　开仓前问自己五个问题"><p class="chno">第 11 章</p><h1>开仓前问自己五个问题</h1>
@@ -429,6 +526,16 @@
 <p>我现在每一单开仓前填这样一张卡片。填不满就不下单。</p>
 <div class="sample"><div class="tablewrap"><table class="plain"><tbody><tr><td>标的和做法</td><td>ABC，买 100 / 卖 110 的 Call 价差，45 天后到期，1 张</td></tr><tr><td>为什么是现在</td><td><span class="hw">站上了半年的高点，下个月有新品发布</span></td></tr><tr><td>要等多久</td><td><span class="hw">三到四周</span></td></tr><tr><td>中间有没有财报</td><td><span class="hw">没有，下次财报在到期之后</span></td></tr><tr><td>最多亏 / 最多赚</td><td><span class="hw">$320 / $680，账户的 1.6%</span></td></tr><tr><td>什么情况下走</td><td><span class="hw">赚到 $160 走；跌回 97 以下走；最晚到期前 7 天走</span></td></tr></tbody></table></div></div>
 <aside class="keep"><h3>这一章记住</h3><ul><li>开仓前答五个问题：为什么是现在，要等多久，有没有财报，最多亏多少，什么情况下走。</li><li>理由要是自己的，写下来。</li><li>至少留 30 天。不押财报。</li><li>先算最多亏多少，再定开几张。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="2"><p>下面哪一个算得上「为什么是现在」的理由？</p><div class="opts"><button type="button">有人买了大单</button><button type="button">跌了很多，该反弹了</button><button type="button">站上了半年的高点，下个月有新品发布</button></div><p class="why" hidden>理由要是自己的，能写成一两句话。「有人买了大单」和「跌了很多」都不算。</p></li>
+<li data-ok="2"><p>你的理由要三四周才能兑现。到期日选哪个？</p><div class="opts"><button type="button">两周后</button><button type="button">三周后</button><button type="button">45 天后</button></div><p class="why" hidden>到期日要比理由兑现的时间长。书里最少留 30 天，一般选 45 天左右。</p></li>
+<li data-ok="0"><p>到期日之前，这家公司有一次财报。书里的做法是什么？</p><div class="opts"><button type="button">要么不开，要么在财报前一天平掉</button><button type="button">留着，财报可能大涨</button></div><p class="why" hidden>财报一出，不确定的事没了，期权当天就变便宜。方向看对了，也可能亏钱。</p></li>
+<li data-ok="0"><p>账户 $20,000，一笔最多亏 2%。一张价差最多亏 $320。最多开几张？</p><div class="opts"><button type="button">1 张</button><button type="button">2 张</button><button type="button">5 张</button></div><p class="why" hidden>一笔最多亏 $400，一张就要 $320，所以只能开 1 张。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch10"><small>上一章</small>第 10 章　三样怎么组合</a><a class="next" href="#ch12"><small>下一章</small>第 12 章　怎么成交</a></nav></article>
 
 <article id="ch12" data-title="第 12 章　怎么成交"><p class="chno">第 12 章</p><h1>怎么成交</h1>
@@ -462,6 +569,16 @@
 <p><strong>避开刚开盘的时候。</strong>开盘后头半个小时，差价最宽，价格跳得厉害，期权也偏贵。我现在尽量等到下午再下单。</p>
 <p><strong>别在大涨大跌的当口追。</strong>那时候大家都在抢，价格最贵。大跌的时候 Put 尤其贵。要有耐心。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>只用限价单。</li><li>买：从中间价下面开始，一格一格往上加，到底线就撤。卖反过来。</li><li>差价超过中间价一成的不做。按卖价买、按买价卖，一进一出就亏两三成。</li><li>最多两条腿，价差用组合单下。</li><li>避开开盘头半小时。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>一张期权买价 0.80，卖价 1.20。做不做？</p><div class="opts"><button type="button">做，差价才 0.40</button><button type="button">不做，差价是中间价的 40%</button></div><p class="why" hidden>看差价占中间价的比例：0.40 ÷ 1.00 = 40%。超过一成的，直接跳过。</p></li>
+<li data-ok="0"><p>你要下一张价差，有两条腿。怎么下？</p><div class="opts"><button type="button">用一张组合单，两条腿一起报一个净价</button><button type="button">两条腿分开下，各自挑个好价</button></div><p class="why" hidden>组合单要么都成交，要么都不成交。分开下，可能只成交一条腿，剩下那条就没人兜底。</p></li>
+<li data-ok="1"><p>挂了限价单，加到自己的底线还没成交。怎么办？</p><div class="opts"><button type="button">改成市价单，先买到再说</button><button type="button">撤单，今天不做了</button></div><p class="why" hidden>对面不肯让，说明这张期权现在不值得做。错过一单不亏钱。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+<p class="play"><a href="play/ch12/">自己挂一次单</a>：用模拟的价格练下单，五小关，十分钟左右。</p>
+</section>
 <nav class="pn"><a class="prev" href="#ch11"><small>上一章</small>第 11 章　开仓前问自己五个问题</a><a class="next" href="#ch13"><small>下一章</small>第 13 章　止盈</a></nav></article>
 
 <article id="ch13" data-title="第 13 章　止盈"><p class="chno">第 13 章</p><h1>止盈</h1>
@@ -484,6 +601,15 @@
 <ol><li>开仓前，把止盈的价格算出来，写在卡片上。成本 3.20 的价差，赚 50% 就是 4.80。</li><li>开仓成交之后，马上挂一张 4.80 的限价卖单，有效期选「撤销前一直有效」（GTC）。价格到了它自己成交，不给我犹豫的机会。</li><li>开了好几张的，可以先走一半，剩下的把止盈线抬高。</li></ol>
 <p>价差最多能赚的钱是封顶的。已经赚到一大半的时候，再等下去，能多赚的很少，能吐回去的很多。XYZ 那一单就是这样：再等，最多多赚成本的两成多，结果吐回去的是成本的 1.7 倍。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>我的亏损单里，两成中途赚过成本的 25% 以上。</li><li>随便定一条止盈线，结果都比我实际做的好。</li><li>开仓后马上挂好止盈的限价单。</li><li>赚到大半，就不值得再等了。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>一张价差成本 3.20。按「赚到成本的 50% 就走」，止盈价是多少？</p><div class="opts"><button type="button">3.70</button><button type="button">4.80</button><button type="button">6.40</button></div><p class="why" hidden>3.20 × 1.5 = 4.80。开仓前就把这个价格算出来，写在卡片上。</p></li>
+<li data-ok="0"><p>止盈的单子什么时候挂？</p><div class="opts"><button type="button">开仓成交之后马上挂，有效期选「撤销前一直有效」</button><button type="button">等价格到了再手动卖</button></div><p class="why" hidden>价格到了它自己成交，不给自己犹豫的机会。</p></li>
+<li data-ok="1"><p>一张价差已经赚到最多能赚的八成。还要不要等？</p><div class="opts"><button type="button">等，把剩下两成也赚到</button><button type="button">走。能多赚的很少，能吐回去的很多</button></div><p class="why" hidden>价差最多能赚的钱是封顶的。账面上的盈利不是你的，平了仓才是。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch12"><small>上一章</small>第 12 章　怎么成交</a><a class="next" href="#ch14"><small>下一章</small>第 14 章　止损和盯盘</a></nav></article>
 
 <article id="ch14" data-title="第 14 章　止损和盯盘"><p class="chno">第 14 章</p><h1>止损和盯盘</h1>
@@ -509,6 +635,16 @@
 <p>券商软件里可以设价格提醒，到了线它会通知我。</p>
 <p>看不了盘的日子，就不留仓。我在旅游的时候留过仓，行情变了，没法及时调整。现在出门之前，有盈利的仓位我会先平掉。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>期权不能不管。全部放到到期，亏的钱是我实际的六倍。</li><li>价格止损线要宽。定在亏三成，结果比不定还差。我用的是亏到成本的一半。</li><li>三道保险：仓位小，理由没了就走，到期前一周一定走。</li><li>每天收盘前看一次。看不了盘的日子不留仓。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>价差今天浮亏到成本的三成，开仓的理由还在。书里的做法是什么？</p><div class="opts"><button type="button">马上止损</button><button type="button">不动。价格线定在亏到成本的一半</button></div><p class="why" hidden>价差的价格晃得厉害，今天亏三成，过两天可能又回来。线定得太紧，会被晃出去。</p></li>
+<li data-ok="0"><p>卡片上写的「理由不成立」那件事发生了，但这一单现在还赚着。怎么办？</p><div class="opts"><button type="button">走</button><button type="button">赚着就继续拿</button></div><p class="why" hidden>理由没了就走，不管现在赚还是亏。</p></li>
+<li data-ok="0"><p>离到期还有一周，价差还开着。怎么办？</p><div class="opts"><button type="button">平掉，不管赚亏</button><button type="button">拿到到期日</button></div><p class="why" hidden>最后一周时间吃得最快。拿到到期，还可能一条腿被执行，另一条作废。</p></li>
+<li data-ok="0"><p>三道保险里，哪一道在下单那一刻就起作用？</p><div class="opts"><button type="button">仓位小到亏光也没事</button><button type="button">每天看盘</button><button type="button">价格止损线</button></div><p class="why" hidden>仓位太大，一晃就怕，一怕就乱动。这是最重要的一道。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch13"><small>上一章</small>第 13 章　止盈</a><a class="next" href="#ch15"><small>下一章</small>第 15 章　我犯得最多的错</a></nav></article>
 
 <article id="ch15" data-title="第 15 章　我犯得最多的错"><p class="chno">第 15 章</p><h1>我犯得最多的错</h1>
@@ -535,6 +671,16 @@
 <p>这本书里关于我自己的结论，都是从日记里算出来的。不记，我只知道自己亏了钱，不知道亏在哪。</p>
 <p>每一笔开仓时写三行：理由，最多亏多少，什么情况下走。平仓时再写三行：为什么平，决定好不好，学到一句什么。附录里有一张模板。</p>
 <aside class="keep"><h3>这一章记住</h3><ul><li>我最贵的两个错：跟别人的单，大跌抄底。这两类的胜率只有 6%。</li><li>没贴任何错误标签的单子，胜率 70%，合起来是赚的。</li><li>哪些单不该开，自己其实知道。开仓前填卡片，是为了拦住自己。</li><li>每一笔都记日记。</li></ul></aside>
+<section class="quiz" aria-label="练一练" data-score="{n} 题，答对 {k} 题。">
+<h3>练一练</h3>
+<ol>
+<li data-ok="1"><p>XYZ 一天跌了 20%，你觉得便宜了，想抄底。先问自己什么？</p><div class="opts"><button type="button">它跌了多少</button><button type="button">它为什么跌，凭什么涨回来</button></div><p class="why" hidden>跌多了不等于便宜，大跌一般都有原因。说得出它为什么跌、凭什么涨回来，才算理由。</p></li>
+<li data-ok="0"><p>你赌了一张当天到期的期权，赢了。这说明什么？</p><div class="opts"><button type="button">碰巧。决定是坏的，只是结果好</button><button type="button">这个办法行，下次加大</button></div><p class="why" hidden>赌赢了，会让人下次赌得更大。看决定，不看结果。</p></li>
+<li data-ok="1"><p>「没拿住」和「没有提前止盈」看着相反，其实是同一个问题。是哪一个？</p><div class="opts"><button type="button">运气不好</button><button type="button">开仓前没定好什么时候走</button><button type="button">仓位太小</button></div><p class="why" hidden>没定好，所以该走的时候没走，不该走的时候走了。</p></li>
+<li data-ok="1"><p>每一笔开仓时，日记里写哪三行？</p><div class="opts"><button type="button">标的、价格、张数</button><button type="button">理由、最多亏多少、什么情况下走</button></div><p class="why" hidden>平仓时再写三行：为什么平，决定好不好，学到一句什么。</p></li>
+</ol>
+<p class="tally" hidden><span></span><button type="button" class="redo">再做一遍</button></p>
+</section>
 <nav class="pn"><a class="prev" href="#ch14"><small>上一章</small>第 14 章　止损和盯盘</a><a class="next" href="#last"><small>下一章</small>最后</a></nav></article>
 
 <article id="last" data-title="最后"><h1>最后</h1>
