@@ -6,8 +6,9 @@
   var E = window.FillEngine;
   var KEY = 'zeus.book.play.ch12.v1';
   var ORDER = ['market', 'buy', 'sell', 'patience', 'choice'];
-  // Inside the book this page sits two folders below it and says so. Opened on its own it points at the published book.
-  var HOME = document.documentElement.getAttribute('data-book') || 'https://jackson-cmd.github.io/zeus-options-terminal/zh/book/';
+  // Inside the book this page sits two folders below it. Opened on its own it points at the published book.
+  // Both addresses are fixed here, so no text read from the page ends up in a link.
+  var HOME = document.documentElement.hasAttribute('data-book') ? '../../' : 'https://jackson-cmd.github.io/zeus-options-terminal/zh/book/';
   var BOOK = HOME + '#ch12';
   var app = document.getElementById('app');
   var calm = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -665,9 +666,6 @@
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(draw, 120);
   });
-
-  var homeLink = document.querySelector('.bar a');
-  if (homeLink) { homeLink.href = HOME; }
 
   window.FillGame = { state: function () { return st; }, store: function () { return store; } };   // for looking inside while testing
 
