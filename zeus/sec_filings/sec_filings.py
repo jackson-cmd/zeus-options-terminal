@@ -8,6 +8,12 @@ The Events tab owns a small sub-nav (📅 Calendar | 📄 SEC) that toggles betw
 """
 
 SEC_PANE_HTML = r"""
+<style>
+/* the box upper-cases a typed ticker; its hint stays in normal case, or the English one is cut off */
+#secTicker::placeholder { text-transform: none; font-weight: 400; }
+/* a filing is a white page, but an empty frame was a large white block on the dark page */
+#secFrame:not([src]):not([srcdoc]) { background: #0d1117 !important; }
+</style>
 <div id="evSecPane" style="display:none;flex-direction:column;gap:10px">
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <input id="secTicker" type="text" placeholder="输入 ticker，回车拉取（如 AAPL）"

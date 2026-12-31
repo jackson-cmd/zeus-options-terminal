@@ -2010,6 +2010,15 @@ async def index():
   .top-nav-tab { padding: 0 8px; }
   html.zs-lang-bi .top-nav-tab { padding: 0 6px; }
 }
+/* a phone: the buttons on the right fill the first line and squeezed the tabs to nothing, so the
+   tabs get a line of their own under it (they still scroll sideways), and the buttons wrap instead
+   of running off the right edge */
+@media (max-width: 640px) {
+  .top-nav { flex-wrap: wrap; height: auto; padding: 0 10px; }
+  .top-nav-brand { line-height: 38px; margin-right: 8px; }
+  .top-nav-right { flex: 1 1 0; min-width: 0; margin-left: 0; flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding: 5px 0; }
+  .top-nav-tabs { order: 3; flex: 0 0 100%; height: 34px; margin-bottom: 0; }
+}
 .top-tab-panel { display: none; flex: 1; min-height: 0; }
 .top-tab-panel.active { display: flex; flex-direction: column; }
 /* Benzinga Digest rendered markdown */
@@ -14352,6 +14361,21 @@ let reconnectTimer = null;
 let livePingTimer = null;   // 30s ping;connectLive 每次重连都会重设,先清旧的免累加
 let _serverVer = null;
 
+// A click needs its press and its release on the same element. A redraw between the two removes
+// the pressed element and the browser drops the click, so a redraw waits for the release (3 seconds
+// at most, in case a release never arrives). Only the newest waiting redraw is kept.
+let _pressAt = 0;
+let _heldRedraw = null;
+function redrawWhenReleased(fn) {
+  if (_pressAt && Date.now() - _pressAt < 3000) { _heldRedraw = fn; return; }
+  fn();
+}
+document.addEventListener('pointerdown', () => { _pressAt = Date.now(); }, true);
+['pointerup', 'pointercancel'].forEach(t => document.addEventListener(t, () => {
+  _pressAt = 0;
+  if (_heldRedraw) { const fn = _heldRedraw; _heldRedraw = null; setTimeout(fn, 0); }   // after the click itself
+}, true));
+
 function connectLive() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = proto + '//' + location.host + '/ws';
@@ -14376,7 +14400,7 @@ function connectLive() {
       handleQuoteUpdate(msg);
     } else if (msg.type === 'marks_refresh') {
       // Server refreshed option marks (current prices) — refetch and re-render P/L
-      fetch('/api/data').then(r=>r.json()).then(d => {
+      fetch('/api/data').then(r=>r.json()).then(d => redrawWhenReleased(() => {
         // Splice only the mark/current fields onto existing legs to preserve bid/ask
         const byUnd = {};
         d.strategies.forEach(s => {
@@ -14401,10 +14425,10 @@ function connectLive() {
         if (pbv && pbv.style.display !== 'none' && typeof renderPnlBarsView === 'function') renderPnlBarsView();
         else if (dash && dash.style.display !== 'none') renderDashView();
         else { renderSidebar(RAW_DATA.strategies); renderStrategy(); }
-      });
+      }));
     } else if (msg.type === 'full_refresh') {
       // Server refreshed positions — fetch new data in-place, don't navigate
-      fetch('/api/data').then(r=>r.json()).then(d => {
+      fetch('/api/data').then(r=>r.json()).then(d => redrawWhenReleased(() => {
         RAW_DATA.strategies = d.strategies;
         RAW_DATA.equities = d.equities;
         RAW_DATA.equity_prev_close = d.equity_prev_close;
@@ -14424,8 +14448,7 @@ function connectLive() {
           renderSidebar(RAW_DATA.strategies);
           renderStrategy();
         }
-        console.log('[Live] Positions refreshed: ' + d.strategies.length + ' strategies');
-      });
+      }));
     }
   };
 
@@ -14458,6 +14481,10 @@ function renderPositionsLive(timeStr) {
   const prevClose = RAW_DATA.equity_prev_close || {};
   const strat = strategies[state.selectedIdx];
   if (!strat) return;
+  if (_pressAt && Date.now() - _pressAt < 3000) {      // same wait as redrawWhenReleased
+    if (!_heldRedraw) _heldRedraw = () => renderPositionsLive(timeStr);   // a waiting full redraw covers this one
+    return;
+  }
   if (timeStr) document.getElementById('lastUpdate').textContent = 'Last: ' + timeStr;
 
   // Update stock price display with change

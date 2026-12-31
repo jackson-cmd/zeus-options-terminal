@@ -263,10 +263,31 @@ def test_yahoo_iv_cleaning():
 
 def test_cboe_failure_falls_back_to_yahoo(monkeypatch):
     lb._cache.clear()
+    lb._last_option_quote.clear()
     monkeypatch.setattr(lb, "_cboe_json", lambda sym: (_ for _ in ()).throw(OSError("down")))
     monkeypatch.setattr(lb, "_yf", lambda: (_ for _ in ()).throw(OSError("down too")))
     q = _REAL_OPTION_QUOTE(lb.occ_symbol("AAPL", _EXP.isoformat(), "C", 100))
     assert q["bid"] == 0.0 and q["iv"] == 0.0
+
+
+def test_option_quote_keeps_the_last_price_when_no_source_answers(fake_cboe, monkeypatch):
+    # A refresh in which Cboe and Yahoo both fail used to return zeros: every position then showed a
+    # 100% gain or loss, and after the close nothing corrected it.
+    lb._last_option_quote.clear()
+    occ = lb.occ_symbol("AAPL", _EXP.isoformat(), "C", 100)
+    good = _REAL_OPTION_QUOTE(occ)
+    assert good["bid"] == 5.0
+    lb._cache.clear()
+    monkeypatch.setattr(lb, "_cboe_json", lambda sym: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(lb, "_yf", lambda: (_ for _ in ()).throw(OSError("down too")))
+    kept = _REAL_OPTION_QUOTE(occ)
+    assert (kept["bid"], kept["ask"], kept["last"]) == (5.0, 5.4, 5.2)
+    never_seen = _REAL_OPTION_QUOTE(lb.occ_symbol("AAPL", _EXP.isoformat(), "C", 105))
+    assert never_seen["bid"] == 0.0 and never_seen["last"] == 0.0
+    later = lb.time.time() + lb._KEEP_OPTION_QUOTE + 60
+    monkeypatch.setattr(lb.time, "time", lambda: later)
+    lb._cache.clear()
+    assert _REAL_OPTION_QUOTE(occ)["bid"] == 0.0            # too old to stand in for a quote
 
 
 def test_cboe_greeks_reach_the_quote_item(fake_cboe, monkeypatch):

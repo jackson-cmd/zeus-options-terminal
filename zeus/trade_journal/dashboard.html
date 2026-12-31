@@ -1609,7 +1609,10 @@ function inferStrategy(trade) {
   }
   if (n === 1) {
     const l = legs[0];
-    const isBuy = /Buy/i.test(opens.find(t=>t.symbol.includes(l.expiry))?.action || '');
+    // one leg: every opening fill is this contract. (The old lookup searched the symbol for the
+    // date written as 2027-02-19, which an option symbol never contains, so a bought option was
+    // always named Short.)
+    const isBuy = /Buy/i.test(opens[0].action || '');
     return isBuy
       ? `Long ${l.type==='C'?'Call':'Put'}`
       : `Short ${l.type==='C'?'Call':'Put'}`;

@@ -943,12 +943,31 @@ def _broker_options(occs: list[str]) -> dict:
     return {k: v for k, v in got.items() if v and (v.get("bid") or v.get("ask") or v.get("last"))}
 
 
+_last_option_quote: dict = {}     # contract -> (time, its last quote that had a price)
+_KEEP_OPTION_QUOTE = 4 * 86400    # long enough for a weekend
+
+
 def option_quote(occ: str) -> dict:
+    """The contract's quote. When no source answers (Cboe and Yahoo both refuse now and then), the last
+    quote that had a price is returned instead of zeros: a zero mark made every position read as a
+    100% gain or loss until the next successful refresh."""
     p = parse_option_symbol(occ)
     if not p:
         return {}
-    out = {"bid": 0.0, "ask": 0.0, "last": 0.0, "prev_close": 0.0, "iv": 0.0, "volume": 0, "oi": 0}
     key = occ_symbol(p["underlying"], p["expiration"], p["type"], p["strike"])
+    out = _option_quote_now(p, key)
+    now = time.time()
+    if out.get("bid") or out.get("ask") or out.get("last"):
+        with _lock:
+            _last_option_quote[key] = (now, dict(out))
+        return out
+    with _lock:
+        kept = _last_option_quote.get(key)
+    return dict(kept[1]) if kept and now - kept[0] < _KEEP_OPTION_QUOTE else out
+
+
+def _option_quote_now(p: dict, key: str) -> dict:
+    out = {"bid": 0.0, "ask": 0.0, "last": 0.0, "prev_close": 0.0, "iv": 0.0, "volume": 0, "oi": 0}
     bq = _broker_options([key]).get(key)
     if bq:
         out.update(bq)
