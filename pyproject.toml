@@ -63,6 +63,8 @@ dependencies = [
 browser = ["playwright>=1.44"]
 # Headline translation on your own computer instead of Google or Bing
 offline-translation = ["argostranslate>=1.9", "ctranslate2>=4", "sentencepiece>=0.2"]
+# ZEUS in a window of its own instead of a browser tab:  zeus-desktop
+desktop = ["pywebview>=6.2"]
 
 [project.scripts]
 zeus = "zeus.zeus_cli:main"
@@ -70,6 +72,8 @@ zeus-terminal = "zeus.zeus_cli:main"
 # uvx zeus-options-terminal (how the MCP Registry entry in server.json starts ZEUS) runs the
 # command named like the package
 zeus-options-terminal = "zeus.zeus_cli:main"
+# the same server in a window of its own; needs the desktop extra (zeus/zeus_desktop.py)
+zeus-desktop = "zeus.zeus_desktop:main"
 
 [project.urls]
 Homepage = "https://jackson-cmd.github.io/zeus-options-terminal/"

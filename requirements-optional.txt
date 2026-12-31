@@ -5,3 +5,5 @@ playwright>=1.44          # then run:  python -m playwright install chromium
 argostranslate>=1.9
 ctranslate2>=4
 sentencepiece>=0.2
+# ZEUS in a window of its own instead of a browser tab (zeus-desktop; the macOS app has it built in):
+pywebview>=6.2

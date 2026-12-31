@@ -7,6 +7,11 @@
 
 The options tools that paid websites charge for, such as every position's P/L and Greeks, max profit and loss, breakevens, expiry and earnings dates, take-profit advice and a trade journal, run here for free on your own computer. I have traded my own live account with it every day for more than a year; this is that tool, with nothing of mine inside.
 
+<a href="https://github.com/jackson-cmd/zeus-options-terminal/releases/latest/download/ZEUS-Terminal-mac-apple-silicon.dmg"><img src="docs/assets/download-mac-apple-silicon.svg" alt="Download ZEUS Terminal for Mac with Apple silicon" height="32"></a>
+<a href="https://github.com/jackson-cmd/zeus-options-terminal/releases/latest/download/ZEUS-Terminal-mac-intel.dmg"><img src="docs/assets/download-mac-intel.svg" alt="Download ZEUS Terminal for Intel Mac" height="32"></a>
+
+<sub>Mac app, macOS 14 or later: open the disk image, drag ZEUS Terminal to Applications and open it. Apple has not checked this app, so macOS blocks the first start: go to System Settings → Privacy & Security, scroll down and click <b>Open Anyway</b>. Windows and Linux: see Quick start below. More about the app: [Mac app](docs/TOUR.md#-mac-app).</sub>
+
 [🌐 Website](https://jackson-cmd.github.io/zeus-options-terminal/) · [📖 Full tour](docs/TOUR.md) · [User manual](docs/USER_GUIDE.md) · [All features](docs/FEATURES.md) · [中文说明 → README_zh.md](README_zh.md) · [Changelog](CHANGELOG.md)
 
 [![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![Self-hosted](https://img.shields.io/badge/self--hosted-100%25%20local-2ea043) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)

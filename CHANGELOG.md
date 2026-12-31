@@ -4,6 +4,26 @@
 
 What changed in each version of ZEUS Terminal. New features carry the <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> badge. Numbers in parentheses are the pull requests.
 
+## Unreleased
+
+### New features
+
+| | Feature | Read more |
+|---|---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🖥 Mac app**: download a disk image, drag ZEUS Terminal to Applications and open it. ZEUS runs in a window of its own, with no Python and no terminal, and closing the window stops it. There is one download for Apple silicon and one for Intel Macs, for macOS 14 or later. The app is not notarized by Apple, so its first start has to be allowed in System Settings → Privacy & Security. | [Tour: Mac app](docs/TOUR.md#-mac-app) |
+
+### Changes
+
+- `pipx install "zeus-options-terminal[desktop]"` adds the command `zeus-desktop`, which opens ZEUS in the same window from a pip install. It has been tried on macOS only.
+
+### Fixed
+
+- Positions: the small ? icons in the summary bar and the table header no longer blink about once a second. (#119)
+
+### Project
+
+- Every release now carries the two Mac disk images. A published release here can no longer be changed, so the Release workflow drafts the release first, builds the app and starts it on the runner, attaches the files and then publishes.
+
 ## 0.11.0 — 2026-12-14
 
 ### New features

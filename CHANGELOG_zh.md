@@ -4,6 +4,26 @@
 
 ZEUS Terminal 每个版本改了什么。新功能前面挂着 <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> 标记，括号里的数字是对应的 PR 编号。
 
+## 未发布
+
+### 新功能
+
+| | 功能 | 详细说明 |
+|---|---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🖥 Mac 应用**：下载磁盘映像，把 ZEUS Terminal 拖进「应用程序」再打开。ZEUS 在自己的窗口里运行，不用装 Python，也不用开终端，关掉窗口它就停。Apple 芯片和 Intel 芯片的 Mac 各有一个下载，需要 macOS 14 或更新的系统。应用没有经过 Apple 公证，第一次打开要到「系统设置 → 隐私与安全性」里放行。 | [介绍：Mac 应用](docs/TOUR_zh.md#-mac-应用) |
+
+### 改动
+
+- `pipx install "zeus-options-terminal[desktop]"` 会多一个命令 `zeus-desktop`，pip 安装的 ZEUS 也能在同样的窗口里打开。这个命令目前只在 macOS 上试过。
+
+### 修复
+
+- 持仓页汇总栏和表头里的「?」小图标不再大约每秒闪一次。(#119)
+
+### 项目
+
+- 以后每个版本都带两个 Mac 磁盘映像。这个仓库的 Release 发布后不能再改，所以 Release 工作流先建草稿，把应用打包并在运行器上启动检查，挂上文件后才发布。
+
 ## 0.11.0 —— 2026-12-14
 
 ### 新功能

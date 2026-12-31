@@ -7,6 +7,7 @@ Everything the [README](../README.md) keeps short: install options, the phone ap
 - [🚀 Quick start](#-quick-start)
   - [📦 Install with pipx](#-install-with-pipx)
   - [🐳 Run with Docker](#-run-with-docker)
+  - [🖥 Mac app](#-mac-app)
   - [📱 Use it on your phone](#-use-it-on-your-phone)
 - [Is it for you?](#is-it-for-you)
 - [🆕 What's new](#-whats-new)
@@ -72,6 +73,20 @@ docker run -d --name zeus --restart unless-stopped \
 ```
 
 Then open **http://localhost:8765**. Your settings, trades and caches stay in the `zeus-data` volume. To update, run `docker pull ghcr.io/jackson-cmd/zeus-options-terminal:latest` and `docker rm -f zeus`, then the same `docker run`; nothing is lost. Keep `127.0.0.1:` in `-p` so that only your own computer reaches the port; your phone gets in [another way](#-use-it-on-your-phone). Your time zone, AI agents, a Compose file and what the image leaves out: [manual §1.7](USER_GUIDE.md#17-run-with-docker).
+
+### 🖥 Mac app
+
+No Python and no terminal. From the [latest release](https://github.com/jackson-cmd/zeus-options-terminal/releases/latest), download `ZEUS-Terminal-mac-apple-silicon.dmg` for a Mac with an M-series chip or `ZEUS-Terminal-mac-intel.dmg` for an Intel Mac (Apple menu → About This Mac says which one you have). Open it, drag **ZEUS Terminal** to Applications and open it there. ZEUS starts in a window of its own.
+
+The app is not signed with an Apple developer certificate, so macOS blocks its first start. Open **System Settings → Privacy & Security**, scroll down to the line about ZEUS Terminal and click **Open Anyway**. You do this once for each version you download.
+
+- It needs macOS 14 or later. The download is about 90 MB for Apple silicon and about 100 MB for Intel, and the app takes about 320 or 350 MB.
+- Settings and data are in `~/.zeus-terminal`, the folder that `./start.sh` and pipx use too. A newer download replaces the app and keeps them. The app does not update itself.
+- Closing the window stops ZEUS, and with it everything that runs on a schedule, such as the daily option chain archive and the alerts. Leave the window open on the days you want those.
+- When ZEUS already runs from a terminal with the same settings, the window shows that one, and closing the window leaves it running.
+- Not in the app: the Barchart lists and the Benzinga cookie export (they need Playwright and Chromium), offline headline translation, and the Benzinga auto re-login helper (Node.js). Run ZEUS from the code with `./start.sh` and `requirements-optional.txt` if you need them.
+
+With pip, `pipx install "zeus-options-terminal[desktop]"` adds the command `zeus-desktop`, which opens the same window. It has been tried on macOS only.
 
 ### 📱 Use it on your phone
 

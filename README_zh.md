@@ -6,6 +6,11 @@
 
 付费网站才有的期权工具，比如每个仓位的盈亏和希腊值、最大盈亏、盈亏平衡点、到期日和财报日、止盈建议、交易日记，在这里免费、在你自己的电脑上跑。我自己的实盘账户天天用它交易已经一年多了；公开的就是这个工具，里面没有任何我的信息。
 
+<a href="https://github.com/jackson-cmd/zeus-options-terminal/releases/latest/download/ZEUS-Terminal-mac-apple-silicon.dmg"><img src="docs/assets/download-mac-apple-silicon_zh.svg" alt="下载 ZEUS Terminal：Apple 芯片的 Mac" height="32"></a>
+<a href="https://github.com/jackson-cmd/zeus-options-terminal/releases/latest/download/ZEUS-Terminal-mac-intel.dmg"><img src="docs/assets/download-mac-intel_zh.svg" alt="下载 ZEUS Terminal：Intel 芯片的 Mac" height="32"></a>
+
+<sub>Mac 应用，需要 macOS 14 或更新的系统：打开下载的磁盘映像，把 ZEUS Terminal 拖进「应用程序」再打开。这个应用没有经过 Apple 检查，第一次打开会被 macOS 拦住：到「系统设置 → 隐私与安全性」，往下拉，点 <b>仍要打开</b>。Windows 和 Linux 看下面的快速开始。应用的更多说明：[Mac 应用](docs/TOUR_zh.md#-mac-应用)。</sub>
+
 [🌐 网站](https://jackson-cmd.github.io/zeus-options-terminal/zh/) · [📖 完整介绍](docs/TOUR_zh.md) · [使用手册](docs/USER_GUIDE_zh.md) · [全部功能](docs/FEATURES_zh.md) · [English → README.md](README.md) · [更新记录](CHANGELOG_zh.md)
 
 [![CI](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/jackson-cmd/zeus-options-terminal/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/zeus-options-terminal)](https://pypi.org/project/zeus-options-terminal/) [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24205410-1082c3)](https://doi.org/10.5281/zenodo.24205410) ![本地部署](https://img.shields.io/badge/100%25-本地部署-2ea043) ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-b31b1b)

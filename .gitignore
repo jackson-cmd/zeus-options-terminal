@@ -84,3 +84,6 @@ node_modules/
 .DS_Store
 Thumbs.db
 .ruff_cache/
+# build output: the macOS app (tools/macos_app/build.sh) and the wheel (uv build)
+/build
+/dist

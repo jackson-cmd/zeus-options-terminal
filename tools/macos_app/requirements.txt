@@ -1,0 +1,3 @@
+# Building ZEUS Terminal.app (tools/macos_app/build.sh), on top of ../../requirements.txt.
+pywebview>=6.2        # the window (WKWebView through pyobjc); also the "desktop" extra in pyproject.toml
+pyinstaller>=6.22     # freezes Python, the packages and the zeus/ folder into the app

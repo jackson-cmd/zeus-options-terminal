@@ -4,7 +4,16 @@ name: Release
 # and publish a GitHub release whose notes are that version's sections of CHANGELOG.md and
 # CHANGELOG_zh.md (tools/release_notes.py). main only takes pull requests whose tests pass,
 # so the release is a tested commit. Run it by hand to see the notes in the run summary; it
-# publishes nothing when the version already has its tag. A release made with GITHUB_TOKEN
+# publishes nothing when the version already has its tag.
+#
+# The release carries the macOS app, and a published release in this repository can no longer
+# be changed. So the order is: a draft release with the notes, then the two disk images built,
+# checked and attached to it (.github/workflows/macos-app.yml), then the draft is published,
+# which creates the tag. When the app does not build, nothing is published and the draft stays;
+# "Re-run failed jobs" on the run picks up from there, and a run by hand on main starts over
+# with a fresh draft.
+#
+# A release made with GITHUB_TOKEN
 # raises no event for other workflows, so this run starts the Docker image build for the new
 # tag itself (.github/workflows/docker.yml). With the repository variable PYPI_PUBLISH set to
 # true, the new release also goes to PyPI as zeus-options-terminal by trusted publishing (no
@@ -36,7 +45,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.notes.outputs.version }}
-      published: ${{ steps.publish.outputs.published }}
+      draft: ${{ steps.draft.outputs.draft }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -49,8 +58,8 @@ jobs:
           python tools/release_notes.py notes > "$RUNNER_TEMP/notes.md"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           { echo "## Notes for v$version"; echo; cat "$RUNNER_TEMP/notes.md"; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Publish the release
-        id: publish
+      - name: Draft the release
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.notes.outputs.version }}
@@ -63,8 +72,44 @@ jobs:
             echo "v$VERSION is already tagged; nothing published." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          # a draft left by a run that did not get as far as publishing
+          if [ "$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "v$VERSION" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
             --title "ZEUS Terminal $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          echo "draft=true" >> "$GITHUB_OUTPUT"
+          echo "Drafted v$VERSION; the macOS app is built and attached next." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  mac:
+    # Apple silicon and Intel disk images, started and checked on the runner, attached to the draft
+    needs: release
+    if: needs.release.outputs.draft == 'true'
+    uses: ./.github/workflows/macos-app.yml
+    with:
+      release_tag: v${{ needs.release.outputs.version }}
+    permissions:
+      contents: write
+
+  publish:
+    needs: [release, mac]
+    if: needs.release.outputs.draft == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+    steps:
+      - name: Publish the release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | tee "$RUNNER_TEMP/assets.txt"
+          for name in ZEUS-Terminal-mac-apple-silicon.dmg ZEUS-Terminal-mac-intel.dmg; do
+            grep -qx "$name" "$RUNNER_TEMP/assets.txt" || { echo "$name is not on the draft"; exit 1; }
+          done
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
           echo "published=true" >> "$GITHUB_OUTPUT"
           echo "Published https://github.com/$GITHUB_REPOSITORY/releases/tag/v$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
           for attempt in 1 2 3; do   # the new tag can take a moment to be visible
@@ -75,8 +120,9 @@ jobs:
           echo "Started the Docker image build for v$VERSION: https://github.com/$GITHUB_REPOSITORY/actions/workflows/docker.yml" | tee -a "$GITHUB_STEP_SUMMARY"
 
   pypi:
-    needs: release
-    if: vars.PYPI_PUBLISH == 'true' && (needs.release.outputs.published == 'true' || inputs.pypi_tag != '')
+    needs: [release, publish]
+    # publish is skipped on a run by hand with pypi_tag, so this job must not ask for its success
+    if: ${{ !cancelled() && !failure() && vars.PYPI_PUBLISH == 'true' && (needs.publish.outputs.published == 'true' || inputs.pypi_tag != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:

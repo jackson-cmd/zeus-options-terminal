@@ -7,6 +7,7 @@
 - [🚀 快速开始](#-快速开始)
   - [📦 用 pipx 安装](#-用-pipx-安装)
   - [🐳 用 Docker 运行](#-用-docker-运行)
+  - [🖥 Mac 应用](#-mac-应用)
   - [📱 在手机上用](#-在手机上用)
 - [适合你吗？](#适合你吗)
 - [🆕 新功能](#-新功能)
@@ -72,6 +73,20 @@ docker run -d --name zeus --restart unless-stopped \
 ```
 
 然后打开 **<http://localhost:8765>**。设置、交易和缓存都存在 `zeus-data` 卷里。更新时先运行 `docker pull ghcr.io/jackson-cmd/zeus-options-terminal:latest` 和 `docker rm -f zeus`，再运行同一条 `docker run`，数据不会丢。`-p` 里的 `127.0.0.1:` 不要去掉，这样只有你自己的电脑连得上这个端口；手机[另有办法](#-在手机上用)。时区、AI 智能体、Compose 写法和镜像里没有的功能，见[手册 §1.7](USER_GUIDE_zh.md#17-用-docker-运行)。
+
+### 🖥 Mac 应用
+
+不用装 Python，也不用开终端。到[最新版本](https://github.com/jackson-cmd/zeus-options-terminal/releases/latest)下载：M 系列芯片的 Mac 下 `ZEUS-Terminal-mac-apple-silicon.dmg`，Intel 芯片的 Mac 下 `ZEUS-Terminal-mac-intel.dmg`（左上角苹果菜单 →「关于本机」能看到是哪一种）。打开它，把 **ZEUS Terminal** 拖进「应用程序」，再从那里打开。ZEUS 会在自己的窗口里运行。
+
+这个应用没有用 Apple 开发者证书签名，所以第一次打开会被 macOS 拦住。打开 **系统设置 → 隐私与安全性**，往下拉到提到 ZEUS Terminal 的那一行，点 **仍要打开**。每下载一个新版本要这样做一次。
+
+- 需要 macOS 14 或更新的系统。Apple 芯片的下载约 90 MB，Intel 芯片的约 100 MB，装好后分别约占 320 MB 和 350 MB。
+- 设置和数据在 `~/.zeus-terminal`，和 `./start.sh`、pipx 用的是同一个文件夹。下载新版本替换旧应用，这些都还在。应用不会自己更新。
+- 关掉窗口，ZEUS 就停了，按时间表跑的任务也跟着停，比如每天存期权链和各种提醒。哪天要用这些，就让窗口开着。
+- 如果已经在终端里用同一份设置开着 ZEUS，窗口显示的就是那一个，关窗口不会把它停掉。
+- 应用里没有：Barchart 清单和 Benzinga cookie 导出（要 Playwright 和 Chromium）、离线翻译标题、Benzinga 自动续登脚本（要 Node.js）。需要这些就从代码用 `./start.sh` 加 `requirements-optional.txt` 运行。
+
+用 pip 安装的话，`pipx install "zeus-options-terminal[desktop]"` 会多一个命令 `zeus-desktop`，打开的是同一个窗口。这个命令目前只在 macOS 上试过。
 
 ### 📱 在手机上用
 
