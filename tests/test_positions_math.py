@@ -261,7 +261,7 @@ def test_a_time_ahead_is_a_time_in_new_york_wherever_the_browser_is(tz):
       console.log(JSON.stringify([plan.map(planName), c.labels.map(l => l[0]), c.groups.map(g => g.label)]));""")
     ahead = [(iso, at) for kind, iso, at in plan("2027-01-15", 2027, 1, 4, 12, 0, tz=tz) if kind == "time"]
     assert len(ahead) == 8
-    clock = [at.strftime("%-I:%M %p") for _, at in ahead]
+    clock = [at.strftime("%I:%M %p").lstrip("0") for _, at in ahead]      # Windows has no %-I
     assert labels[1:-1] == [c[:-3] for c in clock]         # "10:15 AM" did not fit a column of 50 px
     assert [x.replace("\u202f", " ") for x in names[1:-1]] == [f"{at:%b} {at.day} {c} ET" for (_, at), c in zip(ahead, clock)]
     assert names[0] == "Now" and names[-1] == "Jan 15" and groups[-1] == "Expiry"
