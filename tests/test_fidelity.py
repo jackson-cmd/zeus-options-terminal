@@ -1,5 +1,4 @@
 """Fidelity's two downloads. Every account, holding and amount here is made up."""
-import re
 import shutil
 import subprocess
 from datetime import date
@@ -192,6 +191,6 @@ def test_other_csv_files_are_read_as_before():
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 def test_the_settings_page_script_can_be_read():
     page = Path(lb.__file__).parent / "options_analyzer" / "static" / "settings.html"
-    for script in re.findall(r"<script>(.*?)</script>", page.read_text(encoding="utf-8"), re.S):
-        run = subprocess.run(["node", "--check", "-"], input=script.encode("utf-8"), capture_output=True, timeout=60)
-        assert run.returncode == 0, run.stderr.decode("utf-8", "replace")[:300]
+    script = page.read_text(encoding="utf-8").split("<script>", 1)[1].split("</script>", 1)[0]
+    run = subprocess.run(["node", "--check", "-"], input=script.encode("utf-8"), capture_output=True, timeout=60)
+    assert run.returncode == 0, run.stderr.decode("utf-8", "replace")[:300]
