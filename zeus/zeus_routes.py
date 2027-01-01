@@ -226,12 +226,12 @@ async def trades_import(request: Request, payload: dict = Body(...)):
     text = str(payload.get("csv") or "")
     if len(text) > 20_000_000:
         return JSONResponse({"ok": False, "error": "file too large"}, status_code=413)
-    trades, errors = lb.parse_csv(text)
-    res = lb.add_trades(trades, replace=bool(payload.get("replace"))) if trades else {"added": 0, "total": len(lb.load_trades()), "duplicates": 0}
-    if trades:
+    res = lb.import_csv(text, replace=bool(payload.get("replace")))
+    errors = res.pop("errors")
+    if res["parsed"]:
         asyncio.create_task(_run_hook("refresh_positions"))
         asyncio.create_task(_run_hook("refresh_journal"))
-    return {"ok": bool(trades), **res, "parsed": len(trades), "errors": errors[:50], "error_count": len(errors)}
+    return {"ok": bool(res["parsed"]), **res, "errors": errors[:50], "error_count": len(errors)}
 
 
 # The sample routes come before /api/trades/{trade_id}: FastAPI matches in order, and that route
@@ -279,7 +279,7 @@ async def trades_delete(trade_id: str, request: Request):
 @router.post("/api/trades/clear")
 async def trades_clear(request: Request):
     _guard(request)
-    lb.save_trades([])
+    lb.clear_trades()
     asyncio.create_task(_run_hook("refresh_positions"))
     asyncio.create_task(_run_hook("refresh_journal"))
     return {"ok": True}

@@ -313,7 +313,7 @@ date,symbol,asset,side,effect,qty,price,fees,option_type,strike,expiration,multi
 - `effect`：open / close，留空就自动判断。
 - 期权也可以只写一个代码：OCC（`AAPL  260618C00200000`）、紧凑写法（`AAPL260618C200`）或券商描述（`AAPL 06/18/2026 200.00 C`）。
 - `order_id` 相同（或者同一分钟成交）的几条腿会显示成一个策略。
-- **tastytrade 导出的 CSV**，以及大多数带 日期 / 代码 / 买卖 / 数量 / 价格 列的券商导出，都能直接认。
+- **tastytrade 导出的 CSV**、**Fidelity 的持仓表和成交记录**（[怎么用](USER_GUIDE_zh.md#fidelity)），以及大多数带 日期 / 代码 / 买卖 / 数量 / 价格 列的券商导出，都能直接认。
 - 初始现金默认推算成「刚好能撑起你这些交易的最小账户」，在设置里填上你的真实数字更准。
 
 ## 🔒 隐私与安全

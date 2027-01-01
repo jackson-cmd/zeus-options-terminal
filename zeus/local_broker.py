@@ -51,6 +51,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import zeus_config as hc
+import zeus_fidelity
 import zeus_payoff
 import zeus_yf
 
@@ -428,9 +429,12 @@ def _key(h: str) -> str:
 
 def parse_csv(text: str) -> tuple[list[dict], list[str]]:
     """Parse a CSV of trades. Returns (trades, errors). Understands the ZEUS
-    template, tastytrade's own CSV export, and most broker exports that have
-    date / symbol / side / quantity / price columns."""
+    template, tastytrade's own CSV export, Fidelity's positions and history, and most
+    broker exports that have date / symbol / side / quantity / price columns."""
     text = text.lstrip("﻿")
+    fidelity = zeus_fidelity.read(text, _ny_today())
+    if fidelity:
+        return _fidelity_trades(fidelity)
     rows = list(csv.reader(io.StringIO(text)))
     # skip preamble lines until a header-looking row
     hdr_i = 0
@@ -488,6 +492,91 @@ def parse_csv(text: str) -> tuple[list[dict], list[str]]:
         except Exception as e:
             errors.append(f"line {ln}: {e}")
     return trades, errors
+
+
+def _fidelity_trades(found: dict) -> tuple[list[dict], list[str]]:
+    trades, errors = [], list(found["errors"])
+    for ln, raw in found["rows"]:
+        try:
+            t = normalize_trade(raw)
+        except ValueError as e:
+            errors.append(f"line {ln}: {e}")
+            continue
+        t["source"] = "fidelity"
+        if found["kind"] == "positions":
+            t["as_of"] = found["as_of"]
+        trades.append(t)
+    return trades, errors
+
+
+def import_csv(text: str, replace: bool = False) -> dict:
+    """Add the trades of a CSV. → {added, total, duplicates, parsed, errors} and, for a positions file,
+    {as_of, cash, starting_cash, cash_set, others}.
+
+    A file of positions is a picture of one day, not a list of fills: a later one takes the place of the
+    one before, it also says how much cash there is, and made-up sample trades make room for it. Fills
+    that such a picture already holds are not counted a second time."""
+    found = zeus_fidelity.read(text.lstrip("\ufeff"), _ny_today())
+    trades, errors = _fidelity_trades(found) if found else parse_csv(text)
+    out: dict[str, Any] = {"added": 0, "total": len(load_trades()), "duplicates": 0, "parsed": len(trades), "errors": errors}
+    if not trades:
+        return out
+    if not found or found["kind"] == "history":
+        with _lock:
+            if replace:
+                _forget_cash()
+            held = [] if replace else [t["as_of"] for t in _read_trades() if t.get("as_of")]
+            if held and found:
+                new = [t for t in trades if t["date"][:10] > max(held)]
+                out.update(covered=len(trades) - len(new), as_of=max(held))
+                trades = new
+            return {**out, **add_trades(trades, replace=replace)}
+    with _lock:
+        mine = [] if replace else _read_trades()
+        if any(t.get("source") == "fidelity" and not t.get("as_of") for t in mine):
+            out["errors"] = ["a Fidelity history is already here, and its positions would be counted twice: "
+                             "tick \"Replace all existing trades\" to use the positions instead"]
+            return {**out, "parsed": 0}
+        if not replace:
+            remove_sample()
+        others = [] if replace else [t for t in _read_trades() if not t.get("as_of")]
+        save_trades(sorted(others + trades, key=lambda t: t.get("date", "")))
+        out.update(added=len(trades), total=len(others) + len(trades), as_of=found["as_of"], cash=found["cash"],
+                   others=len(others), **_remember_cash(trades, found["cash"]))
+        _invalidate()
+    return out
+
+
+def _cash_marker() -> Path:
+    return hc.home() / "positions_cash"
+
+
+def _remember_cash(trades: list[dict], cash: float) -> dict:
+    """Starting cash such that the account holds `cash` after these trades. A number that the user
+    typed into Settings stays. → {starting_cash, cash_set}"""
+    _forget_cash()
+    paid = sum(t["qty"] * t["price"] * t["multiplier"] * (1 if t["side"] == "buy" else -1) for t in trades)
+    start = f"{cash + paid:.2f}"
+    if str(hc.get("manual_starting_cash") or "0").strip() not in ("", "0", "0.0"):
+        return {"starting_cash": float(start), "cash_set": False}
+    hc.update({"manual_starting_cash": start})
+    _cash_marker().write_text(start, encoding="utf-8")
+    return {"starting_cash": float(start), "cash_set": True}
+
+
+def _forget_cash() -> None:
+    """Take back the starting cash that a file of positions or the sample portfolio set."""
+    for marker, value in ((_cash_marker(), None), (hc.home() / "sample_cash", SAMPLE_CASH)):
+        if marker.exists():
+            if str(hc.get("manual_starting_cash") or "") == (value or marker.read_text(encoding="utf-8")):
+                hc.update({"manual_starting_cash": ""})
+            marker.unlink()
+
+
+def clear_trades() -> None:
+    with _lock:
+        save_trades([])
+        _forget_cash()
 
 
 def template_csv() -> str:
@@ -606,7 +695,7 @@ def replay_trades(trades: list[dict], key, today: date | None = None, label: str
         if (_state_cache["key"] == key and _state_cache["value"] is not None
                 and time.time() < _state_cache["until"]):
             return _state_cache["value"]
-    # key -> deque[[signed_qty, price, open_iso, order_id]]
+    # key -> deque[[signed_qty, price, open_iso, order_id, day of the positions file it came from]]
     lots: dict[str, deque] = defaultdict(deque)
     meta: dict[str, dict] = {}
     txns: list[dict] = []
@@ -804,6 +893,9 @@ def replay_trades(trades: list[dict], key, today: date | None = None, label: str
             stay, move = deque(), []
             after = typed_after(k, m, sum(l[0] for l in lots[k]), day, ratio, whole == 1) if is_opt and real else None
             for lot in lots[k]:
+                if lot[4]:             # from a file of positions: in the terms of the day it was downloaded
+                    (stay if day <= lot[4] else move).append(lot)
+                    continue
                 on = lot[2][:10]
                 close = _stock_on(e, on, adjusted=True)
                 later_on = after if after is not None else _in_new_terms(
@@ -925,7 +1017,7 @@ def replay_trades(trades: list[dict], key, today: date | None = None, label: str
                 # opposite position; the fill still counts toward cash.
                 orphans.append({"symbol": k, "qty": abs(remaining), "date": t["date"]})
             else:
-                lots[k].append([remaining, t["price"], t["date"], oid])
+                lots[k].append([remaining, t["price"], t["date"], oid, t.get("as_of")])
         action = ("Buy" if signed > 0 else "Sell") + (" to Open" if eff == "open" else " to Close")
         txns.append(_txn(label, txn_id, k, meta[k], "Receive Deliver" if t.get("ends") or t.get("delivered") else "Trade",
                          t.get("ends") or action, action, t["qty"], t["price"],

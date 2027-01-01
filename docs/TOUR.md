@@ -313,7 +313,7 @@ date,symbol,asset,side,effect,qty,price,fees,option_type,strike,expiration,multi
 - `effect`: open / close / *(blank = decided automatically)*.
 - Options can also be given as one symbol: OCC (`AAPL  260618C00200000`), compact (`AAPL260618C200`) or broker text (`AAPL 06/18/2026 200.00 C`).
 - Legs with the same `order_id` (or the same minute) are shown as one strategy.
-- **tastytrade CSV exports** and most broker exports with date / symbol / side / quantity / price columns are recognized as is.
+- **tastytrade CSV exports**, **Fidelity's positions and history downloads** ([how](USER_GUIDE.md#fidelity)) and most broker exports with date / symbol / side / quantity / price columns are recognized as is.
 - Starting cash is inferred as the smallest account that could have funded your history; set your real number in Settings.
 
 ## 🔒 Privacy & security

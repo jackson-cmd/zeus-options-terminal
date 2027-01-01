@@ -238,7 +238,25 @@ ZEUS only reads from Alpaca and Public. It never places, changes or cancels an o
 4. Set **Manual mode: starting cash** to your real cash before the first trade; it drives net liquidating value and position sizing.
 5. **Template** downloads an example CSV, **Export** downloads what is stored, **Clear all** deletes your manual trades.
 
-The CSV format is described in [section 14](#14-manual-trades-the-csv-format). tastytrade exports and most broker exports are recognized as they are.
+The CSV format is described in [section 14](#14-manual-trades-the-csv-format). tastytrade exports, Fidelity's two downloads and most broker exports are recognized as they are.
+
+#### Fidelity
+
+Fidelity has no API for its customers, so ZEUS reads the files it lets you download.
+
+| File | Where | What you get |
+|---|---|---|
+| **Positions** (`Portfolio_Positions_….csv`) | fidelity.com → Positions → Download | What you hold now, stocks and options, at your average cost, and your cash. The quickest way to start. |
+| **History** (`Accounts_History.csv`) | Activity & Orders → History → Download | Every fill with its date, so the trade journal and the realized P/L work too. Download it back to your first trade. |
+
+Use one of the two. What to know about the positions file:
+
+- Download it again whenever your positions change and drop it in. It takes the place of the one before; nothing is counted twice.
+- It does not say when you opened a position, so every position is dated to the trading day before the download.
+- All accounts in the file become one. Their account numbers are not stored.
+- ZEUS fills in the starting cash so that your cash matches Fidelity's. A number you typed yourself stays, and the message tells you which one would match.
+- Bonds and CDs are left out. The message after the upload lists every row that was not understood.
+- A history uploaded after a positions file adds only the fills after that day.
 
 ### 2.4 News sources
 
