@@ -9,6 +9,7 @@ Usage:
 
 import sys
 import os
+import re
 import json
 import datetime
 import math
@@ -213,6 +214,98 @@ def historical_vol(hist):
     return vol if math.isfinite(vol) else None
 
 
+def session_day(now_ny=None):
+    """The trading day the prices on screen belong to, in New York: today from 9:30 on a weekday,
+    the last weekday before that and on weekends."""
+    if now_ny is None:
+        from zoneinfo import ZoneInfo
+        now_ny = datetime.datetime.now(ZoneInfo("America/New_York"))
+    day = now_ny.date()
+    if now_ny.weekday() < 5 and now_ny.time() < datetime.time(9, 30):
+        day -= datetime.timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= datetime.timedelta(days=1)
+    return day
+
+
+def _ny_today():
+    """Today's date in New York, where the contracts expire."""
+    from zoneinfo import ZoneInfo
+    return datetime.datetime.now(ZoneInfo("America/New_York")).date()
+
+
+def _ny_day(stamp):
+    """The New York date of a broker time stamp such as 2026-03-03T16:02:00.000+00:00, or None."""
+    try:
+        t = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        return t.date()
+    from zoneinfo import ZoneInfo
+    return t.astimezone(ZoneInfo("America/New_York")).date()
+
+
+def _open_lots(transactions, positions):
+    """{symbol: lots still open, oldest first} for the current positions, first in first out.
+    A lot is [quantity, order id, day it was opened in New York, price paid or received]."""
+    from collections import defaultdict, deque
+
+    held = {(p.get("symbol") or "").strip() for p in positions}
+    # Gate on instrument-type + the self-filtering `action` (only real open/close trades end in
+    # "to Open"/"to Close") — matches how trade_journal reads TT transactions; avoids depending on
+    # the transaction-type field name.
+    by_sym = defaultdict(list)
+    for t in transactions:
+        sym = (t.get("symbol") or "").strip()
+        if sym in held and t.get("instrument-type") in ("Equity Option", "Equity"):
+            by_sym[sym].append(t)
+
+    def num(v):
+        try:
+            return abs(float(v or 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    out = {}
+    for sym, txs in by_sym.items():
+        txs.sort(key=lambda t: t.get("executed-at") or t.get("created-at") or "")
+        lots = deque()
+        for t in txs:
+            action, qty = t.get("action") or "", num(t.get("quantity"))
+            if qty <= 0:
+                continue
+            if action.endswith("to Open"):
+                lots.append([qty, t.get("order-id"), _ny_day(t.get("executed-at") or t.get("created-at") or ""), num(t.get("price"))])
+            elif action.endswith("to Close"):
+                while qty > 1e-9 and lots:
+                    if lots[0][0] <= qty + 1e-9:
+                        qty -= lots[0][0]
+                        lots.popleft()
+                    else:
+                        lots[0][0] -= qty
+                        qty = 0.0
+        out[sym] = list(lots)
+    return out
+
+
+def opened_this_session(transactions, positions, day=None):
+    """{symbol: (quantity, average price)} of what was opened today and is still held. Today's P/L of
+    those contracts counts from the price they were filled at, not from yesterday's close. Without
+    trade records a position whose created-at is today counts as new as a whole."""
+    day = day or session_day()
+    lots, out = _open_lots(transactions or [], positions), {}
+    for p in positions:
+        sym = (p.get("symbol") or "").strip()
+        new = [l for l in lots.get(sym, []) if l[2] and l[2] >= day]
+        if new:
+            qty = sum(l[0] for l in new)
+            out[sym] = (qty, sum(l[0] * l[3] for l in new) / qty)
+        elif not lots.get(sym) and (_ny_day(p.get("created-at") or "") or datetime.date.min) >= day:
+            out[sym] = (abs(float(p.get("quantity") or 0)), float(p.get("average-open-price") or 0))
+    return out
+
+
 def build_opening_order_map(transactions, positions):
     """Map each currently-open option leg (OCC symbol) → the order-id that
     opened the lot(s) it holds right now, reconstructed by FIFO over the trade
@@ -233,51 +326,12 @@ def build_opening_order_map(transactions, positions):
     Returns {occ_symbol: order_id} for symbols that are current positions and
     whose opening order could be reconstructed. Symbols not present make the
     caller fall back to date-based grouping."""
-    from collections import defaultdict, deque
-
-    pos_syms = {(p.get("symbol") or "").strip() for p in positions}
-
-    # Gate on instrument-type + the self-filtering `action` (only real
-    # open/close trades end in "to Open"/"to Close") — matches how
-    # trade_journal reads TT transactions; avoids depending on the
-    # transaction-type field name.
-    tx_by_sym = defaultdict(list)
-    for t in transactions:
-        if t.get("instrument-type") != "Equity Option":
-            continue
-        sym = (t.get("symbol") or "").strip()
-        if sym and sym in pos_syms:
-            tx_by_sym[sym].append(t)
-
-    out = {}
-    for sym, txs in tx_by_sym.items():
-        txs.sort(key=lambda t: t.get("executed-at") or t.get("created-at") or "")
-        lots = deque()  # FIFO of [remaining_qty, order_id]
-        for t in txs:
-            action = t.get("action") or ""
-            try:
-                qty = abs(float(t.get("quantity", 0) or 0))
-            except (TypeError, ValueError):
-                qty = 0.0
-            if qty <= 0:
-                continue
-            if action.endswith("to Open"):
-                lots.append([qty, t.get("order-id")])
-            elif action.endswith("to Close"):
-                rem = qty
-                while rem > 1e-9 and lots:
-                    if lots[0][0] <= rem + 1e-9:
-                        rem -= lots[0][0]
-                        lots.popleft()
-                    else:
-                        lots[0][0] -= rem
-                        rem = 0.0
-        if lots and lots[-1][1] is not None:
-            out[sym] = lots[-1][1]
-    return out
+    options = [t for t in transactions if t.get("instrument-type") == "Equity Option"]
+    return {sym: lots[-1][1] for sym, lots in _open_lots(options, positions).items()
+            if lots and lots[-1][1] is not None}
 
 
-def group_into_strategies(positions, quotes, metrics, opening_orders=None):
+def group_into_strategies(positions, quotes, metrics, opening_orders=None, new_lots=None):
     """Group option positions into strategies by underlying + OPENING ORDER.
 
     TastyTrade fills a multi-leg spread as one order, so the opening order-id is
@@ -289,8 +343,9 @@ def group_into_strategies(positions, quotes, metrics, opening_orders=None):
 
     Falls back per-leg to underlying + OPEN DATE (created-at) when no order-id is
     available — legs opened the same day stay one strategy, so calendars and
-    diagonals remain merged; expiration is the last-resort key."""
+    diagonals remain merged; expiration is the last-resort key. ``new_lots`` is opened_this_session()."""
     opening_orders = opening_orders or {}
+    new_lots = opened_this_session([], positions) if new_lots is None else new_lots
     groups = {}
     for pos in positions:
         und = pos.get("underlying-symbol", "")
@@ -319,7 +374,7 @@ def group_into_strategies(positions, quotes, metrics, opening_orders=None):
 
         legs = []
         for leg in legs_raw:
-            qty = int(leg.get("quantity", 0))
+            qty = int(float(leg.get("quantity", 0) or 0))
             direction = leg.get("quantity-direction", "Long")
             signed_qty = qty if direction == "Long" else -qty
 
@@ -328,10 +383,12 @@ def group_into_strategies(positions, quotes, metrics, opening_orders=None):
             option_type = _parse_option_type(symbol)
             strike_price = _parse_strike(symbol, streamer)
             entry_price = float(leg.get("average-open-price", 0) or 0)
-            current_price = float(leg.get("close-price", 0) or 0)
-            multiplier = int(float(leg.get("multiplier", 100) or 100))
+            prev_close = float(leg.get("close-price") or 0)      # yesterday's; None when nobody knows it
+            current_price = float(leg.get("mark") or 0) or prev_close      # Alpaca, Public and manual accounts send the price now
+            multiplier = float(leg.get("multiplier", 100) or 100)
 
             created_at = leg.get("created-at", "") or leg.get("opened-at", "")
+            new_qty, new_price = new_lots.get(symbol, (0, 0.0))
 
             legs.append({
                 "symbol": symbol,
@@ -341,9 +398,13 @@ def group_into_strategies(positions, quotes, metrics, opening_orders=None):
                 "qty": signed_qty,
                 "entry": entry_price,
                 "current": current_price,
-                "prev_close": current_price,  # close-price from position = yesterday's settle
+                "no_quote": current_price <= 0,   # until a mark arrives: its P/L is not known, not -100%
+                "prev_close": prev_close,
+                "new_qty": min(new_qty, qty),  # contracts opened today, and what they were filled at
+                "new_price": round(new_price, 4),
                 "exp": _parse_expiration(leg),  # per-leg now (calendars span exps)
-                "mult": multiplier,
+                "mult": int(multiplier) if multiplier.is_integer() else multiplier,     # 104.6 after a spin-off
+                "contract": changed_contract(symbol),
                 "created_at": created_at,
             })
 
@@ -356,7 +417,7 @@ def group_into_strategies(positions, quotes, metrics, opening_orders=None):
         _exps = sorted({l["exp"] for l in legs if l.get("exp")})
         exp = _exps[0] if _exps else ""
         try:
-            dte = (datetime.date.fromisoformat(exp) - datetime.date.today()).days
+            dte = (datetime.date.fromisoformat(exp) - _ny_today()).days
         except ValueError:
             dte = 30
 
@@ -384,6 +445,13 @@ def group_into_strategies(positions, quotes, metrics, opening_orders=None):
     # Sort by underlying then expiration
     strategies.sort(key=lambda s: (s["underlying"], s["expiration"]))
     return strategies
+
+
+def changed_contract(symbol):
+    """The code of a contract that a split or a spin-off changed, e.g. 'AAPL1'; '' for an ordinary one. Such a
+    code ends in a digit, and one contract stands for another number of shares than 100."""
+    m = re.match(r"(\S*[A-Z]\d+)\s*\d{6}[CP]\d{8}$", (symbol or "").strip())
+    return m.group(1) if m else ""
 
 
 def _parse_expiration(pos):
@@ -482,19 +550,23 @@ def _name_strategy(legs):
 
     if len(calls) == 2 and not puts:
         sc = sorted(calls, key=lambda l: l["strike"])
+        if abs(sc[0]["qty"]) != abs(sc[1]["qty"]):
+            return "Call Ratio Spread"
         if sc[0]["qty"] > 0 and sc[1]["qty"] < 0:
             return "Bull Call Spread"
         if sc[0]["qty"] < 0 and sc[1]["qty"] > 0:
             return "Bear Call Spread"
-        return "Call Vertical"
+        return "Long Calls" if calls[0]["qty"] > 0 else "Short Calls"      # two of the same kind are no spread
 
     if len(puts) == 2 and not calls:
         sp = sorted(puts, key=lambda l: l["strike"])
+        if abs(sp[0]["qty"]) != abs(sp[1]["qty"]):
+            return "Put Ratio Spread"
         if sp[0]["qty"] < 0 and sp[1]["qty"] > 0:
             return "Bear Put Spread"
         if sp[0]["qty"] > 0 and sp[1]["qty"] < 0:
             return "Bull Put Spread"
-        return "Put Vertical"
+        return "Long Puts" if puts[0]["qty"] > 0 else "Short Puts"      # two of the same kind are no spread
 
     if len(calls) == 1 and len(puts) == 1:
         if calls[0]["qty"] > 0 and puts[0]["qty"] > 0:
@@ -505,12 +577,14 @@ def _name_strategy(legs):
     if len(calls) == 2 and len(puts) == 2:
         sc = sorted(calls, key=lambda l: l["strike"])
         sp = sorted(puts, key=lambda l: l["strike"])
-        if (sp[0]["qty"] > 0 and sp[1]["qty"] < 0 and
+        one_size = len({abs(l["qty"]) for l in legs}) == 1
+        shape = "Iron Butterfly" if sp[1]["strike"] == sc[0]["strike"] else "Iron Condor"
+        if (one_size and sp[0]["qty"] > 0 and sp[1]["qty"] < 0 and
                 sc[0]["qty"] < 0 and sc[1]["qty"] > 0):
-            return "Iron Condor"
-        if (sp[0]["qty"] < 0 and sp[1]["qty"] > 0 and
+            return shape
+        if (one_size and sp[0]["qty"] < 0 and sp[1]["qty"] > 0 and
                 sc[0]["qty"] > 0 and sc[1]["qty"] < 0):
-            return "Iron Condor"
+            return "Reverse " + shape          # bought in the middle: it needs a big move, not a quiet stock
 
     return f"Custom ({len(legs)} legs)"
 
@@ -711,8 +785,12 @@ def generate_html(strategies, equity_data):
         "strategies": strategies,
         "equities": equity_data,
     }
-    data_json = json.dumps(data, indent=2)
-    return HTML_TEMPLATE.replace("/*__DATA_PLACEHOLDER__*/", data_json)
+    return HTML_TEMPLATE.replace("/*__DATA_PLACEHOLDER__*/", script_json(data))
+
+
+def script_json(data) -> str:
+    """JSON that can stand inside a script element: no text in it can close the element."""
+    return json.dumps(data, indent=2).replace("<", "\\u003c")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -727,17 +805,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <title>ZEUS Terminal · 宙斯期权终端</title>
 <style>
 :root {
-  --bg: #0d1117;
-  --bg2: #161b22;
-  --bg3: #1c2333;
-  --border: #30363d;
-  --text: #e6edf3;
-  --text2: #8b949e;
+  --bg: #080a1e;
+  --bg2: #0f1230;
+  --bg3: #181c40;
+  --border: #343a63;
+  --text: #f2f4fa;
+  --text2: #a6acc4;
   --green: #3fb950;
   --red: #f85149;
-  --blue: #58a6ff;
+  --blue: #4db5f5;
   --yellow: #d29922;
-  --accent: #1f6feb;
+  --accent: #1478be;
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -754,90 +832,57 @@ body {
    push the items next to it sideways. (The P/L table has fixed columns and needs none of this.) */
 .dash-summary, .dashboard-table, .sidebar, .legs-detail, .summary-bar, .greeks-bar,
 .risk-summary, #portfolioGreeksBlock, #livePrice { font-variant-numeric: tabular-nums; }
-/* Sidebar */
-.layout { display: flex; flex: 1; min-height: 0; position: relative; }
+/* Sidebar of the position detail: one row per position, name left and P/L right */
+.layout { display: flex; flex: 1; min-width: 0; min-height: 0; position: relative; }
+#detailView { flex: 1; min-height: 0; }
 .sidebar {
-  width: 150px; min-width: 150px;
+  width: 240px; flex: none; box-sizing: border-box;
   background: var(--bg2);
-  border-right: 1px solid var(--border);
+  border-right: 1px solid var(--line);
   overflow-y: auto;
-  padding: 2px 0;
-  transition: width 0.2s, min-width 0.2s, padding 0.2s, opacity 0.2s;
 }
-.sidebar.collapsed {
-  width: 0; min-width: 0; padding: 0; overflow: hidden; opacity: 0;
-  border-right: none;
-}
+/* From 760 px on the list is a side panel (data-zside). Below that it lies over the page, and this
+   button on its edge opens and closes it. */
 .sidebar-toggle {
-  position: absolute; left: 150px; top: 50%; transform: translateY(-50%);
-  z-index: 10; width: 20px; height: 40px;
+  position: absolute; left: 260px; top: 50%; transform: translateY(-50%);
+  z-index: 31; width: 16px; height: 44px; padding: 0;
   background: var(--bg3); border: 1px solid var(--border);
-  border-left: none; border-radius: 0 6px 6px 0;
-  color: var(--text2); cursor: pointer; display: flex;
-  align-items: center; justify-content: center; font-size: 14px;
-  transition: left 0.2s;
+  border-left: 0; border-radius: 0 var(--r) var(--r) 0;
+  color: var(--text2); cursor: pointer; display: none;
+  align-items: center; justify-content: center;
 }
-.sidebar-toggle:hover { background: var(--accent); color: #fff; }
-.sidebar.collapsed + .main .sidebar-toggle,
-.sidebar.collapsed ~ .sidebar-toggle { left: 0; }
-
+.sidebar-toggle:hover { color: var(--text); }
 .sidebar-title {
-  padding: 2px 8px;
-  font-size: 9px;
-  text-transform: uppercase;
-  color: var(--text2);
-  letter-spacing: 1px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  position: sticky; top: 0; z-index: 2; height: 44px; padding: 0 14px 0 6px; box-sizing: border-box;
+  background: var(--bg2); border-bottom: 1px solid var(--line); color: var(--text2); font-size: 12px;
 }
 .strat-item {
-  padding: 3px 8px;
-  cursor: pointer;
-  border-left: 2px solid transparent;
-  line-height: 1.2;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: baseline;
+  padding: 9px 14px 9px 12px; cursor: pointer; border-left: 2px solid transparent; border-bottom: 1px solid var(--line);
 }
 .strat-item:hover { background: var(--bg3); }
-.strat-item.active {
-  background: var(--bg3);
-  border-left-color: var(--blue);
-}
-.strat-ticker { font-weight: 700; font-size: 12px; }
-.strat-name { font-size: 9px; color: var(--text2); }
-.strat-pnl { font-size: 10px; }
-.strat-pnl.pos { color: var(--green); }
-.strat-pnl.neg { color: var(--red); }
+.strat-item.active { background: var(--sel); border-left-color: var(--blue); }
+.strat-ticker { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; }
+.strat-ticker b { font-weight: 600; }
+.strat-warn { color: var(--yellow); }
+.strat-nogtc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--yellow); font-size: 11px; }
+.strat-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); font-size: 11px; }
+.strat-pnl, .strat-pct { text-align: right; }
+.strat-pnl { font-size: 13px; font-weight: 600; }
+.strat-pct { font-size: 11px; }
+.strat-pnl.pos, .strat-pct.pos { color: var(--green); }
+.strat-pnl.neg, .strat-pct.neg { color: var(--red); }
 
 /* Main */
-.main { flex: 1; display: flex; flex-direction: column; overflow-y: auto; min-height: 0; scroll-behavior: smooth; }
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-y: auto; min-height: 0; }
 
-/* Summary bar */
-.summary-bar {
-  display: flex;
-  gap: 0;
-  padding: 12px 16px;
-  background: var(--bg2);
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-  align-items: center;
-}
-.summary-item {
-  flex: 1;
-  min-width: 140px;
-  padding: 4px 16px;
-  border-right: 1px solid var(--border);
-  text-align: center;
-}
-.summary-item:last-child { border-right: none; }
-.summary-label {
-  font-size: 10px;
-  text-transform: uppercase;
-  color: var(--text2);
-  letter-spacing: 0.5px;
-  margin-bottom: 2px;
-}
-.summary-value {
-  font-size: 16px;
-  font-weight: 700;
-}
-.summary-sub { font-size: 11px; color: var(--text2); }
+/* The five figures of a position */
+.summary-bar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.6fr); gap: 10px 16px; flex-shrink: 0; padding: 8px 16px 12px; text-align: center; }
+.summary-item { min-width: 0; }
+.summary-label { color: var(--text2); font-size: 12px; white-space: nowrap; }
+.summary-value { margin: 2px 0 1px; font-size: 16px; font-weight: 600; line-height: 1.25; white-space: nowrap; }
+.summary-sub { min-height: 14px; overflow: hidden; text-overflow: ellipsis; color: var(--text3); font-size: 11px; white-space: nowrap; }
 
 /* Tabs */
 .tab-bar {
@@ -888,7 +933,7 @@ body {
   padding: 3px 2px;
   text-align: right;
   white-space: nowrap;
-  border: 1px solid rgba(48,54,61,0.4);
+  border: 1px solid rgba(52,58,99,0.4);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -934,7 +979,7 @@ body {
 .pl-table tr.sb-spot-line td {
   padding: 0 !important;
   height: 1px !important;
-  background: #e6edf3 !important;
+  background: #f2f4fa !important;
   border: none !important;
   line-height: 0 !important;
   font-size: 0 !important;
@@ -989,9 +1034,7 @@ body {
    visibly shifted/jittered). */
 .control-value { font-size: 13px; font-weight: 700; min-width: 50px;
                  text-align: right; font-variant-numeric: tabular-nums; display: inline-block; }
-#expectedMoveLabel { min-width: 160px; display: inline-block;
-                     font-variant-numeric: tabular-nums; white-space: nowrap; }
-input[type="range"] {
+input[type="range"]:where(:not(.zrange)) {
   -webkit-appearance: none;
   height: 4px;
   background: var(--border);
@@ -999,7 +1042,7 @@ input[type="range"] {
   outline: none;
   width: 180px;
 }
-input[type="range"]::-webkit-slider-thumb {
+input[type="range"]:where(:not(.zrange))::-webkit-slider-thumb {
   -webkit-appearance: none;
   width: 14px; height: 14px;
   background: var(--blue);
@@ -1054,32 +1097,139 @@ input[type="range"]::-webkit-slider-thumb {
 }
 #dateSlider { flex: 1; }
 
-/* Responsive */
-@media (max-width: 900px) {
-  .sidebar { width: 140px; min-width: 140px; }
-  .sidebar-toggle { left: 140px; }   /* stays on the sidebar's edge, off the table's first column */
-  .summary-item { min-width: 100px; padding: 4px 8px; }
-}
+/* ── Position detail, in the order of an options builder: name and actions, price, strikes, five
+   figures, table and graph, sliders, switches. The page is as tall as the window, and the table and
+   the graph take whatever the rest leaves. ── */
+.dt-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 10px 16px 0; flex-shrink: 0; }
+#detailTitle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
+#detailTitle b { font-size: 17px; font-weight: 600; }
+.dt-exp { color: var(--text2); font-size: 12px; white-space: nowrap; }
+.chg-c { color: var(--text); white-space: nowrap; }
+#detailTitle .chg-c { font-size: 12px; }
+#dashTable .chg-c::before { content: ' · '; color: var(--text3); }
+#plTable thead .price small { display: block; }
+.est { margin: 0 6px; padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; color: var(--text2); font-size: 11px; font-weight: 400; }
+.dt-pl .est { margin: 0; }
+.strat-code { color: var(--text2); font-size: 11px; }
+.dt-links { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.dt-links .dt-warn { color: var(--yellow); }
+.dt-quote { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 28px; min-height: 34px; padding: 2px 16px 0; flex-shrink: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dt-price { display: flex; align-items: center; gap: 9px; }
+.dt-price b, .dt-pl b { font-size: 20px; font-weight: 600; }
+.dt-price .chg { display: flex; flex-direction: column; font-size: 11px; line-height: 1.25; }
+.dt-pl { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 13px; }
+.dt-pl .k { color: var(--text2); font-size: 12px; }
+.dt-pl .day { display: flex; align-items: baseline; gap: 8px; margin-left: 14px; }
+.dt-pl .day b { font-size: 13px; }
+#detailView .live-bar { margin-left: auto; }
+#creditSpreadBanner { align-items: center; gap: 8px; padding: 8px 16px; flex-shrink: 0; border-bottom: 1px solid var(--line); color: var(--yellow); font-size: 12px; }
 
-/* Strategy legs detail */
-.legs-detail {
-  display: flex;
-  gap: 16px;
-  padding: 6px 16px;
-  background: var(--bg3);
-  border-bottom: 1px solid var(--border);
-  font-size: 12px;
-  align-items: center;
-  flex-wrap: wrap;
+/* the strikes on a line of prices: bought legs above it, sold ones below (rulerHtml) */
+.dt-ruler { position: relative; height: 98px; margin: 2px 16px 4px; flex-shrink: 0; }
+.legs-detail { height: 100%; }
+.legs-detail svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.legs-detail svg text { fill: var(--text); font-size: 12px; text-anchor: middle; }
+.legs-detail svg .tick { fill: none; stroke: var(--text3); stroke-width: 1; }
+.legs-detail svg .spot { fill: var(--text); stroke: var(--text); stroke-width: 1; }
+.legs-detail svg .call { fill: rgb(0, 136, 42); }
+.legs-detail svg .put { fill: rgb(190, 0, 42); }
+.legs-detail .side { position: absolute; left: 0; color: var(--text3); font-size: 11px; line-height: 22px; }
+.legs-detail .ztag { position: absolute; justify-content: center; gap: 4px; padding: 0; border: 0; font-family: inherit; cursor: pointer; }
+.legs-detail .ztag small { font-size: 11px; font-weight: 500; }
+.legs-detail .ztag:hover, .legs-detail .ztag[aria-expanded="true"] { box-shadow: 0 0 0 2px var(--text); }
+.legs-detail .ztag:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.leg-pop { position: absolute; z-index: 20; display: none; width: 262px; box-sizing: border-box; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--r);
+  box-shadow: 0 10px 30px rgba(0,0,0,0.55); font-size: 12px; font-variant-numeric: tabular-nums; }
+.leg-pop .h { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 0 4px 0 12px; background: var(--bg3); border-radius: var(--r) var(--r) 0 0; font-size: 13px; font-weight: 600; }
+.leg-pop .own { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px 8px; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+.leg-pop .own span { color: var(--text2); font-size: 11px; }
+.leg-pop .own b { font-size: 13px; font-weight: 600; }
+.leg-pop .q { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 5px 8px; padding: 9px 12px; }
+.leg-pop .q span { color: var(--text2); }
+.leg-pop .q b { font-weight: 600; text-align: right; }
+.leg-pop .q b:nth-of-type(odd) { margin-right: 12px; }
+.leg-pop .note { padding: 0 12px 9px; color: var(--text3); font-size: 11px; line-height: 1.5; }
+
+/* table and graph */
+#detailView .content { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); flex: 1 1 340px; min-height: 340px; padding: 0 16px; }
+#detailView .content.zside-row > * { min-height: 0; }
+#graphView.zside { padding: 0 12px; }
+/* room for the two buttons on the divider, so they do not cover the last column */
+#detailView .content.zside-row #tableView { margin-right: 12px; }
+#detailView .content.zside-row:has(> .zside-bar:not(.right)) #tableView { margin: 0 0 0 12px; }
+#tableView { min-height: 0; overflow: auto; }
+#plTable { height: 100%; }   /* renderTable shows as many dates as fit */
+#plTable .price { width: 108px; }
+#plTable .price.wide { width: 126px; }
+/* what stays in place while the rest scrolls needs a solid ground: the shared tint over the page's color */
+#plTable thead th { position: sticky; top: 0; z-index: 3; background: linear-gradient(rgba(255,255,255,0.14), rgba(255,255,255,0.14)) var(--bg); }
+#plTable thead tr:first-child th { background: linear-gradient(rgba(255,255,255,0.24), rgba(255,255,255,0.24)) var(--bg); box-shadow: inset 2px 0 0 var(--bg); }
+#plTable thead tr + tr th { top: 20px; cursor: pointer; }
+#plTable thead tr + tr th:hover { background: var(--border); }
+#plTable thead tr:first-child .price { z-index: 5; left: 0; background: var(--bg); box-shadow: none; }
+#plTable thead tr + tr th.sel { background: var(--accent); }
+#plTable thead th.sel small { color: #fff; }
+#plTable thead th.earn { color: var(--yellow); }
+#plTable tbody th { position: sticky; left: 0; z-index: 2; background: linear-gradient(rgba(255,255,255,0.14), rgba(255,255,255,0.14)) var(--bg); }
+#plTable tbody th small { line-height: inherit; }
+#plTable .exp { position: sticky; right: 0; z-index: 2; }   /* the column that matters most stays in sight on a phone */
+#plTable thead .exp { z-index: 4; }
+#plTable tbody tr:hover th { background: var(--border); }
+#plTable tr.spot > * { font-weight: 600; }
+#plTable tr.own > * { border-top: 1px solid var(--blue); border-bottom: 1px solid var(--blue); font-weight: 600; }
+#graphView { min-height: 0; }
+#detailView .plot { position: relative; width: 100%; height: 100%; touch-action: pan-y; }
+#detailView .plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#plChartOverlay { pointer-events: none; }
+
+/* sliders, then the switches with the Greeks at the end of their row */
+.dt-sliders { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 28px; padding: 8px 16px 0; flex-shrink: 0; }
+.dt-sliders .head { display: flex; align-items: center; gap: 6px; height: 18px; color: var(--text2); font-size: 12px; white-space: nowrap; }
+.dt-sliders .head b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.dt-sliders .head .note { overflow: hidden; text-overflow: ellipsis; margin-left: auto; color: var(--text3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.dt-sliders .head .zb { height: 18px; margin-left: auto; padding: 0 6px; font-size: 11px; }
+.dt-sliders .marks { position: relative; height: 12px; color: var(--text3); font-size: 11px; line-height: 12px; }
+.dt-sliders .marks span { position: absolute; transform: translateX(-50%); }
+.dt-sliders .marks span:last-child { transform: translateX(-100%); }
+.dt-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 4px 16px 12px; flex-shrink: 0; }
+.dt-foot #valueTabs { flex: 1 1 400px; width: auto; max-width: 620px; }
+.dt-foot .add { display: flex; gap: 6px; }
+#priceInput { width: 118px; }
+#greeksBar { display: flex; gap: 20px; margin-left: auto; font-variant-numeric: tabular-nums; }
+.greek { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; font-size: 13px; }
+.greek span { color: var(--text2); font-size: 11px; }
+.greek b { font-weight: 600; }
+
+.graph-tooltip { position: fixed; z-index: 1100; display: none; pointer-events: none; padding: 8px 11px; background: var(--bg2); border: 1px solid var(--border);
+  border-radius: var(--r); box-shadow: 0 4px 14px rgba(0,0,0,0.5); font-size: 12px; line-height: 1.6; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.graph-tooltip .tt-price { font-weight: 600; }
+.graph-tooltip .tt-price span, .graph-tooltip .tt-row span { color: var(--text2); font-weight: 400; }
+.graph-tooltip .tt-row { display: flex; justify-content: space-between; gap: 18px; }
+.graph-tooltip b { font-weight: 600; }
+
+@media (max-width: 900px) {
+  .summary-bar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .summary-item:last-child { grid-column: 1 / -1; }
+  .summary-sub { white-space: normal; }
+  #greeksBar { margin-left: 0; width: 100%; justify-content: space-between; }
 }
-.leg-chip {
-  background: var(--bg);
-  padding: 3px 10px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
+@media (min-width: 760px) and (max-width: 900px) {   /* three narrow sliders: the expected move goes under its own */
+  .dt-sliders > div { position: relative; }
+  #expectedMoveLabel { position: absolute; bottom: 0; left: 0; line-height: 12px; }
 }
-.leg-long { border-color: var(--green); }
-.leg-short { border-color: var(--red); }
+/* narrow: the list lies over the page (toggleSidebar), and the page scrolls */
+@media (max-width: 759px) {
+  .sidebar { position: absolute; z-index: 30; top: 0; bottom: 0; width: 260px; box-shadow: 6px 0 18px rgba(0,0,0,0.5); }
+  .sidebar.collapsed { width: 0; overflow: hidden; border-right: 0; box-shadow: none; }
+  .sidebar-toggle { display: flex; }
+  .sidebar.collapsed ~ .main .sidebar-toggle { left: 0; }
+  .dt-links { margin-left: 0; }
+  .summary-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #detailView .content { flex: none; height: 460px; }
+  .dt-sliders { grid-template-columns: minmax(0, 1fr); }
+  .dt-foot .zseg { width: 100% !important; }
+  .dt-foot .zseg > * { flex: 1 1 auto; padding: 0 6px; }
+}
 
 /* ── Dashboard ── */
 .dashboard { padding: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -1096,48 +1246,236 @@ input[type="range"]::-webkit-slider-thumb {
   text-transform: uppercase; letter-spacing: 0.45px; border-bottom: 1px solid var(--border);
   background: var(--bg2); position: sticky; top: 0; z-index: 1;
 }
-.dashboard-table td { padding: 3px 10px; border-bottom: 1px solid rgba(48,54,61,0.2); cursor: pointer; line-height: 1.25; }
+.dashboard-table td { padding: 3px 10px; border-bottom: 1px solid rgba(52,58,99,0.2); cursor: pointer; line-height: 1.25; }
 .dashboard-table tr:hover td { background: var(--bg3); }
-.dash-name { font-weight: 600; font-size: 11.5px; }
-.dash-return { font-weight: 700; font-size: 11.5px; }
-.dash-return.pos { color: var(--green); }
-.dash-return.neg { color: var(--red); }
-.dash-meta { color: var(--text2); font-size: 10.5px; }
-.dash-dte { font-weight: 700; font-size: 11.5px; display: inline; }
-.dash-dte-sub { color: var(--text2); font-size: 9.5px; display: inline; margin-left: 4px; }
-.dash-progress { display: flex; align-items: center; gap: 6px; min-width: 120px; }
-.dash-progress-bar { flex: 1; height: 8px; background: rgba(99,110,123,0.25); border-radius: 4px; overflow: hidden; }
-.dash-progress-fill { height: 100%; border-radius: 4px; transition: width 0.3s ease; }
-.dash-progress-label { font-size: 11px; font-weight: 700; color: var(--text2); min-width: 38px; text-align: right; }
 
-/* ── Dashboard summary stats (header strip) ── */
-.dash-summary {
-  display: flex; align-items: center; gap: 14px;
-  font-size: 12px; color: var(--text2);
-  margin: 0 18px 0 24px;
-  flex-wrap: wrap;
+/* ── Positions list: figures of the account, filter and views, the table, then two charts that
+   take the height that is left ── */
+.dash-figs { display: flex; flex-wrap: wrap; gap: 12px 40px; padding: 14px 16px 12px; flex-shrink: 0; border-bottom: 1px solid var(--line); }
+.dash-figs .s { min-height: 14px; }
+.dash-figs .v.warn { color: var(--yellow); }
+.dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--border); }
+.dot-cut { background: var(--red); }
+.dot-tp { background: var(--blue); }
+.dot-near { background: var(--yellow); }
+.dot-hold { background: var(--green); }
+#exitSeg b { color: var(--text3); font-weight: 500; font-variant-numeric: tabular-nums; }
+#exitSeg .on b { color: inherit; }
+.dash-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.zb.busy .zi { animation: zb-turn 0.8s linear infinite; }
+@keyframes zb-turn { to { transform: rotate(360deg); } }
+#macroEventBanner { align-items: center; gap: 8px; padding: 8px 16px; flex-shrink: 0; border-bottom: 1px solid var(--line); color: var(--text2); font-size: 12px; cursor: pointer; }
+#macroEventBanner b { color: var(--text); font-weight: 600; white-space: nowrap; }
+#macroEventBanner .go { margin-left: auto; white-space: nowrap; }
+#macroEventBanner:hover .go { color: var(--text); }
+#dashboardView .dashboard-scroll { display: flex; flex-direction: column; }
+.dash-tablewrap { flex: none; }
+#dashTable { font-size: 13px; font-variant-numeric: tabular-nums; }
+#dashTable th { height: 32px; padding: 0 12px; box-sizing: border-box; background: var(--bg2); color: var(--text2); font-size: 12px; font-weight: 500;
+  letter-spacing: 0; text-transform: none; text-align: right; white-space: nowrap; cursor: pointer; z-index: 2; }
+#dashTable th:first-child { text-align: left; padding-left: 16px; }
+#dashTable th.sorted, #dashTable th:hover { color: var(--text); }
+#dashTable th .unit { margin-left: 6px; color: var(--blue); font-size: 11px; }
+#dashTable th .unit:hover { text-decoration: underline; }
+#dashTable td { height: 46px; padding: 0 12px; border-bottom: 1px solid var(--line); line-height: 1.35; white-space: nowrap; }
+#dashTable td .b { min-height: 15px; color: var(--text3); font-size: 11px; }
+#dashTable td .b.zpos { color: var(--green); }
+#dashTable td .b.zneg { color: var(--red); }
+#dashTable td .warn { color: var(--yellow); }
+#dashTable td .strong { font-weight: 600; }
+#dashTable .nm { display: flex; align-items: center; gap: 10px; padding-left: 16px; }
+#dashTable .nm b { margin-right: 3px; font-weight: 600; }
+#dashTable .nm .b { font-size: 12px; }
+#dashTable .earn { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; padding: 0; border: 0; background: none; color: var(--yellow); font: inherit; font-size: 11px; cursor: pointer; }
+#dashTable .earn:hover { text-decoration: underline; }
+#dashTable .prog { width: 130px; padding-right: 16px; }
+#dashTable .prog > div { display: flex; align-items: center; gap: 8px; }
+#dashTable .prog .bar { flex: 1; min-width: 50px; height: 6px; border-radius: 3px; background: var(--bg3); overflow: hidden; }
+#dashTable .prog .bar i { display: block; height: 100%; border-radius: 3px; }
+#dashTable .prog .up { background: var(--green); }
+#dashTable .prog .down { background: var(--red); }
+#dashTable .prog .znum { min-width: 40px; }
+/* Narrower, step by step: the bar goes and its percent stays, then the ? marks (the guide has them), then the column. */
+.dash-tablewrap { container-type: inline-size; }
+@container (max-width: 1140px) {
+  #dashTable th, #dashTable td { padding: 0 9px; }
+  #dashTable .prog { width: auto; padding-right: 14px; }
+  #dashTable .prog .bar { display: none; }
+  #dashTable .prog > div { justify-content: flex-end; }
+  #dashTable td.prog { text-align: right; }
 }
-.dash-summary .dash-stat {
-  display: flex; align-items: baseline; gap: 5px;
-  padding: 3px 9px; border-radius: 4px;
-  background: rgba(99,110,123,0.10);
-  white-space: nowrap;
+@container (max-width: 1060px) { #dashTable th .zs-q { display: none; } }
+@container (max-width: 930px) { #dashTable tr > :nth-child(10) { display: none; } }
+/* nothing held: the one sentence stands in the middle of the space the list and charts would take */
+.dash-tablewrap.none { flex: 1; }
+.dash-tablewrap.none #dashTable { height: 100%; }
+.dash-tablewrap.none td { border-bottom: 0 !important; white-space: normal; }
+#dashTable .empty td { height: 90px; color: var(--text2); text-align: center; cursor: default; }
+#dashTable .empty:hover td { background: none; }
+#dashTable .empty .zb { margin-left: 10px; }
+#dashCharts { display: flex; flex: 1 0 300px; min-height: 300px; }
+.dash-charts { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1.15fr) minmax(0, 1fr); flex: 1; min-width: 0; }
+.dash-charts.one { grid-template-columns: minmax(0, 1fr); }
+.dash-charts.one > .zside-bar { display: none; }
+.dash-chart { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px 16px 10px; box-sizing: border-box; }
+.dash-chart + .dash-chart { border-left: 1px solid var(--line); }
+.dash-chart .h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; margin-bottom: 8px; flex-shrink: 0; }
+.dash-chart .h b { font-size: 13px; font-weight: 600; }
+.dash-chart .h span { color: var(--text3); font-size: 11px; }
+.dash-chart .plot { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: pan-y; }
+.dash-chart svg { position: absolute; inset: 0; font-variant-numeric: tabular-nums; }
+.dash-chart svg text { fill: var(--text3); font-size: 11px; }
+.dash-chart svg text.name { fill: var(--text2); font-size: 12px; }
+.dash-chart .grid { stroke: var(--line); }
+.dash-chart .zero { stroke: var(--text3); }
+.dash-chart .gain stop { stop-color: rgb(var(--gain)); }
+.dash-chart .loss stop { stop-color: rgb(var(--loss)); }
+.dash-chart .now { fill: none; stroke: var(--blue); stroke-width: 2; }
+.dash-chart .end { fill: none; stroke: var(--text2); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.dash-chart .dotnow, .dash-chart .h-now { fill: var(--blue); stroke: var(--bg); stroke-width: 2; }
+.dash-chart .h-end { fill: var(--text2); stroke: var(--bg); stroke-width: 2; }
+.dash-chart .cross { stroke: var(--text3); }
+.dash-chart line.now, .dash-chart line.end { fill: none; }
+#expRisk { display: grid; grid-auto-rows: minmax(24px, 1fr); overflow-y: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+#expRisk > div { display: grid; grid-template-columns: 62px 44px minmax(0, 1fr); gap: 8px; align-items: center; border-top: 1px solid var(--line); color: var(--text2); }
+#expRisk > div > b { font-weight: 500; }
+#expRisk > div > span { color: var(--text3); font-size: 11px; }
+#expRisk > div > div { display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; white-space: nowrap; }
+#expRisk .warn { color: var(--yellow); }
+#expRisk div > div > span + span { margin-left: 12px; }
+#expRisk .exp, #expRisk .exp b { color: var(--text); font-weight: 600; }
+#expRisk div > div > b { margin-left: 6px; color: var(--text); font-weight: 600; }
+#expRisk .pos { border-top: 0; }
+#expRisk .nm { flex: 0 0 158px; overflow: hidden; text-overflow: ellipsis; color: var(--text2); font-size: 12px; font-weight: 400; cursor: pointer; }
+#expRisk .exp .nm:not([data-i]) { cursor: auto; }
+#expRisk .seg { flex: none; height: 18px; padding: 0; border: 0; border-radius: 3px; background: var(--border); color: #fff; font: inherit; font-size: 11px; cursor: pointer; }
+#expRisk .seg:hover { background: var(--text3); }
+#expRisk .seg.open { outline: 1px dashed var(--yellow); outline-offset: -1px; }
+.privacy-on #dashSummary .v, .privacy-on #dashSummary .s, .privacy-on #dashCharts .plot,
+.privacy-on #riskView :is(.zfig .v, .zfig .s, td:not(:first-child), .rk-text b, .rk-list b, .rk-list small, .rk-plot svg),
+.privacy-on #pfLeanText .rk-text, .privacy-on .pos-canvas.usd svg, .privacy-on #graphTooltip.book, .privacy-on .mine,
+.privacy-on #detailPnl b, .privacy-on #summaryBar .usd :is(.summary-value, .summary-sub), .privacy-on #greeksBar b,
+.privacy-on #graphTooltip .tt-row b, .privacy-on .leg-pop .own b, .privacy-on #ckCommon b,
+.privacy-on #modalContent :is(.r b, td:nth-child(2), td:last-child) { filter: blur(7px); user-select: none; }
+/* the table has hundreds of cells: a shadow of the figures costs nothing, a filter on each would */
+.privacy-on #content.usd #plTable td { color: transparent; text-shadow: 0 0 9px rgba(255,255,255,0.6); user-select: none; }
+@media (max-width: 1000px) {
+  .dash-tablewrap { overflow-x: auto; }   /* ten columns do not fit: the table scrolls, the name stays */
+  #dashTable th:first-child, #dashTable td.nm { position: sticky; left: 0; z-index: 3; background: var(--bg); }
+  #dashTable th:first-child { background: var(--bg2); }
+  #dashTable tr:hover td.nm { background: var(--bg3); }
 }
-.dash-summary .dash-stat strong { color: var(--text1); font-weight: 700; font-size: 13px; }
-.dash-summary .dash-stat .lbl { color: var(--text3); font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; }
-.dash-summary .dash-stat.warn {
-  background: rgba(214, 153, 0, 0.18);
-  border: 1px solid rgba(214, 153, 0, 0.45);
-  color: var(--yellow);
+@media (max-width: 759px) {
+  #dashCharts { flex: none; }
+  .dash-charts { grid-template: none; grid-auto-rows: 290px; }
+  .dash-chart + .dash-chart { border-left: 0; border-top: 1px solid var(--line); }
 }
-.dash-summary .dash-stat.warn strong { color: var(--yellow); }
-.dash-summary .dash-stat.danger {
-  background: rgba(248, 81, 73, 0.18);
-  border: 1px solid rgba(248, 81, 73, 0.50);
-  color: var(--red);
+@media (max-width: 700px) {
+  .dash-figs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+  #dashSummary .s { white-space: normal; }
+  #exitSeg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+  #exitSeg > * { padding: 0 6px; font-size: 12px; gap: 4px; }
+  #macroEventBanner .go { display: none; }
+  #dashTable .nm { height: auto; min-height: 46px; padding: 3px 12px 3px 10px; }
+  .dt-pl .day { margin-left: 0; }
+  #dashTable .chg-c { display: block; }   /* a line of its own: the name column stays in sight and must not fill the phone */
+  #dashTable .chg-c::before { content: none; }
 }
-.dash-summary .dash-stat.danger strong { color: var(--red); }
-.dash-summary .warn-icon { margin-right: 3px; }
+
+/* ── Heatmap and P/L bars ── */
+.pos-canvas { position: relative; flex: 1; min-height: 0; margin: 12px 16px 16px; }
+.pos-canvas > svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; font-variant-numeric: tabular-nums; }
+.pos-canvas > .zempty { position: absolute; inset: 0; }
+.phm-frame rect { fill: none; stroke: var(--border); }
+.phm-frame text { fill: var(--text2); font-size: 12px; }
+.phm-leaf { cursor: pointer; }
+.phm-leaf:hover rect { stroke: #fff; }
+.phm-leaf text { fill: #fff; pointer-events: none; text-anchor: middle; }
+#pbSvg text { fill: var(--text2); font-size: 12px; }
+#pbSvg text.small { fill: var(--text3); font-size: 11px; }
+#pbSvg text.val { fill: var(--text); font-weight: 600; }
+#pbSvg .grid { stroke: var(--line); }
+#pbSvg .zero { stroke: var(--text3); }
+#pbSvg .pb-bar { cursor: pointer; }
+#pbSvg .pb-bar .hit { fill: transparent; }
+#pbSvg .pb-bar:hover .hit { fill: rgba(236,238,240,0.05); }
+
+/* ── Risk view: four tabs that each fill the window ── */
+#riskView .dashboard-scroll { display: flex; flex-direction: column; }
+.rk-pane { display: flex; flex-direction: column; flex: 1 0 auto; }
+.rk-pane > #timeBody, .rk-pane > #scenarioBody, .rk-pane > #probBody { display: flex; flex-direction: column; flex: 1 0 auto; }
+.rk-figs { display: flex; flex-wrap: wrap; gap: 10px 34px; padding: 12px 16px 10px; border-bottom: 1px solid var(--line); }
+.rk-figs .zfig .v { font-size: 17px; }
+.rk-figs .h { flex: 0 0 84px; align-self: center; color: var(--text); font-size: 13px; font-weight: 600; }
+.rk-figs .h small { display: block; color: var(--text3); font-size: 11px; font-weight: 400; }
+.rk-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); flex: 1 0 250px; border-bottom: 1px solid var(--line); }
+.rk-two > :not(.zside-bar) { display: flex; flex-direction: column; min-width: 0; padding: 12px 16px; box-sizing: border-box; }
+.rk-h { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text); }
+.rk-h span { margin-left: 8px; color: var(--text3); font-size: 11px; font-weight: 400; }
+.rk-text { max-width: 620px; margin: 0; color: var(--text2); font-size: 13px; line-height: 1.75; }
+.rk-text b { color: var(--text); font-weight: 600; }
+.rk-text b.zpos { color: var(--green); }
+.rk-text b.zneg { color: var(--red); }
+.rk-text .warn { color: var(--yellow); }
+.rk-note { margin: 0; padding: 10px 16px 14px; color: var(--text3); font-size: 12px; line-height: 1.6; }
+.rk-plot { position: relative; flex: 1 1 200px; min-height: 200px; overflow: hidden; touch-action: pan-y; }
+#portfolioGreeksBlock { display: flex; flex-direction: column; flex: 1 0 auto; }
+.rk-list { margin-bottom: 12px; }
+.rk-list > div { display: grid; grid-template-columns: minmax(0, 1fr) 84px minmax(0, 1fr); gap: 14px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.rk-list span { color: var(--text2); }
+.rk-list b { font-size: 15px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+.rk-list small { color: var(--text3); font-size: 11px; }
+.rk-pane .rk-none { display: none; }
+.rk-pane.none > * { display: none !important; }
+.rk-pane.none > .rk-none { display: flex !important; }
+.rk-two > div:first-child { display: flex; flex-direction: column; min-height: 0; }
+.rk-lean { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-top: 14px; overflow: hidden; font-size: 12px; font-variant-numeric: tabular-nums; }
+.rk-lean > div { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.rk-lean > div > div { display: grid; grid-template-columns: 52px minmax(0, 1fr) 76px; gap: 10px; align-items: center; flex: 1 1 24px; min-height: 0; max-height: 44px; }
+.rk-lean b { font-weight: 500; }
+.rk-lean b:last-child { text-align: right; }
+.rk-lean span { color: var(--text3); }
+.rk-lean > div span { position: relative; height: 12px; }
+.rk-lean i { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--border); }
+.rk-tables { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(320px, 1fr); border-bottom: 1px solid var(--line); flex: none; }
+.rk-block { display: flex; flex-direction: column; flex: 1 0 300px; min-width: 0; padding: 12px 16px; }
+.rk-block .rk-text { max-width: none; margin-bottom: 8px; }
+.rk-tablewrap { overflow-x: auto; flex: none; }
+.rk-table { font-size: 13px; font-variant-numeric: tabular-nums; }
+#riskView .rk-table th { height: 32px; padding: 0 12px; box-sizing: border-box; background: var(--bg2); color: var(--text2); font-size: 12px; font-weight: 500; letter-spacing: 0; text-transform: none; text-align: right; white-space: nowrap; }
+#riskView .rk-table th[data-rsort] { cursor: pointer; }
+#riskView .rk-table th.sorted, #riskView .rk-table th[data-rsort]:hover { color: var(--text); }
+#riskView .rk-table td { height: 34px; padding: 0 12px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+#riskView .rk-table th:first-child, #riskView .rk-table td:first-child, #riskView .rk-table .l { text-align: left; }
+#riskView .rk-table th:first-child, #riskView .rk-table td:first-child { padding-left: 16px; }
+#riskView .rk-table td.dim { color: var(--text2); }
+#riskView .rk-table td.warn { color: var(--yellow); }
+#riskView .rk-table.still td { cursor: default; }
+#riskView .rk-table.still tr:hover td { background: none; }
+.rk-grid { flex: 1 0 auto; width: calc(100% - 32px); margin: 0 16px 16px; border-collapse: separate; border-spacing: 2px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.rk-grid th { height: 26px; color: var(--text2); font-size: 12px; font-weight: 500; text-align: center; }
+.rk-grid tbody th { width: 110px; text-align: left; white-space: nowrap; }
+.rk-grid tbody th.now { color: var(--text); font-weight: 600; }
+.rk-grid td { min-height: 30px; padding: 5px 8px; border-radius: 3px; color: #fff; text-align: center; white-space: nowrap; }
+.rk-grid td b { font-weight: 600; }
+.rk-grid td span { margin-left: 8px; color: rgba(255,255,255,0.75); font-size: 11px; }
+#scenarioBody { min-height: 100%; }
+.rk-bar { display: flex; align-items: center; gap: 14px; padding: 12px 16px; }
+.rk-bar .rk-text { flex: 1; max-width: none; }
+.rk-plot svg rect.up { fill: #2f8f43; }
+.rk-plot svg rect.down { fill: #b8453e; }
+.rk-plot svg .hit { fill: transparent; }
+.rk-plot svg g:hover rect.hit { fill: rgba(236,238,240,0.06); }
+@media (max-width: 759px) {
+  .rk-two, .rk-tables { grid-template-columns: minmax(0, 1fr); flex: none; }
+  .rk-lean { flex: none; height: 190px; }
+  .rk-two > * + *, .rk-tables > * + * { border-top: 1px solid var(--line); }
+  .rk-plot { min-height: 240px; }
+  .rk-figs { gap: 10px 22px; }
+  .rk-figs .h { flex-basis: 100%; }
+  .rk-grid td span { display: block; margin: 0; }
+  .rk-grid tbody th { width: 64px; }
+}
 
 /* ── Spread visualization view (compact) ── */
 #dashViz { padding: 2px 0 8px; }
@@ -1147,7 +1485,7 @@ input[type="range"]::-webkit-slider-thumb {
   gap: 12px;
   align-items: center;
   padding: 6px 18px 8px;
-  border-bottom: 1px solid rgba(48, 54, 61, 0.35);
+  border-bottom: 1px solid rgba(52, 58, 99, 0.35);
   cursor: pointer;
 }
 .viz-row:hover { background: rgba(99,110,123,0.06); }
@@ -1198,8 +1536,8 @@ input[type="range"]::-webkit-slider-thumb {
   position: absolute;
   top: -3px; bottom: -3px;
   width: 2px;
-  background: #58a6ff;
-  box-shadow: 0 0 4px rgba(88, 166, 255, 0.7);
+  background: #4db5f5;
+  box-shadow: 0 0 4px rgba(77, 181, 245, 0.7);
 }
 .viz-bar-current::before {
   content: '';
@@ -1208,7 +1546,7 @@ input[type="range"]::-webkit-slider-thumb {
   width: 0; height: 0;
   border-left: 4px solid transparent;
   border-right: 4px solid transparent;
-  border-top: 5px solid #58a6ff;
+  border-top: 5px solid #4db5f5;
 }
 .viz-bar-tick {
   position: absolute;
@@ -1235,7 +1573,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .viz-bar-tick-current {
   top: 11px;       /* sit just above the bar (top:22) */
-  color: #58a6ff;
+  color: #4db5f5;
   font-weight: 700;
   font-size: 10px;
 }
@@ -1309,7 +1647,7 @@ input[type="range"]::-webkit-slider-thumb {
   display: none;
   pointer-events: none;
   z-index: 9999;
-  background: rgba(13, 17, 23, 0.96);
+  background: rgba(8, 10, 30, 0.96);
   border: 1px solid var(--border);
   border-left-width: 3px;
   border-radius: 4px;
@@ -1384,7 +1722,7 @@ input[type="range"]::-webkit-slider-thumb {
   gap: 10px;
   align-items: center;
   padding: 6px 0;
-  border-bottom: 1px solid rgba(48, 54, 61, 0.30);
+  border-bottom: 1px solid rgba(52, 58, 99, 0.30);
   font-size: 11px;
 }
 .ov-event-row:last-child { border-bottom: none; }
@@ -1456,9 +1794,9 @@ input[type="range"]::-webkit-slider-thumb {
   font-variant-numeric: tabular-nums;
 }
 .back-btn.compact-on {
-  background: rgba(88, 166, 255, 0.18);
-  border-color: rgba(88, 166, 255, 0.50);
-  color: #58a6ff;
+  background: rgba(77, 181, 245, 0.18);
+  border-color: rgba(77, 181, 245, 0.50);
+  color: #4db5f5;
 }
 
 /* ── Compact viz mode — strip everything but bar + name + status% ── */
@@ -1481,11 +1819,6 @@ input[type="range"]::-webkit-slider-thumb {
 .viz-compact .viz-stats .stat-status { font-size: 11px; }
 .viz-compact .viz-stats .stat-be,
 .viz-compact .viz-stats .stat-days { display: none; }
-.risk-summary { background: var(--bg2); border-radius: 8px; padding: 14px 18px; margin-bottom: 16px; }
-.risk-summary-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid rgba(48,54,61,0.3); font-size: 13px; }
-.risk-summary-row:last-child { border-bottom: none; padding-top: 8px; font-size: 14px; font-weight: 700; }
-.risk-summary-label { color: var(--text2); }
-.risk-summary-value { font-family: 'SF Mono', Menlo, monospace; font-weight: 700; }
 .dashboard-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 
 /* Back button */
@@ -1502,67 +1835,86 @@ input[type="range"]::-webkit-slider-thumb {
 .dash-actions { gap: 5px; }
 .dash-actions .back-btn { padding: 2px 7px; font-size: 11px; gap: 3px; white-space: nowrap; flex-shrink: 0; }
 
-/* ── Modal ── */
-.modal-overlay {
-  position: fixed; top: 0; left: 0; right: 0; bottom: 0;
-  background: rgba(0,0,0,0.7); display: none; align-items: center;
-  justify-content: center; z-index: 100;
-}
+/* ── Pop-ups of this page: alerts, checkup, liquidity, chart, position details, AI news ── */
+.pm-back { display: none; position: fixed; inset: 0; z-index: 401; background: rgba(0,0,0,0.62); }
+.pm { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; box-sizing: border-box; width: 680px; max-width: 95vw; max-height: 88vh;
+  overflow: hidden; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 16px 50px rgba(0,0,0,0.6); color: var(--text); font-size: 13px; }
+.pm-h { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-height: 46px; padding: 8px 8px 8px 16px; box-sizing: border-box; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.pm-h > b { font-size: 15px; font-weight: 600; }
+.pm-h .sp { flex: 1; }
+.pm-h label, .pm-check { display: inline-flex; align-items: center; gap: 6px; color: var(--text2); font-size: 12px; cursor: pointer; }
+.pm-b { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 16px; }
+.pm-f { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--line); color: var(--text3); font-size: 12px; flex-shrink: 0; }
+.pm-sec { padding-bottom: 16px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.pm-sec:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: 0; }
+.pm-t { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.pm-t > span { color: var(--text3); font-size: 11px; font-weight: 400; }
+.pm-t > .pm-check { margin-left: auto; }
+.pm-p { margin: 6px 0 0; color: var(--text2); font-size: 12px; line-height: 1.65; }
+.pm-p b { color: var(--text); font-weight: 600; }
+.pm-wait { padding: 30px 16px; color: var(--text2); text-align: center; line-height: 1.7; }
+.pm-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.pm-line .lbl { color: var(--text2); font-size: 12px; }
+.pm .warn, .pm-b .warn { color: var(--yellow); }
+.pm-row { display: flex; align-items: center; gap: 12px; padding: 9px 4px; border-top: 1px solid var(--line); }
+.pm-row:first-child { border-top: 0; }
+.pm-row.go { cursor: pointer; }
+.pm-row.go:hover { background: var(--bg2); }
+.pm-row .m { flex: 1; min-width: 0; line-height: 1.5; }
+.pm-row .m > div { color: var(--text2); font-size: 12px; }
+.pm-row .r { text-align: right; white-space: nowrap; color: var(--text2); font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.pm-row .r b { color: var(--text); font-weight: 600; }
+.pm b.zpos, .pm .r b.zpos { color: var(--green); }
+.pm b.zneg, .pm .r b.zneg { color: var(--red); }
+.pm-figs { display: flex; flex-wrap: wrap; gap: 10px 32px; margin: 2px 0 4px; }
+.pm-figs .zfig .v { font-size: 17px; }
+.pm-figs .zfig .v.warn { color: var(--yellow); }
+.pm-table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+.pm-table th { height: 28px; padding: 0 8px; color: var(--text2); font-weight: 500; text-align: right; white-space: nowrap; }
+.pm-table td { height: 30px; padding: 0 8px; border-top: 1px solid var(--line); text-align: right; white-space: nowrap; }
+.pm-table th:first-child, .pm-table td:first-child { text-align: left; padding-left: 0; }
+.pm-table .dim { color: var(--text3); }
+#ckRecResult:not(:empty) { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+#ckSpreadHdr { width: 100%; justify-content: flex-start; padding-left: 4px; }
+.pm-toast { min-width: 260px; max-width: 360px; padding: 11px 14px; background: var(--bg2); border: 1px solid var(--border); border-left: 3px solid var(--blue); border-radius: var(--r); box-shadow: 0 6px 22px rgba(0,0,0,0.5); font-size: 12px; line-height: 1.55; }
+.pm-toast.warn { border-left-color: var(--yellow); }
+.pm-toast.bad { border-left-color: var(--red); }
+.pm-toast b { display: block; font-size: 13px; }
+#alertToasts { position: fixed; top: 60px; right: 16px; z-index: 500; display: flex; flex-direction: column; gap: 8px; }
+@media (max-width: 900px) { #alertToasts { top: 96px; } }   /* the tabs have a line of their own there */
+#ckTip { display: none; position: fixed; z-index: 600; max-width: 340px; padding: 7px 10px; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--r); box-shadow: 0 4px 14px rgba(0,0,0,0.5); color: var(--text); font-size: 12px; line-height: 1.5; pointer-events: none; }
+#missingGtcBanner { padding: 10px 16px; border-bottom: 1px solid var(--line); color: var(--text2); font-size: 12px; line-height: 1.7; flex-shrink: 0; }
+#missingGtcBanner b, #posAlertBar b { color: var(--text); font-weight: 600; }
+#missingGtcBanner .warn, #posAlertBar .warn { color: var(--yellow); }
+/* the strip under the top bar; its own style sits in the server's markup, hence the !important */
+#posAlertBar { padding: 7px 16px !important; background: var(--bg2) !important; border-bottom: 1px solid var(--line) !important; box-shadow: none !important; color: var(--text2) !important; font-size: 12px !important; font-weight: 400 !important; }
+#posAlertBar .go { float: right; }
+
+.liq-grid { width: 100%; border-collapse: separate; border-spacing: 2px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.liq-grid th { padding: 3px 8px; color: var(--text2); font-weight: 500; text-align: center; white-space: nowrap; }
+.liq-grid th span { display: block; color: var(--text3); font-size: 11px; font-weight: 400; }
+.liq-grid th:first-child, .liq-grid td:first-child { position: sticky; left: 0; z-index: 1; background: var(--bg); text-align: right; }
+.liq-grid td { min-width: 54px; height: 26px; padding: 0 6px; border-radius: 3px; text-align: center; white-space: nowrap; }
+.liq-grid td.at { color: var(--blue); font-weight: 600; }
+.liq-grid td[onclick] { cursor: pointer; }
+.liq-grid td[onclick]:hover { outline: 1px solid var(--text2); }
+.liq-good { background: rgba(30,118,54,0.75); }
+.liq-warn { background: rgba(140,100,20,0.6); }
+.liq-bad { background: rgba(168,46,42,0.6); }
+.liq-key { display: inline-block; width: 10px; height: 10px; margin: 0 5px 0 12px; border-radius: 2px; }
+.liq-key:first-child { margin-left: 0; }
+
+.modal-overlay { position: fixed; inset: 0; z-index: 401; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,0.62); }
 .modal-overlay.active { display: flex; }
-.modal {
-  background: var(--bg2); border: 1px solid var(--border);
-  border-radius: 12px; padding: 24px; min-width: 480px; max-width: 560px;
-  position: relative; max-height: 80vh; overflow-y: auto;
+.modal { position: relative; box-sizing: border-box; width: 560px; max-width: 95vw; max-height: 85vh; overflow-y: auto; padding: 16px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 16px 50px rgba(0,0,0,0.6); font-size: 13px; }
+.modal h2 { margin: 0 40px 12px 0; font-size: 15px; font-weight: 600; }
+.modal-close { position: absolute; top: 9px; right: 9px; width: 28px; height: 28px; padding: 0; background: none; border: 0; border-radius: var(--r); color: var(--text2); font-size: 20px; line-height: 1; cursor: pointer; }
+.modal-close:hover { background: var(--bg3); color: var(--text); }
+@media (max-width: 700px) {
+  .pm-row { flex-wrap: wrap; }
+  .pm-row .r { flex-basis: 100%; text-align: left; white-space: normal; }
 }
-.modal-close {
-  position: absolute; top: 12px; right: 16px; background: none;
-  border: none; color: var(--text2); font-size: 20px; cursor: pointer;
-}
-.modal-close:hover { color: var(--text); }
-.modal h2 { font-size: 18px; margin-bottom: 16px; }
-.modal-total { color: var(--green); font-size: 16px; font-weight: 700; margin-bottom: 16px; }
-.modal-total.neg { color: var(--red); }
-.modal-leg {
-  display: flex; align-items: center; gap: 10px;
-  padding: 10px 12px; border-radius: 8px; background: var(--bg);
-  margin-bottom: 8px; font-size: 13px;
-}
-.modal-leg-tag {
-  font-weight: 700; font-size: 11px; padding: 2px 8px; border-radius: 4px;
-}
-.modal-leg-tag.bto { background: rgba(63,185,80,0.2); color: var(--green); }
-.modal-leg-tag.sto { background: rgba(248,81,73,0.2); color: var(--red); }
-.modal-leg-detail { flex: 1; }
-.modal-leg-pnl { font-weight: 700; }
-.modal-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
-.modal-section h3 { font-size: 13px; color: var(--text2); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px; }
-.modal-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 13px; }
-.modal-row .label { color: var(--text2); }
-.modal-toggle { display: flex; border-radius: 6px; overflow: hidden; border: 1px solid var(--border); margin-top: 8px; }
-.modal-toggle button {
-  flex: 1; padding: 8px 16px; background: var(--bg); border: none;
-  color: var(--text2); cursor: pointer; font-size: 13px; font-weight: 600;
-}
-.modal-toggle button.active { background: var(--accent); color: #fff; }
 
-/* ── Graph tooltip ── */
-.graph-tooltip {
-  position: absolute; pointer-events: none; display: none;
-  background: rgba(22,27,34,0.95); border: 1px solid var(--border);
-  border-radius: 8px; padding: 8px 12px; font-size: 12px;
-  white-space: nowrap; z-index: 10;
-}
-.graph-tooltip .tt-price { font-weight: 700; font-size: 13px; }
-.graph-tooltip .tt-pnl { font-weight: 700; }
-.graph-tooltip .tt-pnl.pos { color: var(--green); }
-.graph-tooltip .tt-pnl.neg { color: var(--red); }
-
-/* Gear icon */
-.gear-icon {
-  cursor: pointer; opacity: 0.5; font-size: 14px; margin-left: 8px;
-  transition: opacity 0.15s;
-}
-.gear-icon:hover { opacity: 1; }
 </style>
 </head>
 <body>
@@ -1570,97 +1922,105 @@ input[type="range"]::-webkit-slider-thumb {
 
 <!-- Dashboard view (main page) -->
 <div class="dashboard" id="dashboardView">
-  <div class="dashboard-header">
-    <div class="dash-summary" id="dashSummary"></div>
-    <div class="dash-actions" style="display:flex;margin-left:auto">
-      <button class="back-btn" style="display:flex;background:#6e40c9;color:#fff;border-color:#8957e5" onclick="openPositionsAi()" id="posAiBtn" title="AI 新闻分析: 逐仓分析多空新闻催化, 判断是否需要行动">&#129302; AI</button>
-      <!-- 📡雷达 已移到 Events tab; 🩺体检 已删(出场规则经验移入 Journal Analysis);
-           Overview 暂 comment(不用); Spreads 已删(用不上); Heatmap+P/L 合并为一个循环切换按钮。 -->
-      <!-- <button class="back-btn" style="display:flex" onclick="openOverviewView()" id="overviewBtn" title="Overview" data-tip="Overview — 板块集中度 + SPY 相关">&#128200;</button> -->
-      <button class="back-btn" style="display:flex" onclick="toggleHeatmapPnl()" id="hmPlBtn" title="视图循环: 表格 → 🔥热图 → 💵P/L bars" data-tip="🔥热图 / 💵P/L bars(点击循环)">&#128293;/&#128178;</button>
-      <button class="back-btn" style="display:none" onclick="toggleDashCompact()" id="vizCompactBtn" title="Switch to a denser one-line layout — fits 20+ positions without scrolling.">&#8801; Compact</button>
-      <button class="back-btn" style="display:none" onclick="toggleDashFreeze()" id="vizFreezeBtn" title="Freeze the spread visualization to analyze without it shifting on every quote update. Auto-thaws when you navigate away.">&#10052; Freeze</button>
-      <button class="back-btn" style="display:flex" onclick="openRiskView()" id="riskBtn" title="Risk" data-tip="Risk — 压测(1σ/2σ/VaR)+ 到期阶梯/Theta + 情景网格">&#9888;</button>
-      <button class="back-btn" style="display:flex" onclick="openCheckup()" id="checkupBtn" title="Checkup" data-tip="体检 · 开单前 · 持仓止盈止损 · 流动性">&#129658;</button>
-      <button class="back-btn" style="display:flex" onclick="refreshPositions()" id="refreshBtn" title="Refresh" data-tip="刷新持仓">&#8635;</button>
-      <button class="back-btn" style="display:flex" onclick="openAlertPanel()" id="alertBtn" title="Alerts" data-tip="告警设置">&#128276;</button>
+  <div class="dash-summary dash-figs" id="dashSummary">
+    <div class="zfig" data-fig="nlv"><span class="k">账户净值</span><span class="v">-</span><span class="s"></span></div>
+    <div class="zfig" data-fig="today"><span class="k">今天盈亏</span><span class="v">-</span><span class="s"></span></div>
+    <div class="zfig" data-fig="open"><span class="k">浮动盈亏</span><span class="v">-</span><span class="s"></span></div>
+    <div class="zfig" data-fig="bp"><span class="k">已用购买力</span><span class="v">-</span><span class="s"></span></div>
+    <div class="zfig" data-fig="cash"><span class="k">现金</span><span class="v">-</span><span class="s"></span></div>
+    <div class="zfig" data-fig="tickers"><span class="k">持仓数</span><span class="v">-</span><span class="s"></span></div>
+  </div>
+  <div class="ztool dash-tools">
+    <span class="lbl" id="exitLabel">出场状态</span>
+    <div class="zseg" id="exitSeg"></div>
+    <span class="sp"></span>
+    <div class="dash-actions">
+      <div class="zseg" id="hmPlBtn">
+        <button class="on"><i class="zi s zi-list"></i>列表</button><button onclick="setPosView('heatmap')"><i class="zi s zi-grid"></i>热图</button><button onclick="setPosView('bars')"><i class="zi s zi-bars"></i>盈亏柱</button>
+      </div>
+      <button class="zb" onclick="openPositionsAi()" id="posAiBtn" title="用 AI 读每个仓位的利好和利空新闻，看要不要动"><i class="zi s zi-news"></i>新闻</button>
+      <button class="zb" onclick="openRiskView()" id="riskBtn" title="明天最差亏多少、哪天到期、大盘涨跌时会怎样"><i class="zi s zi-gauge"></i>风险</button>
+      <button class="zb" onclick="openCheckup()" id="checkupBtn" title="开仓前、持仓止盈止损、流动性三项检查"><i class="zi s zi-checklist"></i>体检</button>
+      <button class="zb" style="display:none" onclick="toggleDashCompact()" id="vizCompactBtn">Compact</button>
+      <button class="zb" style="display:none" onclick="toggleDashFreeze()" id="vizFreezeBtn">Freeze</button>
+      <button class="zb icon" onclick="refreshPositions()" id="refreshBtn" title="刷新持仓"><i class="zi zi-refresh"></i></button>
+      <button class="zb icon" onclick="openAlertPanel()" id="alertBtn" title="告警设置"><i class="zi zi-bell"></i></button>
     </div>
   </div>
-  <div id="macroEventBanner" style="display:none;background:linear-gradient(90deg,#0d1929,#132035);border-bottom:1px solid #1f3a5f;padding:8px 14px;font-size:12px;color:#b8d4f0;line-height:1.55;cursor:pointer" onclick="switchTopTab('events')"></div>
+  <div id="macroEventBanner" style="display:none" onclick="switchTopTab('events')"></div>
   <div class="dashboard-scroll">
+    <div class="dash-tablewrap">
     <table class="dashboard-table" id="dashTable">
       <thead><tr>
-        <th data-sort="name" data-label="Name" onclick="sortDash('name')" style="cursor:pointer">Name</th>
-        <th data-sort="under" data-label="Underlying" onclick="sortDash('under')" style="cursor:pointer" title="Underlying spot today (live via dxlink) + today's %">Underlying</th>
-        <th data-sort="total" data-label="Total Return" onclick="sortDash('total')" style="cursor:pointer">Total Return</th>
-        <th data-sort="today" data-label="Today's Return" onclick="sortDash('today')" style="cursor:pointer">Today's Return</th>
-        <th data-sort="be" data-label="B/E %" onclick="sortDash('be')" style="cursor:pointer">B/E %</th>
-        <th data-sort="maxprofit" data-label="Max Profit" onclick="sortDash('maxprofit')" style="cursor:pointer">Max Profit</th>
-        <th data-sort="maxloss" data-label="Max Loss" onclick="sortDash('maxloss')" style="cursor:pointer">Max Loss</th>
-        <th data-sort="cop" data-label="CoP" onclick="sortDash('cop')" style="cursor:pointer">CoP</th>
-        <th data-sort="dte" data-label="DTE" onclick="sortDash('dte')" style="cursor:pointer">DTE</th>
-        <th data-sort="progress" data-label="Progress" onclick="sortDash('progress')" style="cursor:pointer" title="盈利:已实现占 Max Profit 的 % · 亏损:已亏占 Max Loss 的 %">Progress</th>
+        <th data-sort="name" onclick="sortDash('name')"></th>
+        <th data-sort="under" onclick="sortDash('under')"></th>
+        <th data-sort="total" onclick="sortDash('total')"></th>
+        <th data-sort="today" onclick="sortDash('today')"></th>
+        <th data-sort="be" onclick="sortDash('be')"></th>
+        <th data-sort="maxprofit" onclick="sortDash('maxprofit')"></th>
+        <th data-sort="maxloss" onclick="sortDash('maxloss')"></th>
+        <th data-sort="cop" onclick="sortDash('cop')"></th>
+        <th data-sort="dte" onclick="sortDash('dte')"></th>
+        <th data-sort="progress" onclick="sortDash('progress')" title="盈利时：已赚到最大盈利的几成。亏损时：已亏掉最大亏损的几成"></th>
       </tr></thead>
       <tbody id="dashBody"></tbody>
     </table>
+    </div>
     <div id="dashViz" style="display:none"></div>
+    <div id="dashCharts" style="display:none"><div class="dash-charts">
+      <section class="dash-chart" id="pfPanel">
+        <div class="h"><b>大盘涨跌时，全部持仓赚亏多少</b><span id="pfCurveNote"></span></div>
+        <div class="plot" id="pfCurve"></div>
+      </section>
+      <section class="dash-chart" id="expPanel" data-zside="positions-expiry" data-zside-name="到期和最大亏损|Expirations and max loss" data-zside-share="0.465" data-zside-min="300" data-zside-max="1100">
+        <div class="h"><b>哪天到期，最多亏多少</b><span>点一条，打开那个仓位</span></div>
+        <div class="plot" id="expRisk"></div>
+      </section>
+    </div></div>
   </div>
 </div>
 
 <!-- Risk Analysis view (hidden by default) — 子tab: 压测 / 到期 / 情景 -->
 <div class="dashboard" id="riskView" style="display:none">
-  <style>
-    #riskView .risk-tab { background:var(--bg3);color:var(--text2);border:1px solid var(--border);border-radius:6px;padding:4px 14px;font-size:12px;cursor:pointer;font-weight:600;display:inline-flex;align-items:center;gap:5px }
-    #riskView .risk-tab.active { background:#1f6feb;color:#fff;border-color:#1f6feb }
-  </style>
-  <div class="dashboard-header">
-    <h1>&#9888; Risk Analysis</h1>
-    <div style="display:flex;gap:8px;margin-left:auto">
-      <button class="back-btn" style="display:flex" onclick="exitRiskView()">&#8592; Back</button>
-    </div>
+  <div class="zsub">
+    <button onclick="exitRiskView()"><i class="zi s zi-back"></i>返回</button>
+    <button class="risk-tab active" id="riskTabStress" onclick="setRiskTab('stress')" title="明天大涨或大跌时最差亏多少，整个账户偏哪个方向">压测</button>
+    <button class="risk-tab" id="riskTabTime" onclick="setRiskTab('time')" title="哪天到期、压着多少钱；股价不动时每天赚或亏多少">到期</button>
+    <button class="risk-tab" id="riskTabScenario" onclick="setRiskTab('scenario')" title="大盘涨跌几个点、再过几天，整个账户赚亏多少">情景</button>
+    <button class="risk-tab" id="riskTabProb" onclick="setRiskTab('prob')" title="模拟 8000 次，看全部拿到到期时赚亏的分布">盈亏概率</button>
   </div>
-  <div class="dashboard-scroll" style="padding:0 16px">
-    <div style="display:flex;gap:8px;margin:12px 0 4px">
-      <button class="risk-tab active" id="riskTabStress" onclick="setRiskTab('stress')" title="明日 1σ/2σ 最差、VaR/CVaR、组合级希腊">&#9888; 压测</button>
-      <button class="risk-tab" id="riskTabTime" onclick="setRiskTab('time')" title="到期阶梯 + Theta跑道 — 哪天到期压多少风险、横盘下时间价值每天赚/亏多少">&#128197; 到期</button>
-      <button class="risk-tab" id="riskTabScenario" onclick="setRiskTab('scenario')" title="情景网格 — SPY涨跌×时间推进 的组合盈亏热图(β加权)">&#127919; 情景</button>
-      <button class="risk-tab" id="riskTabProb" onclick="setRiskTab('prob')" title="蒙特卡洛到期盈亏分布 — 多少概率赚多少(β相关 + IV/DTE 对数正态)">&#128202; 盈亏概率</button>
-    </div>
-    <div id="riskPaneTime" style="display:none"><div id="timeBody"></div></div>
-    <div id="riskPaneScenario" style="display:none"><div id="scenarioBody"></div></div>
-    <div id="riskPaneProb" style="display:none"><div id="probBody"></div></div>
-    <div id="riskPaneStress">
-    <div id="riskSummary" class="risk-summary"></div>
-    <div id="portfolioGreeksBlock" style="margin:16px 0"></div>
-    <h3 style="margin:16px 0 8px 0;font-size:14px;color:var(--text2)">Per-Position Breakdown <span style="font-size:11px;font-weight:400">(click row to open detail, click header to sort)</span></h3>
-    <div style="overflow-x:auto">
-    <table class="dashboard-table" id="riskTable" style="min-width:1450px">
-      <thead><tr>
-        <th data-rsort="name" onclick="sortRisk('name')" style="cursor:pointer">Position</th>
-        <th data-rsort="iv" onclick="sortRisk('iv')" style="cursor:pointer">IV</th>
-        <th data-rsort="dte" onclick="sortRisk('dte')" style="cursor:pointer">DTE</th>
-        <th data-rsort="move" onclick="sortRisk('move')" title="1σ daily move in $" style="cursor:pointer">1σ Move</th>
-        <th data-rsort="worst1" onclick="sortRisk('worst1')" title="Worst P/L tomorrow at ±1σ (~68% band)" style="cursor:pointer">1σ Worst</th>
-        <th data-rsort="worst2" onclick="sortRisk('worst2')" title="Worst P/L tomorrow at ±2σ (~95% band, stress)" style="cursor:pointer">2σ Worst</th>
-        <th data-rsort="var" onclick="sortRisk('var')" title="VaR 95% 1-day" style="cursor:pointer">VaR 95%</th>
-        <th data-rsort="cvar" onclick="sortRisk('cvar')" title="CVaR 95% — expected loss in worst 5% tail" style="cursor:pointer">CVaR 95%</th>
-        <th data-rsort="maxloss" onclick="sortRisk('maxloss')" title="Max theoretical loss at expiration" style="cursor:pointer">Max Loss</th>
-        <th data-rsort="maxprofit" onclick="sortRisk('maxprofit')" title="持有到期的理论最大盈利" style="cursor:pointer">Max Profit</th>
-        <th data-rsort="captured" onclick="sortRisk('captured')" title="已吃到最大盈利的 %(浮盈 / 最大盈利)" style="cursor:pointer">已吃到</th>
-        <th data-rsort="pop" onclick="sortRisk('pop')" title="到期盈利概率(对数正态, IV/DTE 隐含)" style="cursor:pointer">盈利概率</th>
-        <th data-rsort="pmax" onclick="sortRisk('pmax')" title="到期达到最大盈利的概率" style="cursor:pointer">→满利</th>
-      </tr></thead>
-      <tbody id="riskBody"></tbody>
-    </table>
-    </div>
-    <div style="margin-top:24px;padding:12px;background:var(--bg2);border-radius:6px;font-size:11px;color:var(--text2);line-height:1.6">
-      <strong>Notes:</strong>
-      <ul style="margin:4px 0;padding-left:20px">
-        <li><strong>1σ move</strong> = S × IV × √(1/365). Assumes lognormal returns — ~68% of days stay within this band.</li>
-        <li><strong>Worst case</strong> = min(P/L at S+move, P/L at S-move). No correlation assumed between positions — all are summed as independent worst cases (conservative).</li>
-        <li><strong>VaR 95%</strong> uses 1-day horizon, 1.645σ move. <strong>CVaR</strong> is the average P/L beyond VaR (1.645σ to 3.5σ).</li>
-      </ul>
-    </div>
+  <div class="dashboard-scroll">
+    <div class="rk-pane" id="riskPaneTime" style="display:none"><div id="timeBody"></div></div>
+    <div class="rk-pane" id="riskPaneScenario" style="display:none"><div id="scenarioBody"></div></div>
+    <div class="rk-pane" id="riskPaneProb" style="display:none"><div id="probBody"></div></div>
+    <div class="rk-pane" id="riskPaneStress">
+      <div class="zempty rk-none">还没有持仓</div>
+      <div id="riskSummary" class="risk-summary"></div>
+      <div id="portfolioGreeksBlock"><div class="rk-two">
+        <div data-zside="positions-lean" data-zside-name="账户方向|Account lean" data-zside-share="0.4" data-zside-min="300" data-zside-max="900"><div id="pfLeanText"></div><div class="rk-lean" id="pfLean"></div></div>
+        <div><h3 class="rk-h" id="spyPlotTitle"></h3><div class="rk-plot dash-chart" id="spyPlot"></div></div>
+      </div></div>
+      <div class="rk-tablewrap">
+      <table class="dashboard-table rk-table" id="riskTable">
+        <thead><tr>
+          <th data-rsort="name" onclick="sortRisk('name')"></th>
+          <th data-rsort="iv" onclick="sortRisk('iv')" title="隐含波动率"></th>
+          <th data-rsort="dte" onclick="sortRisk('dte')"></th>
+          <th data-rsort="move" onclick="sortRisk('move')" title="正股一天的正常波动，大约 68% 的日子不会超过"></th>
+          <th data-rsort="worst1" onclick="sortRisk('worst1')" title="明天正股涨或跌 1σ，亏得多的那边"></th>
+          <th data-rsort="worst2" onclick="sortRisk('worst2')" title="明天正股涨或跌 2σ，亏得多的那边"></th>
+          <th data-rsort="var" onclick="sortRisk('var')" title="100 天里大约 95 天不会亏得比这更多"></th>
+          <th data-rsort="cvar" onclick="sortRisk('cvar')" title="最差的 5% 的日子里，平均亏多少"></th>
+          <th data-rsort="maxloss" onclick="sortRisk('maxloss')"></th>
+          <th data-rsort="maxprofit" onclick="sortRisk('maxprofit')"></th>
+          <th data-rsort="captured" onclick="sortRisk('captured')" title="浮动盈亏占最大盈利的百分比"></th>
+          <th data-rsort="pop" onclick="sortRisk('pop')" title="拿到到期能赚钱的概率"></th>
+          <th data-rsort="pmax" onclick="sortRisk('pmax')" title="拿到到期能赚满的概率"></th>
+        </tr></thead>
+        <tbody id="riskBody"></tbody>
+      </table>
+      </div>
+      <p class="rk-note">1σ = 股价 × IV × √(1/365)。合计是各仓位的最差数直接相加，没有算互相抵消，所以偏保守。点一行看那个仓位。</p>
     </div><!-- /riskPaneStress -->
   </div>
 </div>
@@ -1715,45 +2075,33 @@ input[type="range"]::-webkit-slider-thumb {
 
 <!-- Position Heatmap view (hidden by default) — treemap of strategies sized by max loss/profit -->
 <div class="dashboard" id="heatmapView" style="display:none;flex-direction:column">
-  <div class="dashboard-header">
-    <h1>&#128293; Position Heatmap</h1>
-    <div style="display:flex;gap:8px;align-items:center;margin-left:auto">
-      <label style="color:var(--text2);font-size:11px">Size</label>
-      <select id="phmSize" onchange="renderHeatmapView()"
-        style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 6px;font-size:11px">
-        <option value="maxloss" selected>Max Loss (capital at risk)</option>
-        <option value="maxprofit">Max Profit</option>
-      </select>
-      <label style="color:var(--text2);font-size:11px">Color</label>
-      <select id="phmColor" onchange="renderHeatmapView()"
-        style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 6px;font-size:11px">
-        <option value="stock_today" selected>Stock today %</option>
-        <option value="option_today">Option today %</option>
-        <option value="option_total">Option since entry %</option>
-        <option value="today_abs">Today P/L ($)</option>
-      </select>
-      <label style="color:var(--text2);font-size:11px">Group</label>
-      <select id="phmGroup" onchange="renderHeatmapView()"
-        style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 6px;font-size:11px">
-        <option value="sector" selected>Sector</option>
-        <option value="underlying">Underlying</option>
-        <option value="none">None</option>
-      </select>
-      <button class="back-btn" style="display:flex" onclick="exitHeatmapView();openPnlBarsView()" title="切到 P/L bars">&#128178; P/L</button>
-      <button class="back-btn" style="display:flex" onclick="exitHeatmapView()">&#8592; Back</button>
+  <div class="ztool">
+    <div class="zseg">
+      <button onclick="setPosView('table')"><i class="zi s zi-list"></i>列表</button><button class="on"><i class="zi s zi-grid"></i>热图</button><button onclick="setPosView('bars')"><i class="zi s zi-bars"></i>盈亏柱</button>
     </div>
+    <span class="sp"></span>
+    <label class="lbl" for="phmSize">方块大小</label>
+    <select class="zin" id="phmSize" onchange="renderHeatmapView()">
+      <option value="maxloss" selected>最大亏损</option>
+      <option value="maxprofit">最大盈利</option>
+    </select>
+    <label class="lbl" for="phmColor">颜色</label>
+    <select class="zin" id="phmColor" onchange="renderHeatmapView()">
+      <option value="stock_today" selected>正股今天涨跌 %</option>
+      <option value="option_today">期权今天涨跌 %</option>
+      <option value="option_total">期权开仓以来 %</option>
+      <option value="today_abs">今天盈亏 $</option>
+    </select>
+    <label class="lbl" for="phmGroup">分组</label>
+    <select class="zin" id="phmGroup" onchange="renderHeatmapView()">
+      <option value="sector" selected>板块</option>
+      <option value="underlying">标的</option>
+      <option value="none">不分组</option>
+    </select>
   </div>
-  <div id="phmCanvas" style="flex:1;min-height:0;position:relative;background:#010409;margin:0 12px 12px 12px;border-radius:6px;border:1px solid #21262d">
-    <svg id="phmSvg" style="width:100%;height:100%;display:block"></svg>
-    <div id="phmTip"
-      style="position:absolute;pointer-events:none;background:#161b22;
-             border:1px solid #30363d;border-radius:5px;padding:7px 10px;
-             font-size:11px;color:#e6edf3;line-height:1.45;display:none;
-             box-shadow:0 4px 14px rgba(0,0,0,0.5);z-index:5;
-             font-variant-numeric:tabular-nums;white-space:nowrap"></div>
-    <div id="phmEmpty" style="position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:var(--text2);font-size:13px">
-      No positions to display.
-    </div>
+  <div id="phmCanvas" class="pos-canvas">
+    <svg id="phmSvg"></svg>
+    <div id="phmEmpty" class="zempty" style="display:none">还没有持仓</div>
   </div>
 </div>
 
@@ -1761,239 +2109,200 @@ input[type="range"]::-webkit-slider-thumb {
      profit above the zero axis (green), loss below (red), sorted high→low.
      Click a bar → that strategy's detail (same enterDetail() as the heatmap). -->
 <div class="dashboard" id="pnlBarsView" style="display:none;flex-direction:column">
-  <div class="dashboard-header">
-    <h1>&#128178; P/L Bars</h1>
-    <div style="display:flex;gap:8px;align-items:center;margin-left:auto">
-      <label style="color:var(--text2);font-size:11px">Metric</label>
-      <select id="pbMetric" onchange="renderPnlBarsView()"
-        style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 6px;font-size:11px">
-        <option value="option_total" selected>Total Return %</option>
-        <option value="option_total_abs">Total Return $</option>
-        <option value="option_today">Today %</option>
-        <option value="today_abs">Today $</option>
-        <option value="stock_today">Today Equity %</option>
-      </select>
-      <button class="back-btn" style="display:flex" onclick="exitPnlBarsView();openHeatmapView()" title="切到热图">&#128293; 热图</button>
-      <button class="back-btn" style="display:flex" onclick="exitPnlBarsView()">&#8592; Back</button>
+  <div class="ztool">
+    <div class="zseg">
+      <button onclick="setPosView('table')"><i class="zi s zi-list"></i>列表</button><button onclick="setPosView('heatmap')"><i class="zi s zi-grid"></i>热图</button><button class="on"><i class="zi s zi-bars"></i>盈亏柱</button>
     </div>
+    <span class="sp"></span>
+    <label class="lbl" for="pbMetric">看哪个数</label>
+    <select class="zin" id="pbMetric" onchange="renderPnlBarsView()">
+      <option value="option_total" selected>开仓以来 %</option>
+      <option value="option_total_abs">开仓以来 $</option>
+      <option value="option_today">今天 %</option>
+      <option value="today_abs">今天盈亏 $</option>
+      <option value="stock_today">正股今天涨跌 %</option>
+    </select>
   </div>
-  <div id="pbCanvas" style="flex:1;min-height:0;position:relative;background:#010409;margin:0 12px 12px 12px;border-radius:6px;border:1px solid #21262d">
-    <svg id="pbSvg" style="width:100%;height:100%;display:block"></svg>
-    <div id="pbTip"
-      style="position:absolute;pointer-events:none;background:#161b22;
-             border:1px solid #30363d;border-radius:5px;padding:7px 10px;
-             font-size:11px;color:#e6edf3;line-height:1.45;display:none;
-             box-shadow:0 4px 14px rgba(0,0,0,0.5);z-index:5;
-             font-variant-numeric:tabular-nums;white-space:nowrap"></div>
-    <div id="pbEmpty" style="position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:var(--text2);font-size:13px">
-      No positions to display.
-    </div>
+  <div id="pbCanvas" class="pos-canvas">
+    <svg id="pbSvg"></svg>
+    <div id="pbEmpty" class="zempty" style="display:none"></div>
   </div>
 </div>
 
 <!-- Detail view (hidden by default) -->
-<div class="layout" id="detailView" style="display:none">
-  <!-- Sidebar -->
-  <div class="sidebar" id="sidebar">
-    <div class="sidebar-title" style="display:flex;align-items:center;gap:8px">
-      <button class="back-btn" id="backBtn" style="display:flex" onclick="exitDetail()">&#8592; Back</button>
-    </div>
-    <div class="sidebar-title">Strategies</div>
-  </div>
-  <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()">&#9664;</button>
+<div id="detailView" style="display:none"><div class="layout">   <!-- a row with side panels cannot hide itself: the box around it does -->
+  <!-- Sidebar: filled by renderSidebar -->
+  <div class="sidebar" id="sidebar" data-zside="positions-list" data-zside-name="持仓|Positions" data-zside-w="240" data-zside-min="180" data-zside-max="420"></div>
 
   <!-- Main content -->
   <div class="main">
+    <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()" title="收起或展开左边的列表"><i class="zi s zi-left"></i></button>
     <!-- Credit-spread direction-mistake banner -->
     <div id="creditSpreadBanner" style="display:none"></div>
-    <!-- Legs detail -->
-    <div class="legs-detail" id="legsDetail"></div>
+    <div class="dt-top">
+      <div id="detailTitle"></div>
+      <div class="dt-links" id="detailLinks"></div>
+    </div>
+    <div class="dt-quote">
+      <div class="dt-price" id="livePrice"></div>
+      <div class="dt-pl" id="detailPnl"></div>
+      <!-- Legs detail -->
+    </div>
 
-    <!-- Summary bar -->
+    <!-- Strike ruler: a tag per leg, and what a click on one opens -->
+    <div class="dt-ruler">
+      <div class="legs-detail" id="legsDetail"></div>
+      <div class="leg-pop" id="legPop"></div>
+    </div>
+
+    <!-- Summary bar: five figures -->
     <div class="summary-bar" id="summaryBar"></div>
 
-    <!-- View tabs -->
-    <div class="tab-bar" id="viewTabs">
-      <div class="tab active" data-view="table">Table</div>
-      <div class="tab" data-view="graph">Graph</div>
-    </div>
-
-    <!-- Value mode tabs -->
-    <div class="value-tabs" id="valueTabs">
-      <div class="vtab active" data-mode="pnl">Profit / Loss $</div>
-      <div class="vtab" data-mode="pnlpct">Profit / Loss %</div>
-      <div class="vtab" data-mode="value">Contract Value</div>
-      <div class="vtab" data-mode="maxrisk">% of Max Risk</div>
-    </div>
-
-    <!-- Content -->
+    <!-- The table and the graph: side by side from 960 px on, else one of them (viewTabs) -->
     <div class="content" id="content">
-      <div class="pl-table-wrap" id="tableView">
-        <table class="pl-table" id="plTable"></table>
+      <div id="tableView">
+        <table class="zheat" id="plTable" data-no-i18n></table>
       </div>
-      <div class="graph-container" id="graphView" style="display:none">
-        <div style="position:relative;width:100%;height:100%">
-          <canvas id="plChart" style="width:100%;height:100%"></canvas>
-          <canvas id="plChartOverlay" style="position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none"></canvas>
+      <div id="graphView" style="display:none" data-zside="positions-graph" data-zside-name="盈亏曲线|P/L curve" data-zside-share="0.34" data-zside-min="280" data-zside-max="1100" data-zside-from="960">
+        <div class="plot">
+          <canvas id="plChart"></canvas>
+          <canvas id="plChartOverlay"></canvas>
         </div>
       </div>
     </div>
 
-    <!-- Controls bar -->
-    <div class="controls-bar" id="controlsBar">
-      <div class="control-group">
-        <span class="control-label">RANGE:</span>
-        <span class="control-value" id="rangeVal">±10%</span>
-        <input type="range" id="rangeSlider" min="2" max="50" value="10" step="1">
-        <span id="expectedMoveLabel" style="font-size:11px;color:var(--text2);margin-left:4px"></span>
+    <div class="dt-sliders" id="controlsBar">
+      <div>
+        <div class="head"><span>股价范围</span><b id="rangeVal">±10%</b><span class="note" id="expectedMoveLabel"></span></div>
+        <input type="range" class="zrange" id="rangeSlider" min="2" max="50" value="10" step="1">
       </div>
-      <div class="control-group">
-        <span class="control-label">PRICE:</span>
-        <input type="number" id="priceInput" style="width:70px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:12px" placeholder="Center" onkeydown="if(event.key==='Enter')goToPrice()">
-        <button onclick="goToPrice()" style="background:var(--accent);color:#fff;border:none;border-radius:4px;padding:3px 8px;font-size:11px;cursor:pointer">Go</button>
-        <button id="priceClearBtn" onclick="clearPrice()" style="background:var(--bg3);color:var(--text2);border:1px solid var(--border);border-radius:4px;padding:2px 8px;font-size:10px;cursor:pointer;display:none">Clear</button>
+      <div>
+        <div class="head"><span>隐含波动率</span><b id="ivVal">27%</b><button class="zb quiet" id="ivResetBtn" onclick="resetIV()" style="display:none">还原</button></div>
+        <input type="range" class="zrange" id="ivSlider" min="5" max="150" value="27" step="1">
+        <div class="marks" id="ivMarks" data-no-i18n></div>
       </div>
-      <div class="control-group">
-        <span class="control-label">IMPLIED VOLATILITY:</span>
-        <span class="control-value" id="ivVal">27%</span>
-        <input type="range" id="ivSlider" min="5" max="150" value="27" step="1">
-        <button id="ivResetBtn" onclick="resetIV()" style="background:var(--bg3);color:var(--text2);border:1px solid var(--border);border-radius:4px;padding:2px 8px;font-size:10px;cursor:pointer;display:none">Reset</button>
+      <div id="dateSliderWrap">
+        <div class="head"><span>日期</span><b id="dateVal"></b><span class="note" id="dateNote"></span></div>
+        <input type="range" class="zrange" id="dateSlider" min="0" max="100" value="0">
       </div>
     </div>
 
-    <!-- Date slider (for graph) -->
-    <div class="date-slider-wrap" id="dateSliderWrap" style="display:none">
-      <span class="control-label">DATE:</span>
-      <span class="control-value" id="dateVal"></span>
-      <input type="range" id="dateSlider" min="0" max="100" value="0">
+    <div class="dt-foot">
+      <div class="zseg" id="viewTabs">
+        <button class="active" data-view="table"><i class="zi s zi-table"></i>表格</button>
+        <button data-view="graph"><i class="zi s zi-line"></i>盈亏曲线</button>
+      </div>
+      <div class="zseg wide" id="valueTabs">
+        <button class="active" data-mode="pnl">盈亏 $</button>
+        <button data-mode="pnlpct">盈亏 %</button>
+        <button data-mode="value">仓位现值</button>
+        <button data-mode="maxrisk">占最大风险 %</button>
+      </div>
+      <div class="add"><input type="number" class="zin" id="priceInput" placeholder="加一行股价" onkeydown="if(event.key==='Enter')goToPrice()"><button class="zb" onclick="goToPrice()">加上</button><button class="zb quiet" id="priceClearBtn" onclick="clearPrice()" style="display:none">清除</button></div>
+      <!-- Greeks of the whole position -->
+      <div id="greeksBar"></div>
     </div>
-
-    <!-- Greeks bar -->
-    <div class="greeks-bar" id="greeksBar"></div>
   </div>
-</div>
+</div></div>
 
 <!-- Ticker news drawer disabled — code preserved in case it's needed later.
 <div id="tickerNewsDrawer" style="display:none;position:fixed;bottom:40px;right:12px;width:380px;z-index:300">
-  <div id="newsToggleBtn" onclick="toggleNewsDrawer()" style="display:flex;align-items:center;gap:6px;padding:6px 12px;background:rgba(22,27,34,0.92);border:1px solid #30363d;border-radius:8px;cursor:pointer;width:fit-content;margin-left:auto;margin-bottom:4px;backdrop-filter:blur(8px)">
-    <span id="newsDrawerTitle" style="font-size:12px;font-weight:600;color:#e6edf3">News</span>
-    <span id="newsDrawerToggle" style="color:#8b949e;font-size:14px">&#9650;</span>
+  <div id="newsToggleBtn" onclick="toggleNewsDrawer()" style="display:flex;align-items:center;gap:6px;padding:6px 12px;background:rgba(15,18,48,0.92);border:1px solid #343a63;border-radius:8px;cursor:pointer;width:fit-content;margin-left:auto;margin-bottom:4px;backdrop-filter:blur(8px)">
+    <span id="newsDrawerTitle" style="font-size:12px;font-weight:600;color:#f2f4fa">News</span>
+    <span id="newsDrawerToggle" style="color:#a6acc4;font-size:14px">&#9650;</span>
   </div>
-  <div id="newsPanel" style="display:none;background:rgba(13,17,23,0.88);border:1px solid #30363d;border-radius:10px;backdrop-filter:blur(12px);overflow:hidden;box-shadow:0 8px 32px rgba(0,0,0,0.5)">
+  <div id="newsPanel" style="display:none;background:rgba(8,10,30,0.88);border:1px solid #343a63;border-radius:10px;backdrop-filter:blur(12px);overflow:hidden;box-shadow:0 8px 32px rgba(0,0,0,0.5)">
     <div id="tickerNews" style="overflow-y:auto;max-height:350px;padding:6px 10px"></div>
   </div>
 </div>
 -->
 
 <!-- Alert Config Panel -->
-<div id="alertOverlay" onclick="closeAlertPanel()" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:400;backdrop-filter:blur(4px)">
-  <div onclick="event.stopPropagation()" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:680px;max-width:90vw;max-height:80vh;background:#0d1117;border:1px solid #30363d;border-radius:12px;overflow:hidden;box-shadow:0 16px 64px rgba(0,0,0,0.6);display:flex;flex-direction:column">
-    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 20px;background:#161b22;border-bottom:1px solid #30363d">
-      <span style="font-size:16px;font-weight:600;color:#e6edf3">&#128276; Alert Settings</span>
-      <div style="display:flex;gap:12px;align-items:center">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#8b949e">
-          <input type="checkbox" id="alertEnabled" onchange="saveAlertConfig()" checked> Alerts Enabled
-        </label>
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#8b949e" title="提醒时是否出声(独立于总开关)">
-          <input type="checkbox" id="alertSound" onchange="saveAlertConfig()"> &#128266; 声音
-        </label>
-        <button onclick="closeAlertPanel()" style="background:none;border:none;color:#8b949e;font-size:22px;cursor:pointer">&times;</button>
-      </div>
+<div id="alertOverlay" class="pm-back" onclick="closeAlertPanel()">
+  <div class="pm" onclick="event.stopPropagation()">
+    <div class="pm-h">
+      <b>告警设置</b><span class="sp"></span>
+      <label><input type="checkbox" id="alertEnabled" onchange="saveAlertConfig()" checked>打开告警</label>
+      <label><input type="checkbox" id="alertSound" onchange="saveAlertConfig()">提示音</label>
+      <button class="zb icon quiet" onclick="closeAlertPanel()" title="关闭"><i class="zi zi-close"></i></button>
     </div>
-    <div style="padding:16px 20px;overflow-y:auto;flex:1">
-      <!-- 止盈 = 下面的 regime 退出止盈警戒(唯一止盈源);不设成本止损(借方价差不止损) -->
-      <!-- Exit / take-profit guard — server-side native push even when PWA closed -->
-      <div style="margin-bottom:20px;padding:12px 14px;background:rgba(248,81,73,0.06);border:1px solid rgba(248,81,73,0.35);border-radius:8px">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
-          <span style="font-size:13px;font-weight:700;color:#f85149">&#128680; 退出止盈警戒 <span style="font-weight:400;color:#8b949e;font-size:11px">— 后台推送，PWA 关着也提醒</span></span>
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#8b949e">
-            <input type="checkbox" id="alertExitEnabled" onchange="saveAlertConfig()" checked> 启用
-          </label>
+    <div class="pm-b">
+      <!-- 止盈 = regime 退出止盈警戒(唯一止盈源);不设成本止损(借方价差不止损) -->
+      <div class="pm-sec">
+        <div class="pm-t">到止盈线时提醒<span>网页关着也会推送，只在交易日</span>
+          <label class="pm-check"><input type="checkbox" id="alertExitEnabled" onchange="saveAlertConfig()" checked>开着</label></div>
+        <div class="pm-line">
+          <span class="lbl">牛市（SPY 在 200 日均线上）赚到最大盈利的</span><input type="number" class="zin" id="alertExitBullPct" value="70" min="40" max="100" step="5" style="width:64px" onchange="saveAlertConfig()"><span class="lbl">%</span>
         </div>
-        <div style="display:flex;gap:16px;align-items:flex-end">
-          <div style="flex:1">
-            <label style="font-size:11px;color:#8b949e;text-transform:uppercase">牛市(SPY&gt;200SMA)吃到 &ge; %</label>
-            <input type="number" id="alertExitBullPct" value="70" min="40" max="100" step="5" onchange="saveAlertConfig()"
-              style="width:100%;margin-top:4px;background:#0d1117;color:#3fb950;border:1px solid #30363d;border-radius:6px;padding:6px 8px;font-size:14px;text-align:right;box-sizing:border-box">
-          </div>
-          <div style="flex:1">
-            <label style="font-size:11px;color:#8b949e;text-transform:uppercase">震荡/弱(&le;200SMA)吃到 &ge; %</label>
-            <input type="number" id="alertExitChopPct" value="50" min="30" max="100" step="5" onchange="saveAlertConfig()"
-              style="width:100%;margin-top:4px;background:#0d1117;color:#d29922;border:1px solid #30363d;border-radius:6px;padding:6px 8px;font-size:14px;text-align:right;box-sizing:border-box">
-          </div>
+        <div class="pm-line">
+          <span class="lbl">震荡或偏弱（在 200 日均线下）赚到最大盈利的</span><input type="number" class="zin" id="alertExitChopPct" value="50" min="30" max="100" step="5" style="width:64px" onchange="saveAlertConfig()"><span class="lbl">%</span>
         </div>
-        <div style="display:flex;align-items:center;gap:14px;margin-top:10px;font-size:11px;color:#c9d1d9">
-          <span style="color:#8b949e">提醒频率:</span>
-          <label style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="radio" name="alertExitFreq" value="daily" onchange="saveAlertConfig()" checked> 每标的每天一次</label>
-          <label style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="radio" name="alertExitFreq" value="always" onchange="saveAlertConfig()"> 每次达成都提醒<span style="color:#8b949e">(最快 1 分钟一次)</span></label>
+        <div class="pm-line">
+          <label class="pm-check"><input type="radio" name="alertExitFreq" value="daily" onchange="saveAlertConfig()" checked>每只股票每天一次</label>
+          <label class="pm-check"><input type="radio" name="alertExitFreq" value="always" onchange="saveAlertConfig()">每次到线都提醒，最快 1 分钟一次</label>
         </div>
-        <div id="alertRegimeNow" style="font-size:10px;color:#8b949e;margin-top:8px"><b>这是唯一的止盈源</b>(不设成本止损)。<b>regime 自适应 · 两档</b>(真实期权链回测 §9)— 上面是<b>软止盈</b>(建议落袋);<b>强制</b>=软+10%(牛 80 / 震荡 60)。牛市=SPY&gt;200SMA;<b>VIX&ge;22</b> 或跌破 200SMA &rarr; 按震荡(波动大、利润跑得快 &rarr; 早止盈)。<b>剩余 DTE&lt;20</b> &rarr; 提前到软档就强制。100% 死等每段都最差,借方价差不止损。仅交易日。</div>
+        <p class="pm-p" id="alertRegimeNow">超过这条线 10 个点就是强制止盈。VIX 到 22 也按震荡算。剩余不到 20 天时，到线就是强制止盈。这里没有止损提醒，因为借方价差的亏损本来就有上限。</p>
       </div>
       <!-- Credit-spread direction-mistake guard — native push even when PWA closed -->
-      <div style="margin-bottom:20px;padding:12px 14px;background:rgba(255,159,10,0.07);border:1px solid rgba(255,159,10,0.40);border-radius:8px">
-        <div style="display:flex;align-items:center;justify-content:space-between">
-          <span style="font-size:13px;font-weight:700;color:#ff9f0a">&#9888;&#65039; Credit Spread 开反提醒 <span style="font-weight:400;color:#8b949e;font-size:11px">— 新开的 2 腿垂直价差若是净 credit 立即推送</span></span>
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#8b949e">
-            <input type="checkbox" id="alertCreditEnabled" onchange="saveAlertConfig()" checked> 启用
-          </label>
-        </div>
-        <div style="font-size:10px;color:#8b949e;margin-top:8px">你常把想开的 debit spread 开成了 credit spread（方向反了）。开单后若检测到新的净-credit 垂直价差，立刻推送哪个 ticker，让你重新检查。每个价差只提醒一次。</div>
+      <div class="pm-sec">
+        <div class="pm-t">价差开反时提醒<span>每个价差只提醒一次</span>
+          <label class="pm-check"><input type="checkbox" id="alertCreditEnabled" onchange="saveAlertConfig()" checked>开着</label></div>
+        <p class="pm-p">本来想付钱买价差，结果开成了收钱的价差，方向就反了。新开的两腿价差如果是收钱的，会马上推送，让你检查一遍。</p>
       </div>
     </div>
-    <div style="padding:10px 20px;background:#161b22;border-top:1px solid #30363d;display:flex;justify-content:space-between;align-items:center">
-      <span id="alertPermStatus" style="font-size:11px;color:#8b949e"></span>
-      <button onclick="requestNotifyPermission()" style="background:#1f6feb;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px">Enable Notifications</button>
+    <div class="pm-f">
+      <span id="alertPermStatus"></span>
+      <button class="zb" onclick="requestNotifyPermission()">允许浏览器通知</button>
     </div>
   </div>
 </div>
 
 <!-- Alert toast container -->
-<div id="alertToasts" style="position:fixed;top:60px;right:16px;z-index:500;display:flex;flex-direction:column;gap:8px"></div>
+<div id="alertToasts"></div>
 
 <!-- 秒出 tooltip(替代原生 title 的 ~1s 延迟)-->
-<div id="ckTip" style="display:none;position:fixed;z-index:600;max-width:340px;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:6px 9px;font-size:11px;color:#e6edf3;box-shadow:0 4px 16px rgba(0,0,0,.5);pointer-events:none;line-height:1.45"></div>
+<div id="ckTip"></div>
 
 <!-- 交易体检 modal(开单前预警 + 持仓止盈止损) -->
-<div id="checkupOverlay" onclick="closeCheckup()" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:401;backdrop-filter:blur(5px)">
-  <div onclick="event.stopPropagation()" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:920px;max-width:95vw;max-height:90vh;background:#0d1117;border:1px solid #30363d;border-radius:14px;overflow:hidden;box-shadow:0 16px 64px rgba(0,0,0,.6);display:flex;flex-direction:column">
-    <div style="display:flex;align-items:center;gap:16px;padding:12px 18px;background:#161b22;border-bottom:1px solid #30363d">
-      <span style="font-size:16px;font-weight:700;color:#e6edf3">&#129658; 交易体检</span>
-      <div style="display:flex;gap:6px">
-        <button id="ckTabPre" onclick="switchCheckupTab('pre')" style="background:#1f6feb;color:#fff;border:1px solid #1f6feb;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer">开单前</button>
-        <button id="ckTabPos" onclick="switchCheckupTab('pos')" style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer">持仓止盈止损</button>
+<div id="checkupOverlay" class="pm-back" onclick="closeCheckup()">
+  <div class="pm" style="width:920px" onclick="event.stopPropagation()">
+    <div class="pm-h">
+      <b>体检</b>
+      <div class="zseg">
+        <button id="ckTabPre" class="on" onclick="switchCheckupTab('pre')">开仓前</button>
+        <button id="ckTabPos" onclick="switchCheckupTab('pos')">持仓止盈止损</button>
       </div>
-      <button onclick="closeCheckup()" style="margin-left:auto;background:none;border:none;color:#8b949e;font-size:24px;cursor:pointer;line-height:1">&times;</button>
+      <span class="sp"></span>
+      <button class="zb icon quiet" onclick="closeCheckup()" title="关闭"><i class="zi zi-close"></i></button>
     </div>
-    <!-- ⚠ 未挂止盈 GTC 提醒(读 /api/missing_gtc,由 loadMissingGtc 填充) -->
-    <div id="missingGtcBanner" style="display:none;background:#3d2411;border-bottom:1px solid #58421e;padding:9px 18px;font-size:12px;color:#f0b429;line-height:1.5"></div>
-    <div style="overflow-y:auto;flex:1;padding:16px 18px">
+    <!-- 未挂止盈 GTC 提醒(读 /api/missing_gtc,由 loadMissingGtc 填充) -->
+    <div id="missingGtcBanner" style="display:none"></div>
+    <div class="pm-b">
       <div id="ckPre">
-        <div id="ckCommon" style="margin-bottom:12px"></div>
-        <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
-          <input id="ckTickers" placeholder="想买什么? 例: AAPL MSFT   或   MAG7" onkeydown="if(event.key==='Enter')runCheckup()" style="flex:1;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:9px 12px;font-size:14px">
-          <button onclick="runCheckup()" style="background:#1f6feb;color:#fff;border:none;border-radius:8px;padding:9px 22px;font-size:14px;font-weight:600;cursor:pointer">体检</button>
-          <button onclick="openLiquidity()" title="期权流动性扫描:逐行权价 bid/ask/OI 网格 + 同一价差跨周对比,看这票/这个行权价/这周能不能按 mid 成交" style="background:#21262d;color:#58a6ff;border:1px solid #30363d;border-radius:8px;padding:9px 16px;font-size:14px;font-weight:600;cursor:pointer">&#127754; 流动性</button>
+        <div class="pm-line">
+          <input class="zin" id="ckTickers" placeholder="想买什么，比如 AAPL MSFT，或者 MAG7" onkeydown="if(event.key==='Enter')runCheckup()" style="flex:1;min-width:200px">
+          <button class="zb primary" onclick="runCheckup()">开始体检</button>
+          <button class="zb" onclick="openLiquidity()" title="看每个行权价和到期日的买卖价差，哪里容易成交">流动性</button>
         </div>
-        <div style="border:1px solid #30363d;border-radius:8px;margin-bottom:12px;overflow:hidden">
-          <div onclick="toggleCkSpread()" id="ckSpreadHdr" style="cursor:pointer;padding:8px 12px;background:#161b22;color:#8b949e;font-size:12px">&#9656; 我要开的价差(选填,填了才做价格体检 + 方向/OTM/赔率检查)</div>
-          <div id="ckSpreadBody" style="display:none;padding:12px;background:#0d1117">
-            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px">
-              <input id="ckSpreadTicker" placeholder="Ticker" style="width:90px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 8px">
-              <button onclick="ckLoadChain()" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer">拉期权链</button>
-              <select id="ckType" onchange="ckLoadStrikes()" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 8px"><option value="C">Call 看涨价差</option><option value="P">Put 看跌价差</option></select>
-              <select id="ckExp" onchange="ckLoadStrikes()" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 8px"></select>
-            </div>
-            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;margin-top:8px">
-              <span style="color:#8b949e">买</span><select id="ckLong" style="background:#0d1117;color:#3fb950;border:1px solid #30363d;border-radius:6px;padding:6px 8px;max-width:220px"></select>
-              <span style="color:#8b949e">卖</span><select id="ckShort" style="background:#0d1117;color:#f85149;border:1px solid #30363d;border-radius:6px;padding:6px 8px;max-width:220px"></select>
-              <span style="color:#8b949e">张数</span><input id="ckQty" type="number" value="1" min="1" style="width:56px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 8px">
-              <span style="color:#8b949e">打算付 $</span><input id="ckNet" type="number" step="0.01" placeholder="留空=中间价" style="width:120px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 8px">
-            </div>
-            <div id="ckSpot" style="color:#8b949e;font-size:11px;margin-top:6px"></div>
+        <button class="zb quiet" onclick="toggleCkSpread()" id="ckSpreadHdr"><i class="zi s zi-right"></i>填上要开的价差，才能检查价格（选填）</button>
+        <div id="ckSpreadBody" style="display:none;padding:10px 0 2px">
+          <div class="pm-line">
+            <input class="zin" id="ckSpreadTicker" placeholder="股票代码" style="width:96px">
+            <button class="zb" onclick="ckLoadChain()">读期权链</button>
+            <select class="zin" id="ckType" onchange="ckLoadStrikes()"><option value="C">Call 看涨价差</option><option value="P">Put 看跌价差</option></select>
+            <select class="zin" id="ckExp" onchange="ckLoadStrikes()"></select>
           </div>
+          <div class="pm-line">
+            <span class="lbl">买入行权价</span><select class="zin" id="ckLong" style="max-width:200px"></select>
+            <span class="lbl">卖出行权价</span><select class="zin" id="ckShort" style="max-width:200px"></select>
+            <span class="lbl">张数</span><input class="zin" id="ckQty" type="number" value="1" min="1" style="width:56px">
+            <span class="lbl">打算付 $</span><input class="zin" id="ckNet" type="number" step="0.01" placeholder="不填按中间价" style="width:120px">
+          </div>
+          <div id="ckSpot" class="pm-p"></div>
         </div>
-        <div id="ckRecResult"></div>
+        <div id="ckRecResult" style="margin-top:12px"></div>
         <div id="ckPreResult"></div>
+        <div id="ckCommon" style="margin-top:12px"></div>
       </div>
       <div id="ckPos" style="display:none"><div id="ckPosResult"></div></div>
     </div>
@@ -2001,36 +2310,97 @@ input[type="range"]::-webkit-slider-thumb {
 </div>
 
 <!-- 流动性体检(全屏:逐行权价 bid/ask/OI 网格 + 同一价差跨周对比) -->
-<div id="liquidityOverlay" onclick="closeLiquidity()" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:402;backdrop-filter:blur(6px)">
-  <div onclick="event.stopPropagation()" style="position:absolute;inset:3vh 2vw;background:#0d1117;border:1px solid #30363d;border-radius:14px;overflow:hidden;box-shadow:0 16px 64px rgba(0,0,0,.6);display:flex;flex-direction:column">
-    <div style="display:flex;align-items:center;gap:10px;padding:11px 16px;background:#161b22;border-bottom:1px solid #30363d;flex-wrap:wrap">
-      <span style="font-size:15px;font-weight:700;color:#e6edf3;white-space:nowrap">&#127754; 流动性体检</span>
-      <input id="liqTicker" placeholder="Ticker" onkeydown="if(event.key==='Enter')loadLiquidity()" style="width:110px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:7px 10px;font-size:14px;text-transform:uppercase">
-      <button onclick="loadLiquidity()" style="background:#1f6feb;color:#fff;border:none;border-radius:8px;padding:7px 16px;font-size:13px;font-weight:600;cursor:pointer">扫描</button>
-      <span id="liqSpot" style="color:#8b949e;font-size:13px;white-space:nowrap"></span>
-      <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
-        <button id="liqSideCall" onclick="liqSwitchSide('call')" style="background:#1f6feb;color:#fff;border:1px solid #1f6feb;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer">Calls</button>
-        <button id="liqSidePut" onclick="liqSwitchSide('put')" style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer">Puts</button>
-        <button onclick="closeLiquidity()" style="background:none;border:none;color:#8b949e;font-size:24px;cursor:pointer;line-height:1;padding:0 2px">&times;</button>
-      </span>
+<div id="liquidityOverlay" class="pm-back" style="z-index:402" onclick="closeLiquidity()">
+  <div class="pm" style="width:1180px;height:88vh" onclick="event.stopPropagation()">
+    <div class="pm-h">
+      <b>流动性</b>
+      <input class="zin" id="liqTicker" placeholder="股票代码" onkeydown="if(event.key==='Enter')loadLiquidity()" style="width:100px;text-transform:uppercase">
+      <button class="zb primary" onclick="loadLiquidity()">扫描</button>
+      <div class="zseg">
+        <button id="liqSideCall" class="on" onclick="liqSwitchSide('call')">Call</button>
+        <button id="liqSidePut" onclick="liqSwitchSide('put')">Put</button>
+      </div>
+      <span id="liqSpot" class="lbl" style="color:var(--text2);font-size:12px"></span>
+      <span class="sp"></span>
+      <button class="zb icon quiet" onclick="closeLiquidity()" title="关闭"><i class="zi zi-close"></i></button>
     </div>
-    <div id="liqBody" style="overflow:auto;flex:1;padding:14px 16px"></div>
+    <div id="liqBody" class="pm-b"></div>
   </div>
 </div>
 
 <!-- 风险雷达(独立 modal,不在体检里) -->
-<div id="riskRadarOverlay" onclick="closeRiskRadar()" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:401;backdrop-filter:blur(5px)">
-  <div onclick="event.stopPropagation()" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:920px;max-width:95vw;max-height:90vh;background:#0d1117;border:1px solid #30363d;border-radius:14px;overflow:hidden;box-shadow:0 16px 64px rgba(0,0,0,.6);display:flex;flex-direction:column">
-    <div style="display:flex;align-items:center;gap:14px;padding:12px 18px;background:#161b22;border-bottom:1px solid #30363d">
-      <span style="font-size:16px;font-weight:700;color:#e6edf3">&#128225; 风险雷达</span>
-      <span style="color:#6e7681;font-size:11px">今日新闻风险 + 未来30天事件密度 · research/drop_events 实证</span>
-      <button onclick="closeRiskRadar()" style="margin-left:auto;background:none;border:none;color:#8b949e;font-size:24px;cursor:pointer;line-height:1">&times;</button>
+<style>
+#riskRadarOverlay { position:fixed; inset:0; z-index:401; background:rgba(0,0,0,0.6); }
+/* hung from the top: switching the tabs changes the height, not the place */
+.rr-box { position:absolute; top:2%; left:50%; transform:translateX(-50%); width:1080px; max-width:95vw; max-height:96%; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--bg); border:1px solid var(--border); border-radius:8px; box-shadow:0 16px 48px rgba(0,0,0,0.6); font-size:13px; line-height:1.5; color:var(--text); }
+.rr-head { display:flex; align-items:center; gap:14px; padding:10px 14px 10px 18px; border-bottom:1px solid var(--line); flex-shrink:0; }
+.rr-head h2 { margin:0; display:flex; align-items:center; gap:8px; font-size:15px; font-weight:600; white-space:nowrap; }
+.rr-head .note { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text3); font-size:11px; }
+.rr-body { flex:1; min-height:0; overflow-y:auto; }
+.rr-msg { padding:60px 20px; text-align:center; color:var(--text2); }
+.rr-msg.err, .rr-warn { color:var(--yellow); }
+.rr-high, .zfig .v.rr-high { color:var(--red); } .zfig .v.rr-warn { color:var(--yellow); }
+.rr-two { display:grid; grid-template-columns:1fr 1fr; border-bottom:1px solid var(--line); }
+.rr-two > * { padding:14px 18px; min-width:0; }
+.rr-two > * + * { border-left:1px solid var(--line); }
+.rr-two.wide > * { padding:0; border-left:0; }       /* its right column is a side panel (data-zside) with a divider of its own */
+.rr-g .k { color:var(--text2); font-size:12px; }
+.rr-g .v { display:flex; align-items:baseline; gap:8px; margin-top:2px; font-variant-numeric:tabular-nums; }
+.rr-g .v b { font-size:30px; font-weight:600; line-height:1.15; }
+.rr-g .v span { color:var(--text3); font-size:12px; }
+.rr-g .v em { font-style:normal; font-weight:600; }
+/* the scale: marks at 30 (elevated) and 60 (high) */
+.rr-bar { position:relative; height:4px; margin:8px 0; background:var(--bg3); border-radius:2px; }
+.rr-bar i { position:absolute; inset:0 auto 0 0; background:currentColor; border-radius:2px; }
+.rr-bar::before, .rr-bar::after { content:""; position:absolute; top:-3px; bottom:-3px; left:30%; width:1px; background:var(--text3); }
+.rr-bar::after { left:60%; }
+.rr-g .s { color:var(--text2); font-size:12px; }
+.rr-sec { padding:14px 18px; border-bottom:1px solid var(--line); }
+.rr-sec:last-child { border-bottom:0; }
+.rr-sec h3, .rr-h { margin:0 0 6px; font-size:13px; font-weight:600; color:var(--text); }
+.rr-h { padding:14px 18px 0; }
+.rr-dim { color:var(--text2); } .rr-note { color:var(--text3); font-size:11px; }
+.rr-sec p { margin:0 0 8px; color:var(--text2); font-size:12px; line-height:1.6; }
+.rr-sec p b { color:var(--text); font-weight:600; }
+.rr-t { width:100%; border-collapse:collapse; font-size:12.5px; font-variant-numeric:tabular-nums; }
+.rr-t th { padding:5px 8px; text-align:left; color:var(--text2); font-size:12px; font-weight:500; border-bottom:1px solid var(--line); white-space:nowrap; }
+.rr-t td { padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+.rr-t tr:last-child td { border-bottom:0; }
+.rr-t th:first-child, .rr-t td:first-child { padding-left:0; } .rr-t th:last-child, .rr-t td:last-child { padding-right:0; }
+.rr-t .num { text-align:right; white-space:nowrap; }
+.rr-t .nw { white-space:nowrap; }
+.rr-lm .rr-t th:first-child, .rr-lm .rr-t td:first-child { padding-left:18px; } .rr-lm .rr-t th:last-child, .rr-lm .rr-t td:last-child { padding-right:18px; }
+.rr-held { background:var(--text); color:var(--bg); font-size:11px; font-weight:600; padding:1px 6px; border-radius:3px; white-space:nowrap; }
+.rr-ev { display:inline-flex; align-items:baseline; flex-wrap:wrap; gap:0 8px; } .rr-ev b { font-weight:500; }
+.rr-figs { display:flex; gap:28px; margin-bottom:8px; }
+.rr-stats { display:grid; grid-template-columns:1fr 1fr; }
+.rr-stats > .rr-sec:nth-child(odd) { border-right:1px solid var(--line); }
+.rr-line { padding:4px 0; border-top:1px solid var(--line); font-size:12px; line-height:1.55; }
+.rr-line:first-of-type { border-top:0; }
+.rr-split { display:inline-flex; width:84px; height:6px; margin-right:8px; border-radius:2px; overflow:hidden; background:var(--red); vertical-align:1px; }
+.rr-split i { background:var(--green); }
+@media (max-width: 759px) {
+  .rr-box { top:0; left:0; transform:none; width:100%; max-width:none; height:100%; max-height:none; border:0; border-radius:0; }
+  .rr-head { gap:8px; padding:8px 10px; } .rr-head .note, .rr-head h2 .zi { display:none; } .rr-head .rr-x { margin-left:auto; }
+  .rr-head .zseg > * { padding:0 8px; }
+  .rr-two.wide, .rr-stats { grid-template-columns:minmax(0,1fr); }
+  .rr-two.wide > * + * { border-left:0; border-top:1px solid var(--line); }
+  .rr-stats > .rr-sec:nth-child(odd) { border-right:0; }
+}
+</style>
+<div id="riskRadarOverlay" onclick="closeRiskRadar()" style="display:none">
+  <div class="rr-box" role="dialog" aria-label="风险雷达" onclick="event.stopPropagation()">
+    <div class="rr-head">
+      <h2><i class="zi zi-radar"></i><span>风险雷达</span></h2>
+      <div class="zseg" id="rrTabBar">
+        <button id="rrTabRadar" class="on" onclick="setRRTab('radar')">实时雷达</button>
+        <button id="rrTabPlaybook" onclick="setRRTab('playbook')">异动原因</button>
+      </div>
+      <span class="note">今日新闻风险 + 未来30天事件密度 · research/drop_events 实证</span>
+      <button class="zb icon quiet rr-x" onclick="closeRiskRadar()" title="关闭" aria-label="关闭"><i class="zi zi-close"></i></button>
     </div>
-    <div id="rrTabBar" style="display:flex;gap:6px;padding:8px 18px 0;background:#161b22;border-bottom:1px solid #30363d">
-      <button id="rrTabRadar" onclick="setRRTab('radar')" style="background:#1f6feb;color:#fff;border:1px solid #1f6feb;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer;font-weight:600">&#128225; 实时雷达</button>
-      <button id="rrTabPlaybook" onclick="setRRTab('playbook')" style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer;font-weight:600">&#128202; 异动原因</button>
-    </div>
-    <div style="overflow-y:auto;flex:1;padding:16px 18px">
+    <div class="rr-body">
       <div id="rrPaneRadar"><div id="rrResult"></div></div>
       <div id="rrPanePlaybook" style="display:none"></div>
     </div>
@@ -2038,21 +2408,17 @@ input[type="range"]::-webkit-slider-thumb {
 </div>
 
 <!-- TradingView chart floating modal -->
-<div id="tvOverlay" onclick="closeTvChart()" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:400;backdrop-filter:blur(4px)">
-  <div onclick="event.stopPropagation()" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:85vw;height:75vh;max-width:1100px;max-height:650px;background:rgba(15,15,15,0.95);border:1px solid #30363d;border-radius:12px;overflow:hidden;box-shadow:0 16px 64px rgba(0,0,0,0.6)">
-    <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 16px;background:#161b22;border-bottom:1px solid #30363d">
-      <span id="tvChartTitle" style="font-size:14px;font-weight:600;color:#e6edf3"></span>
-      <button onclick="closeTvChart()" style="background:none;border:none;color:#8b949e;font-size:22px;cursor:pointer;padding:0 4px">&times;</button>
-    </div>
-    <div id="tvChartBody" style="width:100%;height:calc(100% - 40px)"></div>
+<div id="tvOverlay" class="pm-back" onclick="closeTvChart()">
+  <div class="pm" style="width:1100px;height:75vh" onclick="event.stopPropagation()">
+    <div class="pm-h"><b id="tvChartTitle"></b><span class="sp"></span><button class="zb icon quiet" onclick="closeTvChart()" title="关闭"><i class="zi zi-close"></i></button></div>
+    <div id="tvChartBody" style="flex:1;min-height:0"></div>
   </div>
 </div>
 
 <!-- Position details modal -->
-<div class="modal-overlay" id="positionModal">
+<div class="modal-overlay" id="positionModal" onclick="if(event.target===this)closeModal()">
   <div class="modal">
-    <button class="modal-close" onclick="closeModal()">&times;</button>
-    <h2>Positions</h2>
+    <button class="modal-close" onclick="closeModal()" title="关闭">&times;</button>
     <div id="modalContent"></div>
   </div>
 </div>
@@ -2069,7 +2435,16 @@ input[type="range"]::-webkit-slider-thumb {
 if (!window.zt) { window.zt = function (zh) { return zh; }; window.ztt = window.zt; }
 
 // ── Embedded Data ──
-const RAW_DATA = /*__DATA_PLACEHOLDER__*/;
+const RAW_DATA = cleanPositions(/*__DATA_PLACEHOLDER__*/);
+
+// Tickers come from an imported file or a broker, and they stand in the page's markup and click handlers:
+// only what a ticker can hold is kept.
+function cleanPositions(d) {
+  const ticker = t => String(t == null ? '' : t).replace(/[^\w .\/^$=:+-]/g, '');
+  (d.strategies || []).forEach(s => { s.underlying = ticker(s.underlying); });
+  (d.equities || []).forEach(e => { e.symbol = ticker(e.symbol); });
+  return d;
+}
 
 // ── BSM Model (JavaScript) ──
 // Absolute instant of 16:00 America/New_York ("the close") for a YYYY-MM-DD
@@ -2156,20 +2531,81 @@ function bsmGreeks(S, K, T, r, sigma, type) {
   };
 }
 
-// Implied volatility solver (Newton-Raphson on BSM price)
+// Implied volatility: Newton's method on the Black-Scholes price, kept inside the range that can still hold
+// the answer (0.1% to 500%). Where Newton would leave it, the range is halved instead: with a first guess
+// far from the leg's own volatility Newton alone ran off to 0.1%, and the leg's Greeks became 0.
 function impliedVol(S, K, T, r, marketPrice, type, guess) {
-  let sigma = guess || 0.3;
-  for (let i = 0; i < 50; i++) {
-    const price = bsmPrice(S, K, T, r, sigma, type);
+  let lo = 0.001, hi = 5, sigma = Math.min(hi, Math.max(lo, guess || 0.3));
+  for (let i = 0; i < 60 && hi - lo > 1e-7; i++) {
+    const diff = bsmPrice(S, K, T, r, sigma, type) - marketPrice;
+    if (Math.abs(diff) < 1e-5) break;
+    if (diff > 0) hi = sigma; else lo = sigma;
     const vega = S * normPDF((Math.log(S/K) + (r + 0.5*sigma*sigma)*T) / (sigma*Math.sqrt(T))) * Math.sqrt(T);
-    if (vega < 1e-10) break;
-    const diff = price - marketPrice;
-    if (Math.abs(diff) < 0.001) break;
-    sigma -= diff / vega;
-    if (sigma <= 0.001) sigma = 0.001;
-    if (sigma > 5) sigma = 5;
+    const next = sigma - diff / vega;
+    sigma = next > lo && next < hi ? next : (lo + hi) / 2;
   }
   return sigma;
+}
+
+// ── Money and percentages ──
+// The one way this page writes money: the minus before the dollar sign, thousands separators.
+// plus = also show + on a gain.
+function fmtUsd(v, digits, plus) {
+  if (v == null || !isFinite(v)) return '-';
+  if (Math.abs(v) >= 1e9) return v < 0 ? '-∞' : '∞';   // analyzeStrategy's value for "no limit"
+  const d = digits || 0;
+  const n = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const sign = !/[1-9]/.test(n) ? '' : v < 0 ? '-' : plus ? '+' : '';   // -0.4 is written 0, and 0 has no sign
+  return sign + '$' + n;
+}
+function fmtPct(v, digits, plus) {
+  if (v == null || !isFinite(v)) return '-';
+  const d = digits || 0;
+  const n = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const sign = !/[1-9]/.test(n) ? '' : v < 0 ? '-' : plus ? '+' : '';
+  return sign + n + '%';
+}
+function gainCls(v) { return v > 0 ? 'zpos' : v < 0 ? 'zneg' : ''; }
+// A YYYY-MM-DD date as "Feb 26" or "2月26日"; with the year when it is not this one.
+function fmtDay(iso, withYear) {
+  const d = new Date(iso + 'T12:00:00');
+  if (isNaN(d)) return iso || '';
+  const o = { month: 'short', day: 'numeric' };
+  if (withYear && d.getFullYear() !== new Date().getFullYear()) o.year = 'numeric';
+  return d.toLocaleDateString(zt('zh-CN', 'en-US'), o);
+}
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+// The price today's P/L counts from: yesterday's close, and the fill price for the part opened today
+// (o.new_qty, o.new_price). null when yesterday's close is needed and not known. o.prev_known: a close of 0
+// is a price, of an option that was worth nothing by our own estimate.
+function dayBase(prevClose, qty, o) {
+  const q = Math.abs(qty), n = Math.min(q, +o.new_qty || 0);
+  if (!q || (n < q && !(prevClose > 0 || o.prev_known))) return null;
+  return ((q - n) * (prevClose || 0) + n * (+o.new_price || 0)) / q;
+}
+
+// ── Contracts that a split or a spin-off changed ──
+// The server names them in l.contract (AAPL1). null when every leg is an ordinary contract on 100 shares.
+function changedContract(legs) {
+  const own = legs.filter(l => l.contract), all = k => Array.from(new Set(own.map(l => l[k]))).join('/');
+  return own.length ? { code: all('contract'), size: zt(`每张 ${all('mult')} 股`, `${all('mult')} shares each`) } : null;
+}
+// "Long Call AAPL1", where a position has one short name only
+function nameAndCode(s) {
+  const c = changedContract(s.legs);
+  return (s.name || '') + (c ? ' ' + c.code : '');
+}
+// "AAPL1，每张 150 股", with the reason when the pointer is on it
+function changedHtml(legs) {
+  const c = changedContract(legs);
+  return c ? `<span class="chg-c" data-tip="${zt('拆股或分拆改了这张期权的条款。行权价和价格都按新股价换算，券商显示的数字可能不同。', 'A split or a spin-off changed the terms of this option. Strike and price are in terms of the new share price; your broker may show other numbers.')}">${c.code}${zt('，', ', ')}${c.size}</span>` : '';
+}
+// Next to a price that nobody quotes: it is worked out from the stock price and the volatility.
+function estimateHtml(legs) {
+  return legs.some(l => l.estimated && !l.no_quote) ? `<span class="est" data-tip="${zt('这张期权没有免费报价。价格按正股价和波动率估算，盈亏也是估算的。', 'Nobody quotes this option for free. Its price is worked out from the stock price and the volatility, so the P/L is an estimate too.')}">${zt('估算', 'estimate')}</span>` : '';
 }
 
 // ── Strategy Analysis ──
@@ -2191,29 +2627,28 @@ function analyzeStrategy(strat, ivOverride) {
   let currentValue = 0;
   strat.legs.forEach(l => { currentValue += l.current * l.qty * l.mult; });
   const totalContracts = strat.legs.reduce((s, l) => s + Math.abs(l.qty), 0);
-  const unrealizedPnl = currentValue - netDebit;
-  const unrealizedPct = netDebit !== 0 ? (unrealizedPnl / Math.abs(netDebit)) * 100 : 0;
+  const noQuote = strat.legs.some(l => l.no_quote);      // a leg without any price: the P/L is not known
+  const unrealizedPnl = noQuote ? null : currentValue - netDebit;
+  const unrealizedPct = noQuote ? null : netDebit !== 0 ? (unrealizedPnl / Math.abs(netDebit)) * 100 : 0;
 
-  // Today's P/L = sum((current - prev_close) * qty * mult). Falls back to 0 if
-  // prev_close is missing (e.g., position opened today — TT shows same as P/L Opn).
+  // Today's P/L: each leg against the price its day started from. null when a leg has none.
   let todayPnl = 0;
-  let haveAnyPrevClose = false;
   strat.legs.forEach(l => {
-    const pc = l.prev_close || 0;
-    if (pc > 0) {
-      todayPnl += (l.current - pc) * l.qty * l.mult;
-      haveAnyPrevClose = true;
-    }
+    const base = dayBase(l.prev_close, l.qty, l);
+    todayPnl = todayPnl == null || base == null || l.no_quote ? null : todayPnl + (l.current - base) * l.qty * l.mult;
   });
-  if (!haveAnyPrevClose) todayPnl = unrealizedPnl;
+  // Paper Trade's legs carry no new_qty; there "no previous close at all" means opened today
+  if (todayPnl == null && strat.legs.every(l => l.new_qty == null && !(l.prev_close > 0))) todayPnl = unrealizedPnl;
 
-  // Greeks (sum across legs, using per-leg implied vol)
+  // Greeks: the sum over the legs, each with the IV of its own price and the time to its own
+  // expiration (a calendar's far leg lives longer than the strategy's first date)
   const greeks = {delta:0, gamma:0, theta:0, vega:0, rho:0};
-  strat.legs.forEach(l => {
-    // Solve per-leg IV from market mid price for accurate Greeks
+  if (!(S > 0)) Object.keys(greeks).forEach(k => { greeks[k] = null; });     // without a stock price there are none
+  else strat.legs.forEach(l => {
+    const legT = Math.max(0, (nyClose(l.exp || strat.expiration) - today) / (365 * 86400000));
     const legMid = l.mid || l.current;
-    const legIV = (legMid > 0 && T > 0) ? impliedVol(S, l.strike, T, r, legMid, l.type, iv) : iv;
-    const g = bsmGreeks(S, l.strike, T, r, legIV, l.type);
+    const legIV = (legMid > 0 && legT > 0) ? impliedVol(S, l.strike, legT, r, legMid, l.type, iv) : iv;
+    const g = bsmGreeks(S, l.strike, legT, r, legIV, l.type);
     greeks.delta += g.delta * l.qty * l.mult;
     greeks.gamma += g.gamma * l.qty * l.mult;
     greeks.theta += g.theta * l.qty * l.mult;
@@ -2221,68 +2656,13 @@ function analyzeStrategy(strat, ivOverride) {
     greeks.rho += g.rho * l.qty * l.mult;
   });
 
-  // Max profit / loss — evaluated at the EARLIEST leg expiration.
-  // For single-expiration strategies (verticals, condors), every leg is at
-  // intrinsic. For calendars/diagonals, the front-month leg expires while
-  // the back-month leg still has time value (BSM theo). This matches what
-  // OptionStrat shows under "Max Profit/Loss".
-  const _legExps = strat.legs.map(l => nyClose(l.exp || strat.expiration));
-  // IV slider override comes in as `iv`. Apply as a multiplicative SCALE
-  // on each leg's own iv so skew is preserved while the slider still
-  // moves all legs uniformly. If the leg has no iv (or strat.iv is 0)
-  // fall back to the override directly.
-  const _ivScale = (strat.iv > 0 && iv > 0) ? iv / strat.iv : 1;
-  const _legIvs = strat.legs.map(l => (+l.iv > 0 ? +l.iv * _ivScale : iv));
-  const earliestExp = new Date(Math.min(..._legExps.map(d => d.getTime())));
-  // Scan range MUST span every strike (with margin), not just ±50% of spot.
-  // A far-OTM spread (e.g. SOXS spot 5.67, strikes 8/10) never reaches its flat
-  // max-profit region within ±50% of spot, so maxProfit/maxLoss would clip at
-  // the moving range edge and DRIFT with spot. Anchor the bounds to the strikes
-  // ∪ spot so the payoff's flat regions (above the top strike / below the
-  // bottom) are always covered → stable, correct max/min for defined-risk legs.
-  const _ks = strat.legs.map(l => l.strike).filter(k => k > 0);
-  const _loP = Math.max(0.01, Math.min(S, ..._ks) * 0.5);
-  const _hiP = Math.max(S, ..._ks) * 1.5;
-  const _nP = 400;
-  const _stepP = (_hiP - _loP) / _nP;
-  const priceRange = [];
-  for (let _i = 0; _i <= _nP; _i++) priceRange.push(_loP + _i * _stepP);
-  // A payoff at expiration only turns at a strike, and puts pay most at a price
-  // of 0, so check those exact points too: the grid alone missed the bottom
-  // (short-put max loss, long-put max profit) and could step over a strike.
-  priceRange.push(0, ..._ks);
-  let maxProfit = -Infinity, maxLoss = Infinity;
-  priceRange.forEach(price => {
-    let pnl = 0;
-    strat.legs.forEach((l, li) => {
-      const T_at = Math.max(0, (_legExps[li] - earliestExp) / (365 * 86400000));
-      let val;
-      if (T_at <= 0) {
-        val = l.type === 'C' ? Math.max(0, price - l.strike)
-                             : Math.max(0, l.strike - price);
-      } else {
-        val = bsmPrice(price, l.strike, T_at, r, _legIvs[li], l.type);
-      }
-      pnl += (val - l.entry) * l.qty * l.mult;
-    });
-    if (pnl > maxProfit) maxProfit = pnl;
-    if (pnl < maxLoss) maxLoss = pnl;
-  });
-  // Above the top strike the payoff keeps moving with the net number of calls:
-  // up without limit when long calls outnumber short ones, down without limit
-  // the other way. 1e9 / -1e9 is the "unlimited" value the dashboard shows as ∞.
-  const _netCalls = strat.legs.reduce((s, l) => s + (l.type === 'C' ? l.qty * l.mult : 0), 0);
-  if (_netCalls > 0) maxProfit = 1e9;
-  if (_netCalls < 0) maxLoss = -1e9;
+  // Max profit / loss, at the first expiration among the legs
+  const { max: maxProfit, min: maxLoss } = frontRange(strat, iv);
 
-  // Breakeven at expiration (find zero crossings)
-  const breakevens = findBreakevens(strat, iv);
-
-  // Chance of profit (lognormal probability)
-  let cop = 0;
-  if (breakevens.length > 0 && T > 0 && iv > 0) {
-    cop = calcChanceOfProfit(S, breakevens, T, r, iv, strat);
-  }
+  // Breakevens and the chance of profit, both from the price ranges that make money at expiration
+  const regions = profitRegions(strat, iv);
+  const breakevens = regionEdges(regions);
+  const cop = calcChanceOfProfit(S, regions, T, r, iv);
 
   return {
     netDebit, maxProfit, maxLoss, breakevens, cop,
@@ -2292,63 +2672,44 @@ function analyzeStrategy(strat, ivOverride) {
 
 // ── Risk analysis (stress test, VaR/CVaR) ──
 
-// Compute P/L at a future stock price `priceFwd` and remaining time `T_fwd` years.
-// Uses BSM at leg IV (from analyzeStrategy via arg). At expiration (T_fwd<=0),
-// uses intrinsic value. Returns P/L in dollars.
-function pnlAtFuture(strat, priceFwd, T_fwd, r, iv) {
-  let pnl = 0;
-  strat.legs.forEach(l => {
-    let val;
-    if (T_fwd > 0) {
-      val = bsmPrice(priceFwd, l.strike, T_fwd, r, iv, l.type);
-    } else {
-      val = l.type === 'C' ? Math.max(0, priceFwd - l.strike) : Math.max(0, l.strike - priceFwd);
-    }
-    pnl += (val - l.entry) * l.qty * l.mult;
-  });
-  return pnl;
-}
+// One day of movement at the position's implied volatility: σ = price × IV × √(1/365).
+function dayMove(strat, iv) { return strat.current_price * iv * Math.sqrt(1/365); }
 
-// Stress test: worst P/L at ±sigma_mult × daily σ move, 1 trading day forward.
-function computeStressTest(strat, analysis, sigmaMult) {
-  const S = strat.current_price;
-  const iv = analysis.iv || strat.iv;
-  const r = strat.risk_free_rate;
-  const T_tmrw = Math.max(0, analysis.T - 1/365);
-  const dailySigma = iv * Math.sqrt(1/365);
-  const move = S * dailySigma * sigmaMult;
-  const pnlUp = pnlAtFuture(strat, S + move, T_tmrw, r, iv);
-  const pnlDown = pnlAtFuture(strat, Math.max(0.01, S - move), T_tmrw, r, iv);
-  return { move, pnlUp, pnlDown, worst: Math.min(pnlUp, pnlDown), best: Math.max(pnlUp, pnlDown) };
+// What the position gains or loses from now to this time tomorrow when the stock moves k σ: the worse
+// and the better side. Measured from today's value, so a gain or loss it already has is not counted.
+function moveTomorrow(strat, analysis) {
+  const S = strat.current_price, iv = analysis.iv || strat.iv, at = makePnlPricer(strat, iv);
+  const now = Date.now(), tomorrow = now + 86400000, base = at(S, now), sigma = dayMove(strat, iv);
+  return k => {
+    const up = at(S + k * sigma, tomorrow) - base, down = at(Math.max(0.01, S - k * sigma), tomorrow) - base;
+    return { move: k * sigma, pnlUp: up, pnlDown: down, worst: Math.min(up, down), best: Math.max(up, down) };
+  };
 }
+function computeStressTest(strat, analysis, sigmaMult) { return moveTomorrow(strat, analysis)(sigmaMult); }
 
-// VaR and CVaR (95% confidence, 1-day horizon).
+// VaR and CVaR (95% confidence, 1-day horizon): the worse side at 1.645 σ, and the average of the worse
+// side over the moves beyond that, each weighted by how likely it is.
 function computeVarCvar(strat, analysis) {
   const Z_VAR = 1.645; // 95% one-tail
-  const Z_MAX = 3.5;   // ~99.98% — tail bound for CVaR average
-  const S = strat.current_price;
-  const iv = analysis.iv || strat.iv;
-  const r = strat.risk_free_rate;
-  const T_tmrw = Math.max(0, analysis.T - 1/365);
-  const dailySigma = iv * Math.sqrt(1/365);
-
-  // VaR: worst-direction P/L at Z_VAR σ
-  const moveVar = S * dailySigma * Z_VAR;
-  const pUp = pnlAtFuture(strat, S + moveVar, T_tmrw, r, iv);
-  const pDown = pnlAtFuture(strat, Math.max(0.01, S - moveVar), T_tmrw, r, iv);
-  const varValue = Math.min(pUp, pDown);
-
-  // CVaR: average worst-direction P/L sampled across [Z_VAR, Z_MAX]
-  const N = 12;
-  let sum = 0;
-  for (let i = 1; i <= N; i++) {
-    const z = Z_VAR + (Z_MAX - Z_VAR) * (i / N);
-    const m = S * dailySigma * z;
-    const u = pnlAtFuture(strat, S + m, T_tmrw, r, iv);
-    const d = pnlAtFuture(strat, Math.max(0.01, S - m), T_tmrw, r, iv);
-    sum += Math.min(u, d);
+  const Z_MAX = 3.5;   // beyond it lies 0.02% of the days
+  const N = 12, at = moveTomorrow(strat, analysis);
+  let sum = 0, weight = 0;
+  for (let i = 0; i < N; i++) {
+    const z = Z_VAR + (Z_MAX - Z_VAR) * (i + 0.5) / N, w = normPDF(z);
+    sum += w * at(z).worst; weight += w;
   }
-  return { var: varValue, cvar: sum / N };
+  return { var: at(Z_VAR).worst, cvar: sum / weight };
+}
+
+// Everything held, repriced together: what it gains or loses from now if `days` pass and each stock is at
+// price(ticker, its price now). Volatility stays the same. stocks: rows of stockRows(), or none.
+function bookPricer(strats, stocks) {
+  const now = Date.now();
+  const parts = strats.map(s => {
+    const at = makePnlPricer(s, s.iv), base = at(s.current_price, now);
+    return { und: s.underlying, S: s.current_price, at: (p, when) => at(p, when) - base };
+  }).concat((stocks || []).filter(e => e.price > 0).map(e => ({ und: e.symbol, S: e.price, at: p => (p - e.price) * e.qty })));
+  return (days, price) => parts.reduce((t, q) => t + q.at(price ? Math.max(0.01, price(q.und, q.S)) : q.S, now + days * 86400000), 0);
 }
 
 function openRiskView() {
@@ -2362,6 +2723,8 @@ function openRiskView() {
 function exitRiskView() {
   document.getElementById('riskView').style.display = 'none';
   document.getElementById('dashboardView').style.display = '';
+  hideChartTip();
+  renderDashView();
 }
 
 // Risk 子tab：stress(压测) / time(到期阶梯+Theta跑道) / scenario(情景网格)
@@ -2379,14 +2742,23 @@ function setRiskTab(tab) {
   renderRiskView();
 }
 
-// ════════ 到期阶梯 + Theta 跑道（Risk 子tab，纯客户端，复用 analyzeStrategy/pnlAtFuture）═══
+// ════════ 到期阶梯 + Theta 跑道（Risk 子tab，纯客户端，复用 analyzeStrategy/makePnlPricer）═══
+// Writes into an element only when its content changed.
+function putHtml(id, html) {
+  const el = document.getElementById(id);
+  if (el && el._html !== html) { el._html = html; el.innerHTML = html; }
+}
+function rkEmpty() { return `<div class="zempty">${zt('还没有持仓', 'No positions yet')}</div>`; }
+function rkFig(label, v, cls, sub, id) {
+  return `<div class="zfig"><span class="k"${id ? ` id="${id}"` : ''}>${label}</span><span class="v ${cls || ''}">${v}</span><span class="s">${sub || ''}</span></div>`;
+}
+
 function renderTimeView() {
   const body = document.getElementById('timeBody');
   const strats = (RAW_DATA.strategies || []).filter(s => s.legs && s.legs.length);
-  if (!strats.length) { body.innerHTML = '<div style="padding:24px;color:var(--text2)">当前无持仓</div>'; return; }
+  if (!strats.length) { body.innerHTML = rkEmpty(); return; }
   const NLV = liveNLV();
-  const money = v => (v >= 0 ? '+$' : '-$') + Math.abs(Math.round(v)).toLocaleString();
-  const col = v => v >= 0 ? 'var(--green)' : 'var(--red)';
+  const usd = v => `<b class="${gainCls(v)}">${fmtUsd(v, 0, true)}</b>`;
   const rows = [];
   strats.forEach(s => { let a; try { a = analyzeStrategy(s); } catch (e) { return; } rows.push({ s, a }); });
 
@@ -2394,77 +2766,92 @@ function renderTimeView() {
   const byExp = {};
   rows.forEach(({ s, a }) => { const e = s.expiration || '?'; (byExp[e] = byExp[e] || []).push({ s, a }); });
   let netTheta = 0; rows.forEach(({ a }) => netTheta += a.greeks.theta);
-  let ladderRows = '';
+  let ladder = '';
   Object.keys(byExp).sort().forEach(e => {
-    const grp = byExp[e]; const dte = grp[0].a.dte; const hot = dte <= 7;
-    let ml = 0, up = 0, th = 0;
-    grp.forEach(({ a }) => { ml += (a.maxLoss <= -1e9 ? 0 : a.maxLoss); up += a.unrealizedPnl; th += a.greeks.theta; });
-    const names = grp.map(g => g.s.underlying).join(' ');
-    ladderRows += '<tr style="' + (hot ? 'background:rgba(248,81,73,0.08)' : '') + '">' +
-      '<td style="padding:6px 10px;font-weight:700;color:' + (hot ? 'var(--red)' : 'var(--text)') + '">' + e + (hot ? ' &#9888;' : '') + '</td>' +
-      '<td style="text-align:right;padding:6px 10px">' + Math.round(dte) + 'd</td>' +
-      '<td style="text-align:right;padding:6px 10px">' + grp.length + '</td>' +
-      '<td style="text-align:right;padding:6px 10px;color:var(--red)">' + money(ml) + '</td>' +
-      '<td style="text-align:right;padding:6px 10px;color:' + col(up) + '">' + money(up) + '</td>' +
-      '<td style="text-align:right;padding:6px 10px;color:' + col(th) + '">' + money(th) + '</td>' +
-      '<td style="padding:6px 10px;color:var(--text2);font-size:11px">' + names + '</td></tr>';
+    const grp = byExp[e]; const dte = daysLeft(e); const hot = dte <= 7;
+    let ml = 0, up = 0, th = 0, open = 0;
+    grp.forEach(({ a }) => { if (a.maxLoss <= -1e9) open++; else ml += a.maxLoss; up += a.unrealizedPnl; th += a.greeks.theta; });
+    ladder += `<tr><td class="${hot ? 'warn' : ''}">${hot ? '<i class="zi s zi-warning"></i> ' : ''}${fmtDay(e, true)}</td><td class="${hot ? 'warn' : ''}">${dte}</td><td>${grp.length}</td>
+      <td>${open ? '-∞' : fmtUsd(ml)}</td><td class="${gainCls(up)}">${fmtUsd(up, 0, true)}</td><td class="${gainCls(th)}">${fmtUsd(th, 0, true)}</td><td class="l dim">${grp.map(g => g.s.underlying).join(' ')}</td></tr>`;
   });
-  const ladder =
-    '<h3 id="expLadderTitle" style="margin:14px 0 6px;font-size:14px">&#128197; 到期阶梯（按到期日，≤7天标红）</h3>' +
-    '<div style="overflow-x:auto"><table class="dashboard-table" style="width:100%;border-collapse:collapse;font-size:12px">' +
-    '<thead><tr style="color:var(--text2)"><th style="text-align:left;padding:6px 10px">到期日</th><th style="text-align:right;padding:6px 10px">DTE</th>' +
-    '<th style="text-align:right;padding:6px 10px">仓数</th><th style="text-align:right;padding:6px 10px">合计最大亏损</th>' +
-    '<th style="text-align:right;padding:6px 10px">未实现盈亏</th><th style="text-align:right;padding:6px 10px">净Theta/天</th>' +
-    '<th style="text-align:left;padding:6px 10px">标的</th></tr></thead><tbody>' + ladderRows + '</tbody></table></div>';
 
   // ── Theta 跑道：未来14天横盘累计时间衰减盈亏 ──
-  const base = rows.reduce((t, { s, a }) => t + pnlAtFuture(s, s.current_price, a.T, s.risk_free_rate, a.iv), 0);
+  const book = bookPricer(rows.map(x => x.s));
   const days = [], cum = [];
-  for (let d = 0; d <= 14; d++) {
-    let v = 0;
-    rows.forEach(({ s, a }) => { const T2 = Math.max(0, a.T - d / 365); v += pnlAtFuture(s, s.current_price, T2, s.risk_free_rate, a.iv); });
-    days.push(d); cum.push(v - base);
-  }
+  for (let d = 0; d <= 14; d++) { days.push(d); cum.push(book(d)); }
   const d7 = cum[7], d14 = cum[14];
-  const runwayNote = zt('横盘下未来 <b>7天</b> 约 <b style="color:' + col(d7) + '">' + money(d7) + '</b>' +
-    (NLV > 0 ? '（' + (d7 / NLV * 100).toFixed(1) + '% NLV）' : '') +
-    '、<b>14天</b> 约 <b style="color:' + col(d14) + '">' + money(d14) + '</b>。净 Theta <b style="color:' + col(netTheta) + '">' + money(netTheta) + '/天</b>（>0=收时间价值，<0=付）。',
-    'If the market goes sideways, the next <b>7 days</b> make about <b style="color:' + col(d7) + '">' + money(d7) + '</b>' +
-    (NLV > 0 ? ' (' + (d7 / NLV * 100).toFixed(1) + '% of NLV)' : '') +
-    ' and <b>14 days</b> about <b style="color:' + col(d14) + '">' + money(d14) + '</b>. Net Theta <b style="color:' + col(netTheta) + '">' + money(netTheta) + '/day</b> (>0 = you collect time value, <0 = you pay it).');
+  const share = NLV > 0 ? fmtPct(d7 / NLV * 100, 1, true) : '';
+  const note = zt(`股价和波动率都不动的话，7 天后 ${usd(d7)}${share ? '（净值的 ' + share + '）' : ''}，14 天后 ${usd(d14)}。现在时间价值每天 ${usd(netTheta)}。`,
+    `If prices and volatility stand still, 7 days make ${usd(d7)}${share ? ' (' + share + ' of NLV)' : ''} and 14 days ${usd(d14)}. Time value is ${usd(netTheta)} a day now.`);
 
   let thetaRows = '';
   rows.slice().sort((x, y) => Math.abs(y.a.greeks.theta) - Math.abs(x.a.greeks.theta)).slice(0, 8).forEach(({ s, a }) => {
-    thetaRows += '<tr><td style="padding:3px 10px;color:var(--blue);font-weight:700">' + s.underlying + '</td>' +
-      '<td style="padding:3px 10px;color:var(--text2);font-size:11px">' + (s.name || '') + '</td>' +
-      '<td style="text-align:right;padding:3px 10px;color:' + col(a.greeks.theta) + '">' + money(a.greeks.theta) + zt('/天', '/day') + '</td>' +
-      '<td style="text-align:right;padding:3px 10px">' + Math.round(a.dte) + 'd</td></tr>';
+    thetaRows += `<tr><td><b>${s.underlying}</b> ${nameAndCode(s)}</td><td>${daysLeft(s.expiration)}</td><td class="${gainCls(a.greeks.theta)}">${fmtUsd(a.greeks.theta, Math.abs(a.greeks.theta) < 10 ? 2 : 0, true)}</td></tr>`;
   });
 
-  body.innerHTML = ladder +
-    '<h3 id="thetaRunwayTitle" style="margin:18px 0 6px;font-size:14px">&#9203; Theta 跑道（横盘·只算时间衰减）</h3>' +
-    '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;font-size:13px;line-height:1.7;margin-bottom:10px">' + runwayNote + '</div>' +
-    '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px"><canvas id="thetaCanvas" style="width:100%;height:200px;display:block"></canvas></div>' +
-    '<h3 style="margin:14px 0 6px;font-size:13px;color:var(--text2)">Theta 贡献最大的仓</h3>' +
-    '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><tbody>' + thetaRows + '</tbody></table></div>';
-  drawThetaRunway(days, cum);
+  if (!document.getElementById('thetaPlot')) {        // the frame stays, so the side panel in it is not rebuilt
+    body.innerHTML = `<div class="rk-tables"><div class="rk-tablewrap" id="expLadder"></div>
+      <div class="rk-tablewrap" id="thetaTop" data-zside="positions-theta" data-zside-name="时间价值|Theta by position" data-zside-w="${Math.round(window.innerWidth * 0.34)}" data-zside-min="260" data-zside-max="800"></div></div>
+      <div class="rk-block"><h3 class="rk-h" id="thetaRunwayTitle"></h3><p class="rk-text" id="thetaNote"></p><div class="rk-plot dash-chart" id="thetaPlot"></div></div>`;
+  }
+  putHtml('expLadder', `<table class="dashboard-table rk-table still"><thead><tr>
+      <th id="expLadderTitle">${zt('到期日', 'Expiration')}</th><th>${zt('剩余天数', 'Days left')}</th><th>${zt('仓位数', 'Positions')}</th><th>${zt('合计最大亏损', 'Total max loss')}</th><th>${zt('浮动盈亏', 'Open P/L')}</th><th>${zt('时间价值每天', 'Theta a day')}</th><th class="l">${zt('标的', 'Tickers')}</th></tr></thead><tbody>${ladder}</tbody></table>`);
+  putHtml('thetaTop', `<table class="dashboard-table rk-table still"><thead><tr><th>${zt('时间价值影响最大的仓位', 'Most theta')}</th><th>${zt('剩余天数', 'Days left')}</th><th>${zt('每天', 'A day')}</th></tr></thead><tbody>${thetaRows}</tbody></table>`);
+  putHtml('thetaRunwayTitle', zt('股价不动的话，接下来 14 天赚亏多少', 'The next 14 days if prices do not move'));
+  putHtml('thetaNote', note);
+  drawLines(document.getElementById('thetaPlot'), {
+    x: days, lines: [{ y: cum, cls: 'now' }], fill: 0, label: zt('14 天内的累计盈亏', 'P/L over 14 days'),
+    xTicks: [0, 3, 7, 10, 14].map(d => [d, d ? zt(d + ' 天后', 'day ' + d) : zt('今天', 'today')]),
+    tip: i => `<div class="tt-price">${i ? zt(i + ' 天后', i === 1 ? 'In 1 day' : 'In ' + i + ' days') : zt('今天', 'Today')}</div>${usd(cum[i])}`,
+  });
 }
-function drawThetaRunway(days, cum) {
-  const cv = document.getElementById('thetaCanvas'); if (!cv) return;
-  const ctx = cv.getContext('2d'), dpr = window.devicePixelRatio || 1;
-  const rect = cv.getBoundingClientRect(), W = rect.width || 600, H = rect.height || 200;
-  cv.width = W * dpr; cv.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
-  const pad = { l: 56, r: 14, t: 12, b: 24 }, gW = W - pad.l - pad.r, gH = H - pad.t - pad.b;
-  let yMin = Math.min(0, ...cum), yMax = Math.max(0, ...cum); const yp = (yMax - yMin) * 0.12 || 50; yMin -= yp; yMax += yp;
-  const X = d => pad.l + d / 14 * gW, Y = v => pad.t + gH - (v - yMin) / (yMax - yMin) * gH;
-  ctx.font = '10px monospace'; ctx.strokeStyle = 'rgba(120,130,150,0.15)';
-  for (let i = 0; i <= 4; i++) { const v = yMin + (yMax - yMin) * i / 4, y = Y(v); ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke(); ctx.fillStyle = '#8b949e'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillText((v >= 0 ? '+$' : '-$') + Math.abs(Math.round(v)), pad.l - 6, y); }
-  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-  [0, 3, 7, 10, 14].forEach(d => { const x = X(d); ctx.fillStyle = '#8b949e'; ctx.fillText('+' + d + 'd', x, pad.t + gH + 5); });
-  ctx.strokeStyle = 'rgba(200,200,210,0.3)'; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(pad.l, Y(0)); ctx.lineTo(W - pad.r, Y(0)); ctx.stroke(); ctx.setLineDash([]);
-  ctx.lineWidth = 2; ctx.strokeStyle = '#d29922'; ctx.beginPath();
-  days.forEach((d, i) => { const x = X(d), y = Y(cum[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke();
+
+// One or two lines against a zero line, with the crosshair and the tooltip that every line chart here has.
+// o: {x, lines: [{y, cls, name}], fill: which line is shaded down to zero, xTicks: [[x, label]],
+//     dot: a point to mark on the first line, tip: i => html, label}
+function drawLines(host, o) {
+  const W = host ? host.clientWidth : 0, H = host ? host.clientHeight : 0;
+  if (W < 160 || H < 90) return;
+  const all = [0].concat(...o.lines.map(l => l.y));
+  let lo = Math.min(...all), hi = Math.max(...all);
+  const room = (hi - lo) * 0.07 || 1; lo -= room; hi += room;
+  const step = niceStep(hi - lo, Math.max(3, Math.round(H / 60)));
+  const ticks = []; for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) ticks.push(Math.abs(v) < step / 1e6 ? 0 : v);
+  const cents = step < 1 ? 2 : 0;
+  const named = o.lines.length > 1;
+  const L = Math.max(...ticks.map(v => fmtUsd(v, cents).length)) * 6.6 + 14, R = named ? zt(86, 84) : 20, T = 8, B = 24;
+  const x0 = o.x[0], n = o.x.length - 1, x1 = o.x[n];
+  const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const path = l => l.y.map((v, i) => (i ? 'L' : 'M') + X(o.x[i]).toFixed(1) + ' ' + Y(v).toFixed(1)).join('');
+  const area = path(o.lines[o.fill]) + `L${X(x1).toFixed(1)} ${Y(0).toFixed(1)}L${X(x0).toFixed(1)} ${Y(0).toFixed(1)}Z`;
+  // line names at the right end, pushed apart when the lines end close together
+  const ends = named ? o.lines.map(l => ({ l, y: Y(l.y[n]) })).sort((a, b) => a.y - b.y) : [];
+  if (named && ends[1].y - ends[0].y < 15) { const c = Math.max(T + 8, Math.min(H - B - 8, (ends[0].y + ends[1].y) / 2)); ends[0].y = c - 7.5; ends[1].y = c + 7.5; }
+  const id = host.id;
+  host.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="${o.label}">
+    <defs><clipPath id="${id}Up"><rect x="0" y="0" width="${W}" height="${Y(0)}"/></clipPath><clipPath id="${id}Down"><rect x="0" y="${Y(0)}" width="${W}" height="${H}"/></clipPath>
+      <linearGradient id="${id}Gain" class="gain" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${T}" y2="${Y(0)}"><stop offset="0" stop-opacity="0.6"/><stop offset="1" stop-opacity="0.08"/></linearGradient>
+      <linearGradient id="${id}Loss" class="loss" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${Y(0)}" y2="${H - B}"><stop offset="0" stop-opacity="0.08"/><stop offset="1" stop-opacity="0.6"/></linearGradient></defs>
+    ${ticks.map(v => `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" class="${v === 0 ? 'zero' : 'grid'}"/><text x="${L - 8}" y="${Y(v) + 4}" text-anchor="end">${fmtUsd(v, cents)}</text>`).join('')}
+    ${o.xTicks.map(t => `<text x="${X(t[0])}" y="${H - 6}" text-anchor="middle">${t[1]}</text>`).join('')}
+    <path d="${area}" clip-path="url(#${id}Up)" fill="url(#${id}Gain)"/><path d="${area}" clip-path="url(#${id}Down)" fill="url(#${id}Loss)"/>
+    ${o.lines.slice().reverse().map(l => `<path d="${path(l)}" class="${l.cls}"/>`).join('')}
+    ${ends.map(e => `<line x1="${W - R + 6}" x2="${W - R + 22}" y1="${e.y}" y2="${e.y}" class="${e.l.cls}"/><text x="${W - R + 27}" y="${e.y + 4}" class="name">${e.l.name}</text>`).join('')}
+    ${o.dot == null ? '' : `<circle cx="${X(o.x[o.dot])}" cy="${Y(o.lines[0].y[o.dot])}" r="4.5" class="dotnow"/>`}
+    <g class="hov" style="display:none"><line y1="${T}" y2="${H - B}" class="cross"/>${o.lines.map(l => `<circle r="4" class="h-${l.cls}"/>`).join('')}</g></svg>`;
+  const hov = host.querySelector('.hov');
+  host.onpointermove = host.onpointerdown = e => {
+    const px = e.clientX - host.getBoundingClientRect().left;
+    const at = x0 + (px - L) / (W - L - R) * (x1 - x0);
+    let i = 0; o.x.forEach((x, k) => { if (Math.abs(x - at) < Math.abs(o.x[i] - at)) i = k; });
+    hov.style.display = '';
+    const c = hov.querySelector('line'); c.setAttribute('x1', X(o.x[i])); c.setAttribute('x2', X(o.x[i]));
+    hov.querySelectorAll('circle').forEach((k, j) => { k.setAttribute('cx', X(o.x[i])); k.setAttribute('cy', Y(o.lines[j].y[i])); });
+    showChartTip(e, o.tip(i));
+  };
+  host.onpointerleave = () => { hov.style.display = 'none'; hideChartTip(); };
 }
+
 
 // ════════ 情景网格 · 2D 压力热图（Risk 子tab，SPY 移动 × 时间，β加权）════════════════
 function _gaussRand() {
@@ -2475,30 +2862,41 @@ function _gaussRand() {
 }
 // 蒙特卡洛:到期组合盈亏分布。每标的按 IV/DTE 对数正态、用 β 与大盘(SPY)单因子相关 + 独立项;
 // SPY 年化波动优先用实时 VIX。返回排序后的盈亏样本 + 分位数 + 盈利概率。
+// One run is one path of the market and one path of each stock, read at every expiration on the way. So
+// two positions on the same stock see the same price, and a later expiration continues from the earlier one.
 function portfolioPnlMC(nSims) {
   const strats = (RAW_DATA.strategies || []).filter(s => s.legs && s.legs.length && s.current_price > 0);
   if (!strats.length) return null;
   const SPY_VOL = (_ckRegime && _ckRegime.vix) ? _ckRegime.vix / 100 : 0.16;
-  const P = []; let curMark = 0;
+  const P = [], now = Date.now(); let curMark = 0;
   for (const s of strats) {
     let a; try { a = analyzeStrategy(s); } catch (e) { continue; }
     curMark += a.unrealizedPnl || 0;
-    const S = s.current_price, iv = (a.iv || s.iv || 0.3), r = s.risk_free_rate || 0.04;
-    const T = Math.max(1 / 365, (a.dte || 1) / 365);
-    const beta = (_pfBeta.betas && _pfBeta.betas[s.underlying] != null) ? _pfBeta.betas[s.underlying] : 1.0;
-    let rho = iv > 0 ? beta * SPY_VOL / iv : 0;
-    rho = Math.max(-0.95, Math.min(0.95, rho));
-    P.push({ legs: s.legs, S, sigT: iv * Math.sqrt(T), drift: (r - 0.5 * iv * iv) * T, rho, idio: Math.sqrt(Math.max(0, 1 - rho * rho)) });
+    const front = Math.min(...s.legs.map(l => nyClose(l.exp || s.expiration).getTime()));
+    P.push({ und: s.underlying, S: s.current_price, iv: a.iv || s.iv || 0.3, r: s.risk_free_rate || 0.04,
+             T: Math.max(0, (front - now) / (365 * 86400000)), end: frontPayoff(s, a.iv) });
   }
   if (!P.length) return null;
-  const intr = (p, k, t) => t === 'C' ? Math.max(0, p - k) : Math.max(0, k - p);
-  const pnls = new Float64Array(nSims);
+  const times = Array.from(new Set(P.map(q => q.T))).sort((x, y) => x - y);
+  const steps = times.map((t, i) => Math.sqrt(t - (i ? times[i - 1] : 0)));
+  const stocks = Array.from(new Set(P.map(q => q.und))).map(und => {
+    const own = P.filter(q => q.und === und), iv = own.reduce((t, q) => t + q.iv, 0) / own.length;
+    const beta = (_pfBeta.betas && _pfBeta.betas[und] != null) ? _pfBeta.betas[und] : 1.0;
+    let rho = iv > 0 ? beta * SPY_VOL / iv : 0;
+    rho = Math.max(-0.95, Math.min(0.95, rho));
+    own.forEach(q => { q.at = times.indexOf(q.T); });
+    return { own, rho, idio: Math.sqrt(1 - rho * rho) };
+  });
+  const pnls = new Float64Array(nSims), market = new Float64Array(times.length);
   for (let n = 0; n < nSims; n++) {
-    const Zm = _gaussRand(); let pnl = 0;
-    for (const q of P) {
-      const z = q.rho * Zm + q.idio * _gaussRand();
-      const ST = q.S * Math.exp(q.drift + q.sigT * z);
-      for (const l of q.legs) pnl += (intr(ST, l.strike, l.type) - l.entry) * l.qty * l.mult;
+    for (let k = 0; k < times.length; k++) market[k] = steps[k] * _gaussRand();
+    let pnl = 0;
+    for (const st of stocks) {
+      let w = 0;
+      for (let k = 0; k < times.length; k++) {
+        w += st.rho * market[k] + st.idio * steps[k] * _gaussRand();      // where this stock is at times[k], in σ
+        for (const q of st.own) if (q.at === k) pnl += q.end(q.S * Math.exp((q.r - 0.5 * q.iv * q.iv) * q.T + q.iv * w));
+      }
     }
     pnls[n] = pnl;
   }
@@ -2509,108 +2907,97 @@ function portfolioPnlMC(nSims) {
   return { pnls, nSims, SPY_VOL, curMark, mean: sum / nSims, pProfit: nProf / nSims, pBeat: nBeat / nSims,
     p5: pct(0.05), p25: pct(0.25), p50: pct(0.50), p75: pct(0.75), p95: pct(0.95) };
 }
+let _probRun = null;   // the last simulation, to redraw it when the window changes size
 function renderProbView() {
   const body = document.getElementById('probBody'); if (!body) return;
   // full_refresh/softRefresh 每个价格 tick 都调 renderRiskView → 这里若每次重跑随机MC会一直闪。
-  // 只在 ① 主动切到本tab(_probForce) ② 持仓结构变化 ③ 手动🔄 时重算;否则保持现状不动。
+  // 只在 ① 主动切到本tab(_probForce) ② 持仓结构变化 ③ 手动重算 时重算;否则保持现状不动。
   const rv = document.getElementById('riskView');
   if (rv && rv.style.display === 'none') return;
-  const sig = (RAW_DATA.strategies || []).map(s => s.underlying + ':' + (s.legs || []).length + ':' + (s.expiration || '')).join('|');
+  const sig = (RAW_DATA.strategies || []).map(s => (s.legs || []).map(l => s.underlying + l.type + l.strike + l.exp + l.qty + '@' + l.entry).join(',')).join('|');
   const force = _probForce; _probForce = false;
   const fresh = _probLastRun && (Date.now() - _probLastRun) < 3600000;   // 1 小时内算新鲜 → 不重算
-  if (!force && body.dataset.done === '1' && sig === _probSig && fresh) return;
+  if (!force && body.dataset.done === '1' && sig === _probSig && fresh) { drawProbHist(); return; }
   _probSig = sig; _probLastRun = Date.now();
-  body.innerHTML = '<div style="padding:24px;color:var(--text2)">⏳ 蒙特卡洛模拟到期盈亏…</div>';
+  if (!_probRun) body.innerHTML = `<div class="zempty">${zt('正在模拟', 'Simulating')}</div>`;
   setTimeout(() => {
-    let R; try { R = portfolioPnlMC(8000); } catch (e) { body.innerHTML = '<div style="padding:24px;color:var(--red)">模拟失败: ' + e + '</div>'; return; }
-    if (!R) { body.innerHTML = '<div style="padding:24px;color:var(--text2)">当前无可模拟持仓</div>'; return; }
-    const money = v => (v >= 0 ? '+$' : '-$') + Math.abs(Math.round(v)).toLocaleString();
-    const pctS = x => (x * 100).toFixed(0) + '%';
-    const spread = (R.p95 - R.p5) || 1, lo = R.p5 - spread * 0.12, hi = R.p95 + spread * 0.12;
-    const NB = 41, bw = (hi - lo) / NB, bins = new Array(NB).fill(0);
-    for (let i = 0; i < R.nSims; i++) { const x = R.pnls[i]; if (x >= lo && x < hi) bins[Math.min(NB - 1, Math.floor((x - lo) / bw))]++; }
-    const maxB = Math.max(1, ...bins);
-    const W = 700, H = 210, padL = 8, padB = 18, plotH = H - padB - 8;
-    const xOf = v => padL + (v - lo) / (hi - lo) * (W - 2 * padL);
-    let bars = '';
-    for (let i = 0; i < NB; i++) {
-      const bx = padL + i / NB * (W - 2 * padL), bwpx = (W - 2 * padL) / NB - 1, bh = bins[i] / maxB * plotH, mid = lo + (i + 0.5) * bw;
-      bars += `<rect x="${bx.toFixed(1)}" y="${(H - padB - bh).toFixed(1)}" width="${bwpx.toFixed(1)}" height="${bh.toFixed(1)}" fill="${mid >= 0 ? 'rgba(63,185,80,.7)' : 'rgba(248,81,73,.7)'}"/>`;
-    }
-    const vline = (v, c, lbl) => (v >= lo && v <= hi) ? `<line x1="${xOf(v).toFixed(1)}" y1="8" x2="${xOf(v).toFixed(1)}" y2="${H - padB}" stroke="${c}" stroke-width="1.5" stroke-dasharray="3,2"/><text x="${xOf(v).toFixed(1)}" y="6" fill="${c}" font-size="9" text-anchor="middle">${lbl}</text>` : '';
-    const svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:#0d1117;border:1px solid #30363d;border-radius:8px">${bars}<line x1="${xOf(0).toFixed(1)}" y1="8" x2="${xOf(0).toFixed(1)}" y2="${H - padB}" stroke="#8b949e" stroke-width="1"/>${vline(R.curMark, '#58a6ff', '现在')}${vline(R.p50, '#e3b341', '中位')}<text x="${padL}" y="${H - 4}" fill="#8b949e" font-size="9">${money(lo)}</text><text x="${W - padL}" y="${H - 4}" fill="#8b949e" font-size="9" text-anchor="end">${money(hi)}</text></svg>`;
-    const tr = (lbl, v, note) => `<tr><td style="padding:4px 10px;color:var(--text2)">${lbl}</td><td style="padding:4px 10px;text-align:right;color:${v >= 0 ? 'var(--green)' : 'var(--red)'};font-weight:700">${money(v)}</td><td style="padding:4px 10px;color:var(--text2);font-size:11px">${note || ''}</td></tr>`;
-    const tbl = `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-top:12px">
-      ${tr('最坏 5% (P5)', R.p5, '95% 概率好于此')}${tr('悲观 (P25)', R.p25, '')}${tr('中位 (P50)', R.p50, '一半概率好于此')}${tr('乐观 (P75)', R.p75, '')}${tr('最好 5% (P95)', R.p95, '仅 5% 概率达到')}
-      <tr><td colspan="3" style="border-top:1px solid #30363d;padding-top:4px"></td></tr>
-      ${tr('期望(均值)', R.mean, '概率加权平均')}
-      <tr><td style="padding:4px 10px;color:var(--text2)">盈利概率</td><td style="padding:4px 10px;text-align:right;color:var(--green);font-weight:700">${pctS(R.pProfit)}</td><td style="padding:4px 10px;color:var(--text2);font-size:11px">到期为正</td></tr>
-      <tr><td style="padding:4px 10px;color:var(--text2)">扛到期 &gt; 现在</td><td style="padding:4px 10px;text-align:right;color:var(--text);font-weight:700">${pctS(R.pBeat)}</td><td style="padding:4px 10px;color:var(--text2);font-size:11px">${zt(`现在 ${money(R.curMark)},继续拿能更好的概率`, `now ${money(R.curMark)}: the chance that holding on ends better`)}</td></tr>
-    </table>`;
-    const updatedAt = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-    body.innerHTML = `<div style="display:flex;align-items:center;gap:8px;margin:10px 0 6px"><div id="probDesc" style="flex:1;font-size:12px;color:var(--text2)">${zt(`蒙特卡洛 ${R.nSims.toLocaleString()} 次模拟「持有到期」组合盈亏:每标的按 IV/DTE 对数正态、用 β 与大盘相关(SPY 波动≈${pctS(R.SPY_VOL)},取自实时 VIX);无方向假设。<b>每小时自动重算一次</b>,或点 🔄。绿=赚 / 红=亏,<span style="color:#58a6ff">蓝线</span>=现在浮盈,<span style="color:#e3b341">黄线</span>=中位。`,
-      `${R.nSims.toLocaleString()} Monte Carlo runs of the portfolio's P/L if everything is held to expiration: each underlying is log-normal from its IV/DTE and tied to the market through β (SPY volatility ≈ ${pctS(R.SPY_VOL)}, from the live VIX); no directional view. <b>Recomputed every hour</b>, or click 🔄. Green = profit / red = loss, <span style="color:#58a6ff">blue line</span> = unrealized P/L now, <span style="color:#e3b341">yellow line</span> = median.`)}</div><span style="flex:none;font-size:10px;color:#6e7681">更新于 ${updatedAt}</span><button onclick="_probForce=true;renderProbView()" style="flex:none;background:#21262d;color:#58a6ff;border:1px solid #30363d;border-radius:6px;padding:3px 10px;font-size:11px;cursor:pointer">&#128260; 重新模拟</button></div>${svg}${tbl}`;
+    let R; try { R = portfolioPnlMC(8000); } catch (e) { body.innerHTML = `<div class="zempty">${zt('模拟失败：', 'The simulation failed: ') + escHtml(e)}</div>`; return; }
+    _probRun = R;
+    if (!R) { body.innerHTML = rkEmpty(); return; }
+    const pctS = x => fmtPct(x * 100);
+    const res = (k, v, sub) => rkFig(k, fmtUsd(v, 0, true), gainCls(v), sub);
+    const at = new Date().toLocaleTimeString(zt('zh-CN', 'en-US'), { hour: '2-digit', minute: '2-digit' });
+    body.innerHTML = `<div class="rk-figs">
+        ${rkFig(zt('到期赚钱的概率', 'Chance of a profit'), pctS(R.pProfit))}
+        ${rkFig(zt('比现在平仓更好的概率', 'Chance that holding beats closing now'), pctS(R.pBeat), '', zt('现在浮动盈亏 ', 'open P/L now ') + fmtUsd(R.curMark, 0, true))}
+        ${res(zt('很差', 'Very bad'), R.p5, zt('5% 的结果比它差', '5% end worse'))}${res(zt('较差', 'Bad'), R.p25, zt('25% 比它差', '25% end worse'))}${res(zt('中间', 'Middle'), R.p50, zt('一半比它差', 'half end worse'))}${res(zt('较好', 'Good'), R.p75, zt('25% 比它好', '25% end better'))}${res(zt('很好', 'Very good'), R.p95, zt('5% 比它好', '5% end better'))}${res(zt('平均', 'Average'), R.mean)}
+      </div>
+      <div class="rk-bar"><p class="rk-text" id="probDesc">${zt(`把全部期权仓位拿到到期，模拟 ${R.nSims.toLocaleString()} 次。每只股票按自己的隐含波动率随机走，并通过 beta 跟着大盘动（SPY 年波动率 ${pctS(R.SPY_VOL)}）。`,
+        `Every option position held to its expiration, simulated ${R.nSims.toLocaleString()} times. Each stock moves at random by its own implied volatility and follows the market through its beta (SPY volatility ${pctS(R.SPY_VOL)} a year).`)}</p>
+        <span class="rk-note" style="padding:0">${zt('算于 ', 'run at ')}${at}</span><button class="zb" onclick="_probForce=true;renderProbView()"><i class="zi s zi-refresh"></i>${zt('重新模拟', 'Run again')}</button></div>
+      <div class="rk-block"><div class="rk-plot dash-chart" id="probPlot"></div></div>`;
     body.dataset.done = '1';
+    drawProbHist();
   }, 30);
+}
+
+function drawProbHist() {
+  const host = document.getElementById('probPlot'), R = _probRun;
+  const W = host ? host.clientWidth : 0, H = host ? host.clientHeight : 0;
+  if (!R || W < 160 || H < 90) return;
+  // Bars on round numbers, one of them starting at zero, so no bar mixes gains with losses.
+  const pad = (R.p95 - R.p5) * 0.12 || 1;
+  const bw = niceStep((R.p95 - R.p5) + 2 * pad, Math.max(12, Math.min(44, Math.round(W / 22))));
+  const lo = Math.floor((R.p5 - pad) / bw) * bw, NB = Math.ceil((R.p95 + pad - lo) / bw);
+  const bins = new Array(NB).fill(0);
+  for (let i = 0; i < R.nSims; i++) { const k = Math.floor((R.pnls[i] - lo) / bw); if (k >= 0 && k < NB) bins[k]++; }
+  const T = 26, B = 24, L = 8, top = Math.max(1, ...bins);
+  const X = v => L + (v - lo) / (NB * bw) * (W - 2 * L), h = n => n / top * (H - T - B);
+  const step = niceStep(NB * bw, Math.max(3, Math.round(W / 110)));
+  let axis = '';
+  for (let v = Math.ceil(lo / step) * step; v < lo + NB * bw; v += step) if (X(v) > 24 && X(v) < W - 24) axis += `<text x="${X(v)}" y="${H - 6}" text-anchor="middle">${fmtUsd(Math.abs(v) < step / 1e6 ? 0 : v)}</text>`;
+  const bars = bins.map((n, i) => `<g data-i="${i}"><rect class="hit" x="${X(lo + i * bw)}" y="${T}" width="${X(lo + bw) - X(lo)}" height="${H - T - B}"/><rect x="${X(lo + i * bw) + 1}" y="${H - B - h(n)}" width="${Math.max(1, X(lo + bw) - X(lo) - 2)}" height="${h(n)}" class="${lo + (i + 0.5) * bw >= 0 ? 'up' : 'down'}"/></g>`).join('');
+  // the two lines to read it against; the left one has its label on the left, so they never cross
+  const mark = (v, cls, text, other) => {
+    if (v < lo || v > lo + NB * bw) return '';
+    const left = X(v) > 130 && (v < other || X(v) > W - 130);
+    return `<line x1="${X(v)}" x2="${X(v)}" y1="4" y2="${H - B}" class="${cls}"/><text x="${X(v) + (left ? -7 : 7)}" y="14" text-anchor="${left ? 'end' : 'start'}" class="name">${text}</text>`;
+  };
+  host.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="${zt('到期盈亏的分布', 'Spread of P/L at expiration')}">${bars}<line x1="0" x2="${W}" y1="${H - B + 0.5}" y2="${H - B + 0.5}" class="zero"/>${axis}
+    ${mark(R.curMark, 'now', zt('现在 ', 'now ') + fmtUsd(R.curMark, 0, true), R.p50)}${mark(R.p50, 'end', zt('中间 ', 'middle ') + fmtUsd(R.p50, 0, true), R.curMark)}</svg>`;
+  host.onpointermove = e => {
+    const g = e.target.closest && e.target.closest('g[data-i]');
+    if (!g) { hideChartTip(); return; }
+    const i = +g.dataset.i;
+    showChartTip(e, `<div class="tt-price">${zt(fmtUsd(lo + i * bw) + ' 到 ' + fmtUsd(lo + (i + 1) * bw), fmtUsd(lo + i * bw) + ' to ' + fmtUsd(lo + (i + 1) * bw))}</div>${zt('占 ' + fmtPct(bins[i] / R.nSims * 100, 1) + ' 的结果', fmtPct(bins[i] / R.nSims * 100, 1) + ' of the results')}`);
+  };
+  host.onpointerleave = hideChartTip;
 }
 async function renderScenarioView() {
   const body = document.getElementById('scenarioBody');
   const strats = (RAW_DATA.strategies || []).filter(s => s.legs && s.legs.length);
-  if (!strats.length) { body.innerHTML = '<div style="padding:24px;color:var(--text2)">当前无持仓</div>'; return; }
-  // β(vs SPY)：与组合希腊面板共用 _pfBeta 缓存（标的集合没变就不重 fetch，60s full_refresh 重渲染时不闪占位）;缺则 1:1
-  const unders = Array.from(new Set(strats.map(s => s.underlying).filter(Boolean))).sort();
-  const key = unders.join(',');
-  if (key !== _pfBeta.key) {
-    body.innerHTML = '<div style="padding:20px;color:var(--text2);font-size:13px">&#9203; 正在计算情景网格（取 β）…</div>';
-    try {
-      const r = await fetch('/api/portfolio/betas?symbols=' + encodeURIComponent(key));
-      const d = await r.json();
-      _pfBeta = { betas: d.betas || {}, spy: d.spy || null, missing: d.missing || [], key };
-    } catch (e) { _pfBeta = { betas: {}, spy: null, missing: [], key }; }
-    if (document.getElementById('riskView').style.display === 'none' || riskTab !== 'scenario') return;
-  }
+  if (!strats.length) { body._html = null; body.innerHTML = rkEmpty(); return; }
+  // β(vs SPY)：和列表下面的图、压测共用 _pfBeta（标的集合没变就不重 fetch）;缺则 1:1
+  if (!_pfBeta.key) body.innerHTML = `<div class="zempty">${zt('正在查各只股票的 beta', 'Loading betas')}</div>`;
+  await loadPfBeta();
+  if (document.getElementById('riskView').style.display === 'none' || riskTab !== 'scenario') return;
   const betas = _pfBeta.betas;
   const betaOf = u => (betas[u] != null ? betas[u] : 1.0);
   const NLV = liveNLV();
-  const money = v => (v >= 0 ? '+$' : '-$') + Math.abs(Math.round(v)).toLocaleString();
 
-  const rows = [];
-  strats.forEach(s => { let a; try { a = analyzeStrategy(s); } catch (e) { return; } rows.push({ s, a, b: betaOf(s.underlying) }); });
-  const moves = [-0.08, -0.05, -0.03, -0.02, -0.01, 0, 0.01, 0.02, 0.03, 0.05, 0.08];
-  const horizons = [{ label: '即刻', d: 0 }, { label: '+3天', d: 3 }, { label: '+7天', d: 7 }];
-  const cell = (mv, d) => {
-    let v = 0;
-    rows.forEach(({ s, a, b }) => {
-      const Sx = Math.max(0.01, s.current_price * (1 + b * mv));
-      const T2 = Math.max(0, a.T - d / 365);
-      v += pnlAtFuture(s, Sx, T2, s.risk_free_rate, a.iv);
-    });
-    return v;
-  };
-  const base = cell(0, 0);
-  const grid = moves.map(mv => horizons.map(h => cell(mv, h.d) - base));
+  const moves = [0.08, 0.05, 0.03, 0.02, 0.01, 0, -0.01, -0.02, -0.03, -0.05, -0.08];
+  const horizons = [[0, zt('现在', 'Now')], [3, zt('3 天后', 'In 3 days')], [7, zt('7 天后', 'In 7 days')]];
+  const book = bookPricer(strats, stockRows());
+  const cell = (mv, d) => book(d, (und, S) => S * (1 + betaOf(und) * mv));
+  const grid = moves.map(mv => horizons.map(h => cell(mv, h[0])));
   const mx = Math.max(1, ...grid.flat().map(Math.abs));
-  const bg = v => { const t = Math.max(-1, Math.min(1, v / mx)); return t >= 0 ? 'rgba(63,185,80,' + (0.10 + 0.55 * t).toFixed(3) + ')' : 'rgba(248,81,73,' + (0.10 + 0.55 * -t).toFixed(3) + ')'; };
-
-  let head = '<tr><th style="padding:6px 10px;text-align:left;color:var(--text2)">SPY \\ 时间</th>';
-  horizons.forEach(h => head += '<th style="padding:6px 14px;text-align:center;color:var(--text2)">' + h.label + '</th>'); head += '</tr>';
-  let trs = '';
-  moves.forEach((mv, i) => {
-    const hot = (mv === -0.05);
-    trs += '<tr><td style="padding:6px 10px;font-weight:700;' + (hot ? 'color:var(--text)' : 'color:var(--text2)') + '">SPY ' + (mv > 0 ? '+' : '') + (mv * 100).toFixed(0) + '%</td>';
-    horizons.forEach((h, j) => {
-      const v = grid[i][j];
-      const pct = NLV > 0 ? '<div style="font-size:10px;opacity:0.7">' + (v / NLV * 100).toFixed(1) + '% NLV</div>' : '';
-      trs += '<td style="padding:6px 14px;text-align:center;background:' + bg(v) + ';font-variant-numeric:tabular-nums" title="SPY ' + (mv * 100).toFixed(0) + '% · ' + h.label + ' → ' + money(v) + '">' +
-        '<div style="font-weight:700">' + money(v) + '</div>' + pct + '</td>';
-    });
-    trs += '</tr>';
-  });
-  const nBeta = rows.filter(r => betas[r.s.underlying] != null).length;
-  body.innerHTML =
-    '<div style="font-size:12px;color:var(--text2);margin:12px 0 8px;line-height:1.6">每格 = 组合相对现在的盈亏。行 = SPY 涨跌（各标的按自身 β 放大），列 = 时间推进（含 Theta）。绿=赚红=亏，越深越大。β 命中 ' + nBeta + '/' + rows.length + ' 票（缺则按 1.0）。<b>仅估算,不含 IV 变化。</b></div>' +
-    '<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:12px;min-width:420px"><thead>' + head + '</thead><tbody>' + trs + '</tbody></table></div>' +
-    '<div style="font-size:11px;color:var(--text2);margin-top:10px">提示:大跌情景看最上几行;若净多头,−5% 那行应明显为红。要把 IV 上涨也叠进来可后续加一列「IV +5pt」。</div>';
+  const miss = _pfBeta.missing.length;
+  const html = `<div class="rk-bar"><p class="rk-text">${zt('全部期权和股票比现在多赚或多亏多少。每只股票按自己的 beta 跟着 SPY 走，时间往后推就少几天时间价值，波动率不变。', 'How much all options and shares gain or lose from here. Each stock follows SPY by its own beta, later columns lose those days of time value, and volatility stays the same.')}${miss ? ' ' + zt(miss + ' 只股票查不到 beta，按 1.0 算。', miss + (miss === 1 ? ' stock has' : ' stocks have') + ' no beta and count as 1.0.') : ''}</p></div>
+    <table class="rk-grid"><thead><tr><th></th>${horizons.map(h => `<th>${h[1]}</th>`).join('')}</tr></thead><tbody>${moves.map((mv, i) =>
+      `<tr><th class="${mv ? '' : 'now'}">${mv ? 'SPY ' + fmtPct(mv * 100, 0, true) : zt('SPY 不动', 'SPY flat')}</th>${grid[i].map(v =>
+        `<td style="background:${pnlColor(v, mx)}"><b>${fmtUsd(v, 0, true)}</b>${NLV > 0 ? `<span>${fmtPct(v / NLV * 100, 1, true)}</span>` : ''}</td>`).join('')}</tr>`).join('')}</tbody></table>
+    ${NLV > 0 ? `<p class="rk-note" style="padding-top:0">${zt('小字是占账户净值的百分比。', 'Small figures are the share of the account value.')}</p>` : ''}`;
+  if (body._html !== html) { body._html = html; body.innerHTML = html; }
 }
 
 // ── Sector taxonomy (consolidated from idea_e16af.txt → ~28 categories) ──
@@ -2914,9 +3301,9 @@ function sectorOf(ticker) { return SECTOR_MAP[ticker] || 'Other / Uncategorized'
 // Distinct, accessible palette for sector slices. Order is stable so the
 // same sector always gets the same color across renders.
 const SECTOR_COLOR_PALETTE = [
-  '#58a6ff', '#f97583', '#56d364', '#e3b341', '#bc8cff', '#79c0ff',
+  '#4db5f5', '#f97583', '#56d364', '#e3b341', '#bc8cff', '#79c0ff',
   '#ff9e64', '#7ee787', '#ff7b72', '#a5d6ff', '#d2a8ff', '#ffa657',
-  '#3fb950', '#db6d28', '#1f6feb', '#a371f7', '#ff8087', '#33b1ff',
+  '#3fb950', '#db6d28', '#1478be', '#a371f7', '#ff8087', '#33b1ff',
   '#84d2ff', '#ffb86c', '#8be9fd', '#50fa7b', '#bd93f9', '#ff79c6',
   '#f1fa8c', '#6272a4', '#ffb454', '#73d216',
 ];
@@ -2993,49 +3380,35 @@ function openHeatmapView() {
 function exitHeatmapView() {
   document.getElementById('heatmapView').style.display = 'none';
   document.getElementById('dashboardView').style.display = '';
+  hideChartTip();
+  renderDashView();
 }
 
 // Heatmap + P/L 合并的循环切换按钮: 表格 → 🔥热图 → 💵P/L → 表格。
 // 读实际 DOM 可见性(防浏览器返回/back-nav 让状态失步)。
-function toggleHeatmapPnl() {
-  const hv = document.getElementById('heatmapView');
-  const pv = document.getElementById('pnlBarsView');
-  const hmOn = hv && getComputedStyle(hv).display !== 'none';
-  const plOn = pv && getComputedStyle(pv).display !== 'none';
-  if (hmOn) { exitHeatmapView(); openPnlBarsView(); }      // 热图 → P/L
-  else if (plOn) { exitPnlBarsView(); }                    // P/L → 表格
-  else { openHeatmapView(); }                              // 表格 → 热图
+// The list, the heatmap and the P/L bars are three views of the same positions.
+function setPosView(v) {
+  const at = _currentPosView();
+  if (at === 'heatmap') exitHeatmapView();
+  if (at === 'pnlbars') exitPnlBarsView();
+  if (v === 'heatmap') openHeatmapView();
+  else if (v === 'bars') openPnlBarsView();
 }
 
-function _phmFmtMoney(v) {
-  if (v === null || v === undefined || isNaN(v)) return '—';
-  if (Math.abs(v) >= 1e9) return '∞';          // unlimited max profit / loss
-  const a = Math.abs(v);
-  const sign = v < 0 ? '-' : '';
-  if (a >= 1e6) return sign + '$' + (a / 1e6).toFixed(2) + 'M';
-  if (a >= 1e3) return sign + '$' + (a / 1e3).toFixed(2) + 'k';
-  return sign + '$' + a.toFixed(0);
-}
-function _phmFmtPct(v) {
-  if (v === null || v === undefined || isNaN(v)) return '—';
-  return (v >= 0 ? '+' : '') + v.toFixed(2) + '%';
-}
-function _phmColorFor(value, scale) {
-  if (value === null || value === undefined || isNaN(value)) return '#21262d';
-  const x = Math.max(-1, Math.min(1, value / scale));
-  if (Math.abs(x) < 0.001) return '#30363d';
-  if (x > 0) {
-    const r = Math.round(34  + (63 - 34)  * (1 - x));
-    const g = Math.round(96  + (185 - 96) * x);
-    const b = Math.round(34  + (80 - 34)  * (1 - x));
-    return 'rgb(' + r + ',' + g + ',' + b + ')';
-  } else {
-    const a = -x;
-    const r = Math.round(96  + (248 - 96) * a);
-    const g = Math.round(34  + (81 - 34)  * (1 - a));
-    const b = Math.round(34  + (73 - 34)  * (1 - a));
-    return 'rgb(' + r + ',' + g + ',' + b + ')';
-  }
+function _phmFmtMoney(v) { return fmtUsd(v); }
+function _phmFmtPct(v) { return fmtPct(v, Math.abs(v) < 10 ? 1 : 0, true); }
+function _phmColorFor(value, scale) { return value == null || isNaN(value) ? 'rgba(24,28,64,0.6)' : pnlColor(value, scale); }
+
+// What a tile of the heatmap or a bar says when the pointer is on it.
+function posTipHtml(it) {
+  const row = (k, v, cls) => `<div class="tt-row"><span>${k}</span><b class="${cls || ''}">${v}</b></div>`;
+  const both = (pct, usd) => pct == null || !isFinite(pct) ? fmtUsd(usd, 0, true) : fmtUsd(usd, 0, true) + ' (' + _phmFmtPct(pct) + ')';
+  return `<div class="tt-price">${it.underlying} <span>${it.name}</span></div>`
+    + row(zt('正股今天', 'Stock today'), it.stockTodayPct == null ? '-' : _phmFmtPct(it.stockTodayPct), gainCls(it.stockTodayPct))
+    + row(zt('今天盈亏', "Today's P/L"), both(it.optionTodayPct, it.todayPnl), gainCls(it.todayPnl))
+    + row(zt('浮动盈亏', 'Open P/L'), both(it.optionTotalPct, it.unrealizedPnl), gainCls(it.unrealizedPnl))
+    + row(zt('最大亏损', 'Max loss'), fmtUsd(-it.maxLoss)) + row(zt('最大盈利', 'Max profit'), fmtUsd(it.maxProfit))
+    + row(zt('剩余天数', 'Days left'), it.dte);
 }
 
 // Build per-strategy datum: feed `analyzeStrategy()` to get pnl/maxLoss/etc.
@@ -3060,11 +3433,10 @@ function _phmBuildData(sizeMode, colorMode) {
     const spot = s.current_price;
     const stockTodayPct = (prev > 0 && spot > 0) ? ((spot - prev) / prev * 100) : null;
 
-    // Option spread today % change — todayPnl / current spread value
+    // Option spread today % change: today's P/L over what the spread was worth when the day began
     const netDebit = a.netDebit || 0;
-    const currentValue = netDebit + (a.unrealizedPnl || 0);
-    const optionTodayPct = (Math.abs(currentValue) > 1e-6)
-      ? ((a.todayPnl || 0) / Math.abs(currentValue) * 100) : null;
+    const dayStart = a.todayPnl == null || a.unrealizedPnl == null ? 0 : netDebit + a.unrealizedPnl - a.todayPnl;
+    const optionTodayPct = Math.abs(dayStart) > 1e-6 ? a.todayPnl / Math.abs(dayStart) * 100 : null;
 
     // Option spread since-entry % — already exposed as unrealizedPct
     const optionTotalPct = a.unrealizedPct;
@@ -3073,20 +3445,20 @@ function _phmBuildData(sizeMode, colorMode) {
     if (colorMode === 'stock_today')           cval = stockTodayPct;
     else if (colorMode === 'option_today')     cval = optionTodayPct;
     else if (colorMode === 'option_total')     cval = optionTotalPct;
-    else if (colorMode === 'option_total_abs') cval = a.unrealizedPnl || 0;
-    else /* today_abs */                       cval = a.todayPnl || 0;
+    else if (colorMode === 'option_total_abs') cval = a.unrealizedPnl;
+    else /* today_abs */                       cval = a.todayPnl;
 
     items.push({
       idx,
-      name: s.name || '',
+      name: nameAndCode(s),
       underlying: s.underlying || '?',
       sector: sectorOf(s.underlying || ''),
       maxLoss, maxProfit,
-      todayPnl: a.todayPnl || 0,
-      unrealizedPnl: a.unrealizedPnl || 0,
-      unrealizedPct: a.unrealizedPct || 0,
+      todayPnl: a.todayPnl,
+      unrealizedPnl: a.unrealizedPnl,
+      unrealizedPct: a.unrealizedPct,
       stockTodayPct, optionTodayPct, optionTotalPct,
-      dte: a.dte,
+      dte: daysLeft(s.expiration),
       size,
       cval: (cval === null || cval === undefined || !isFinite(cval)) ? 0 : cval,
       cvalMissing: (cval === null || cval === undefined || !isFinite(cval)),
@@ -3125,163 +3497,70 @@ async function renderHeatmapView() {
 
   const sizeMode  = document.getElementById('phmSize').value;
   const colorMode = document.getElementById('phmColor').value;
+  document.getElementById('phmCanvas').classList.toggle('usd', colorMode === 'today_abs');
   const groupBy   = document.getElementById('phmGroup').value;
-
   const items = _phmBuildData(sizeMode, colorMode);
   const canvas = document.getElementById('phmCanvas');
   const svgEl  = document.getElementById('phmSvg');
-  const tip    = document.getElementById('phmTip');
   const empty  = document.getElementById('phmEmpty');
-
-  if (!items.length) {
-    empty.style.display = 'flex';
-    svgEl.innerHTML = '';
-    return;
-  }
-  empty.style.display = 'none';
+  empty.style.display = items.length ? 'none' : 'flex';
+  if (!items.length) { svgEl.innerHTML = ''; return; }
 
   // Color scale — auto-pick based on the actual distribution so single-digit
   // moves don't all wash out to dark green/red.
   const cvals = items.map(it => Math.abs(it.cval)).filter(v => v > 0).sort((a,b) => a - b);
-  let scale;
-  if (colorMode === 'today_abs') {
-    // Dollar P/L — use 90th-percentile abs value, floor at $100, ceil at $5000
-    const p90 = cvals.length ? cvals[Math.floor(cvals.length * 0.9)] : 100;
-    scale = Math.max(100, Math.min(5000, p90 * 1.1));
-  } else {
-    // Percent — sensible bands: ±10% default, expand if larger moves dominate
-    const p90 = cvals.length ? cvals[Math.floor(cvals.length * 0.9)] : 10;
-    scale = Math.max(5, Math.min(50, p90 * 1.1));
-  }
+  const p90 = cvals.length ? cvals[Math.floor(cvals.length * 0.9)] : 0;
+  // Dollars: floor at $100, ceil at $5000. Percent: ±5% at least, ±50% at most.
+  const scale = colorMode === 'today_abs' ? Math.max(100, Math.min(5000, p90 * 1.1)) : Math.max(5, Math.min(50, p90 * 1.1));
 
   const d3 = await _phmEnsureD3();
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
   if (w < 20 || h < 20) return;
-
+  const grouped = groupBy !== 'none';
   const root = d3.hierarchy(_phmBuildHierarchy(items, groupBy))
     .sum(d => d.value || 0)
     .sort((a, b) => (b.value || 0) - (a.value || 0));
+  d3.treemap().size([w, h]).paddingOuter(d => grouped && d.depth === 1 ? 3 : 0)
+    .paddingTop(d => grouped && d.depth === 1 ? 22 : 0)
+    .paddingInner(d => d.depth === 0 && grouped ? 8 : 2).round(true)(root);
 
-  d3.treemap()
-    .size([w, h])
-    .paddingOuter(2)
-    .paddingTop(d => (groupBy !== 'none' && d.depth === 1) ? 16 : 1)
-    .paddingInner(1)
-    .round(true)(root);
-
-  const svg = d3.select(svgEl).attr('viewBox', '0 0 ' + w + ' ' + h)
-                 .attr('preserveAspectRatio', 'none');
+  const svg = d3.select(svgEl).attr('viewBox', '0 0 ' + w + ' ' + h);
   svg.selectAll('*').remove();
-
-  // Group frames (only when grouping is active)
-  if (groupBy !== 'none') {
-    const frames = root.descendants().filter(d => d.depth === 1 && d.children);
-    svg.selectAll('g.phm-frame')
-      .data(frames)
-      .enter().append('g').attr('class', 'phm-frame')
-      .each(function (d) {
-        const g = d3.select(this);
-        g.append('rect')
-          .attr('x', d.x0).attr('y', d.y0)
-          .attr('width', Math.max(0, d.x1 - d.x0))
-          .attr('height', Math.max(0, d.y1 - d.y0))
-          .attr('fill', 'none')
-          .attr('stroke', '#58a6ff').attr('stroke-width', 1.2).attr('rx', 2);
-        if (d.x1 - d.x0 > 60) {
-          g.append('text')
-            .attr('x', d.x0 + 5).attr('y', d.y0 + 11)
-            .attr('fill', '#58a6ff').attr('font-size', 11)
-            .attr('font-weight', 700).attr('font-family', 'system-ui, sans-serif')
-            .text(d.data.name);
-        }
+  if (grouped) {
+    const g = svg.selectAll('g.phm-frame').data(root.children || []).enter().append('g').attr('class', 'phm-frame');
+    g.append('rect').attr('x', d => d.x0 + 0.5).attr('y', d => d.y0 + 0.5).attr('rx', 4)
+      .attr('width', d => Math.max(0, d.x1 - d.x0 - 1)).attr('height', d => Math.max(0, d.y1 - d.y0 - 1));
+    g.append('text').attr('x', d => d.x0 + 8).attr('y', d => d.y0 + 15)
+      .text(d => {
+        const fit = Math.floor((d.x1 - d.x0 - 12) / 6.8), name = d.data.name;
+        return name.length <= fit ? name : fit > 4 ? name.slice(0, fit - 1).replace(/[ /]+$/, '') + '…' : '';
       });
   }
 
-  // Leaves
-  const leaves = root.leaves();
-  const leafG = svg.selectAll('g.phm-leaf')
-    .data(leaves)
-    .enter().append('g').attr('class', 'phm-leaf');
-
-  leafG.append('rect')
-    .attr('x', d => d.x0).attr('y', d => d.y0)
-    .attr('width',  d => Math.max(0, d.x1 - d.x0))
-    .attr('height', d => Math.max(0, d.y1 - d.y0))
-    .attr('fill', d => _phmColorFor(d.data.it.cval, scale))
-    .attr('stroke', '#010409').attr('stroke-width', 0.6)
-    .style('cursor', 'pointer')
-    .on('click', function (event, d) {
-      // enterDetail records the source view (heatmap) BEFORE hiding it, so
-      // "back" returns here. Don't hide heatmapView first — that would make
-      // enterDetail see 'dash' as the source and send back to the main table.
-      if (typeof enterDetail === 'function') enterDetail(d.data.it.idx);
-    })
-    .on('mousemove', function (event, d) {
-      const it = d.data.it;
-      const rect = canvas.getBoundingClientRect();
-      const stockLine = (it.stockTodayPct === null || !isFinite(it.stockTodayPct))
-        ? '<div style="color:#6e7681">Stock today: —</div>'
-        : '<div style="color:' + (it.stockTodayPct >= 0 ? '#3fb950' : '#f85149') + '">' +
-          'Stock today: ' + _phmFmtPct(it.stockTodayPct) + '</div>';
-      const optTodayLine = (it.optionTodayPct === null || !isFinite(it.optionTodayPct))
-        ? ''
-        : '<div style="color:' + (it.optionTodayPct >= 0 ? '#3fb950' : '#f85149') + '">' +
-          'Option today: ' + _phmFmtPct(it.optionTodayPct) +
-          '  (' + _phmFmtMoney(it.todayPnl) + ')</div>';
-      const optTotalLine = (it.optionTotalPct === null || !isFinite(it.optionTotalPct))
-        ? ''
-        : '<div style="color:' + (it.optionTotalPct >= 0 ? '#3fb950' : '#f85149') + '">' +
-          'Option since entry: ' + _phmFmtPct(it.optionTotalPct) +
-          '  (' + _phmFmtMoney(it.unrealizedPnl) + ')</div>';
-      tip.innerHTML =
-        '<div style="font-weight:700;color:#58a6ff;font-size:12px">' + it.underlying + '</div>' +
-        '<div style="color:#8b949e">' + (it.name || '—') + '</div>' +
-        stockLine + optTodayLine + optTotalLine +
-        '<div style="margin-top:3px">Max Loss: ' + _phmFmtMoney(it.maxLoss) +
-        '  ·  Max Profit: ' + _phmFmtMoney(it.maxProfit) +
-        (isFinite(it.dte) ? '  ·  DTE ' + it.dte : '') + '</div>';
-      tip.style.display = 'block';
-      const tx = event.clientX - rect.left + 12;
-      const ty = event.clientY - rect.top + 12;
-      tip.style.left = Math.min(tx, rect.width - tip.offsetWidth - 8) + 'px';
-      tip.style.top  = Math.min(ty, rect.height - tip.offsetHeight - 8) + 'px';
-    })
-    .on('mouseleave', () => { tip.style.display = 'none'; });
-
-  // Labels — show underlying + today's P/L if rect is big enough
-  leafG.append('text')
-    .attr('x', d => (d.x0 + d.x1) / 2)
-    .attr('y', d => (d.y0 + d.y1) / 2 - 2)
-    .attr('text-anchor', 'middle')
-    .attr('font-family', 'system-ui, sans-serif')
-    .attr('font-weight', 700)
-    .attr('fill', '#ffffff')
-    .attr('pointer-events', 'none')
-    .each(function (d) {
-      const w = d.x1 - d.x0, h = d.y1 - d.y0;
-      if (w < 28 || h < 18) { this.remove(); return; }
-      const fs = Math.min(15, Math.max(9, Math.min(w / 4.2, h / 2.6)));
-      d3.select(this).attr('font-size', fs).text(d.data.it.underlying);
+  const leaf = svg.selectAll('g.phm-leaf').data(root.leaves()).enter().append('g').attr('class', 'phm-leaf')
+    // enterDetail records this view before it hides it, so Back returns here
+    .on('click', (event, d) => { hideChartTip(); enterDetail(d.data.it.idx); })
+    .on('pointermove', (event, d) => showChartTip(event, posTipHtml(d.data.it)))
+    .on('pointerleave', hideChartTip);
+  leaf.append('rect').attr('x', d => d.x0).attr('y', d => d.y0).attr('rx', 3)
+    .attr('width', d => Math.max(0, d.x1 - d.x0)).attr('height', d => Math.max(0, d.y1 - d.y0))
+    .attr('fill', d => _phmColorFor(d.data.it.cvalMissing ? null : d.data.it.cval, scale));
+  // The ticker, the number the color stands for, and the name of the position, as far as they fit
+  leaf.each(function (d) {
+    const bw = d.x1 - d.x0, bh = d.y1 - d.y0, it = d.data.it;
+    if (bw < 34 || bh < 20) return;
+    const fs = Math.max(11, Math.min(26, bw / 7, bh / 4));
+    const val = it.cvalMissing ? zt('没有数据', 'no data') : colorMode === 'today_abs' ? fmtUsd(it.todayPnl, 0, true) : _phmFmtPct(it.cval);
+    const lines = [[it.underlying, fs, 600]];
+    if (bh > fs * 2.8 && bw > 52) lines.push([val, Math.max(11, fs * 0.72), 500]);
+    if (bh > fs * 4.2 && bw > it.name.length * 7 + 14) lines.push([it.name, 12, 400]);
+    const tall = lines.reduce((t, l) => t + l[1] * 1.35, 0);
+    let y = (d.y0 + d.y1) / 2 - tall / 2;
+    lines.forEach(l => {
+      y += l[1] * 1.35;
+      d3.select(this).append('text').attr('x', (d.x0 + d.x1) / 2).attr('y', y - l[1] * 0.35).attr('font-size', l[1]).attr('font-weight', l[2]).text(l[0]);
     });
-
-  leafG.append('text')
-    .attr('x', d => (d.x0 + d.x1) / 2)
-    .attr('y', d => (d.y0 + d.y1) / 2 + 12)
-    .attr('text-anchor', 'middle')
-    .attr('font-family', 'system-ui, sans-serif')
-    .attr('font-weight', 600)
-    .attr('fill', 'rgba(255,255,255,0.92)')
-    .attr('pointer-events', 'none')
-    .each(function (d) {
-      const w = d.x1 - d.x0, h = d.y1 - d.y0;
-      if (w < 60 || h < 42) { this.remove(); return; }
-      const it = d.data.it;
-      const txt = (colorMode === 'today_abs')
-        ? _phmFmtMoney(it.todayPnl)
-        : (it.cvalMissing ? '—' : _phmFmtPct(it.cval));
-      d3.select(this).attr('font-size', Math.min(12, w / 6)).text(txt);
-    });
+  });
 }
 
 // ── P/L Bars view ──────────────────────────────────────────────────────────
@@ -3307,143 +3586,58 @@ function openPnlBarsView() {
 function exitPnlBarsView() {
   document.getElementById('pnlBarsView').style.display = 'none';
   document.getElementById('dashboardView').style.display = '';
+  hideChartTip();
+  renderDashView();
 }
 
-async function renderPnlBarsView() {
+function renderPnlBarsView() {
   const view = document.getElementById('pnlBarsView');
   if (!view || view.style.display === 'none') return;
 
   const metric  = document.getElementById('pbMetric').value;   // option_total|option_total_abs|option_today|today_abs|stock_today
   const isMoney = (metric === 'today_abs' || metric === 'option_total_abs');
+  document.getElementById('pbCanvas').classList.toggle('usd', isMoney);
   // _phmBuildData sets it.cval to the chosen metric. sizeMode only gates which
   // positions survive (size>0); 'maxloss' is the most inclusive. Drop positions
   // whose metric can't be computed (e.g. no prev-close) — can't rank a blank.
-  const items = _phmBuildData('maxloss', metric)
-    .filter(it => !it.cvalMissing && isFinite(it.cval))
-    .sort((a, b) => b.cval - a.cval);
-
+  const every = _phmBuildData('maxloss', metric);
+  const items = every.filter(it => !it.cvalMissing && isFinite(it.cval)).sort((a, b) => b.cval - a.cval);
   const canvas = document.getElementById('pbCanvas');
   const svgEl  = document.getElementById('pbSvg');
-  const tip    = document.getElementById('pbTip');
   const empty  = document.getElementById('pbEmpty');
-
+  empty.style.display = items.length ? 'none' : 'flex';
   if (!items.length) {
-    empty.style.display = 'flex';
-    if (svgEl) svgEl.innerHTML = '';
+    empty.textContent = every.length ? zt('这些仓位现在算不出这个数', 'This number is not available for these positions right now') : zt('还没有持仓', 'No positions yet');
+    svgEl.innerHTML = '';
     return;
   }
-  empty.style.display = 'none';
-
-  const d3 = await _phmEnsureD3();
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
   if (w < 20 || h < 20) return;
 
-  const fmtVal = isMoney ? _phmFmtMoney : _phmFmtPct;
-  const GREEN = '#3fb950', RED = '#f85149';
-
-  // Reserve a bottom strip for vertical ticker labels so loss bars (which point
-  // down) never collide with them.
-  const M = { top: 24, right: 14, bottom: 52, left: 14 };
-  const plotW = Math.max(10, w - M.left - M.right);
-  const plotH = Math.max(10, h - M.top - M.bottom);
-
-  // y domain — always include 0 so the zero axis is meaningful. Pad 12%.
-  let vmax = d3.max(items, d => d.cval);
-  let vmin = d3.min(items, d => d.cval);
-  if (vmax < 0) vmax = 0;
-  if (vmin > 0) vmin = 0;
-  if (vmax === vmin) { vmax = vmax || 1; vmin = vmin || -1; }
-  const pad = (vmax - vmin) * 0.12 || 1;
-  const y = d3.scaleLinear().domain([vmin - pad, vmax + pad]).range([M.top + plotH, M.top]);
-  const x = d3.scaleBand().domain(items.map((_, i) => i))
-              .range([M.left, M.left + plotW]).padding(0.18);
-  const bw = x.bandwidth();
-  const zeroY = y(0);
-
-  const svg = d3.select(svgEl).attr('viewBox', '0 0 ' + w + ' ' + h)
-                 .attr('preserveAspectRatio', 'none');
-  svg.selectAll('*').remove();
-
-  // Zero axis line
-  svg.append('line')
-    .attr('x1', M.left).attr('x2', M.left + plotW)
-    .attr('y1', zeroY).attr('y2', zeroY)
-    .attr('stroke', '#484f58').attr('stroke-width', 1);
-
-  const showLabels = bw >= 16;   // only label bars/tickers when columns are wide enough
-
-  const bars = svg.selectAll('g.pb-bar').data(items).enter()
-    .append('g').attr('class', 'pb-bar').style('cursor', 'pointer')
-    .on('click', (event, d) => { if (typeof enterDetail === 'function') enterDetail(d.idx); })
-    .on('mousemove', function (event, d) {
-      const rect = canvas.getBoundingClientRect();
-      const stockLine = (d.stockTodayPct === null || !isFinite(d.stockTodayPct)) ? '' :
-        '<div style="color:' + (d.stockTodayPct >= 0 ? GREEN : RED) + '">Stock today: ' +
-        _phmFmtPct(d.stockTodayPct) + '</div>';
-      const optTodayLine = (d.optionTodayPct === null || !isFinite(d.optionTodayPct)) ? '' :
-        '<div style="color:' + (d.optionTodayPct >= 0 ? GREEN : RED) + '">Option today: ' +
-        _phmFmtPct(d.optionTodayPct) + '  (' + _phmFmtMoney(d.todayPnl) + ')</div>';
-      const optTotalLine = (d.optionTotalPct === null || !isFinite(d.optionTotalPct)) ? '' :
-        '<div style="color:' + (d.optionTotalPct >= 0 ? GREEN : RED) + '">Option since entry: ' +
-        _phmFmtPct(d.optionTotalPct) + '  (' + _phmFmtMoney(d.unrealizedPnl) + ')</div>';
-      tip.innerHTML =
-        '<div style="font-weight:700;color:#58a6ff;font-size:12px">' + d.underlying + '</div>' +
-        '<div style="color:#8b949e">' + (d.name || '—') + '</div>' +
-        stockLine + optTodayLine + optTotalLine +
-        '<div style="margin-top:3px">Max Loss: ' + _phmFmtMoney(d.maxLoss) +
-        '  ·  Max Profit: ' + _phmFmtMoney(d.maxProfit) +
-        (isFinite(d.dte) ? '  ·  DTE ' + d.dte : '') + '</div>';
-      tip.style.display = 'block';
-      const tx = event.clientX - rect.left + 12;
-      const ty = event.clientY - rect.top + 12;
-      tip.style.left = Math.min(tx, rect.width - tip.offsetWidth - 8) + 'px';
-      tip.style.top  = Math.min(ty, rect.height - tip.offsetHeight - 8) + 'px';
-    })
-    .on('mouseleave', () => { tip.style.display = 'none'; });
-
-  // Bar: from the zero line out to the value.
-  bars.append('rect')
-    .attr('x', (d, i) => x(i))
-    .attr('y', d => Math.min(zeroY, y(d.cval)))
-    .attr('width', bw)
-    .attr('height', d => Math.max(1, Math.abs(y(d.cval) - zeroY)))
-    .attr('rx', Math.min(2, bw / 3))
-    .attr('fill', d => d.cval >= 0 ? GREEN : RED);
-
-  if (showLabels) {
-    // Value at the bar tip (above for profit, below for loss).
-    bars.append('text')
-      .attr('x', (d, i) => x(i) + bw / 2)
-      .attr('y', d => d.cval >= 0 ? y(d.cval) - 4 : y(d.cval) + 11)
-      .attr('text-anchor', 'middle')
-      .attr('font-family', 'system-ui, sans-serif')
-      .attr('font-size', Math.min(11, Math.max(8, bw / 3.2)))
-      .attr('font-weight', 700)
-      .attr('fill', d => d.cval >= 0 ? GREEN : RED)
-      .attr('pointer-events', 'none')
-      .text(d => fmtVal(d.cval));
-
-    // Ticker — vertical, in the reserved bottom strip (below all bars).
-    bars.append('text')
-      .attr('transform', (d, i) => 'translate(' + (x(i) + bw / 2) + ',' + (M.top + plotH + 6) + ') rotate(90)')
-      .attr('text-anchor', 'start')
-      .attr('dominant-baseline', 'middle')
-      .attr('font-family', 'system-ui, sans-serif')
-      .attr('font-size', Math.min(10, Math.max(8, bw / 2.8)))
-      .attr('font-weight', 600)
-      .attr('fill', '#8b949e')
-      .attr('pointer-events', 'none')
-      .text(d => d.underlying);
-  } else {
-    // Too many positions to label every bar — say so (hover still has detail)
-    // rather than leaving the axis mysteriously blank.
-    svg.append('text')
-      .attr('x', M.left).attr('y', M.top - 9)
-      .attr('font-family', 'system-ui, sans-serif').attr('font-size', 10)
-      .attr('fill', '#6e7681')
-      .text(items.length + ' positions · hover a bar for detail');
-  }
+  const fmt = v => isMoney ? fmtUsd(v, 0, true) : _phmFmtPct(v);
+  let hi = Math.max(0, ...items.map(d => d.cval)), lo = Math.min(0, ...items.map(d => d.cval));
+  if (hi === lo) { hi = 1; lo = -1; }
+  const step = niceStep(hi - lo, Math.max(3, Math.round(h / 80)));
+  hi = Math.ceil(hi / step) * step; lo = Math.floor(lo / step) * step;
+  const axis = v => isMoney ? fmtUsd(v) : fmtPct(v, step < 1 ? 1 : 0);
+  const ticks = []; for (let v = lo; v <= hi + step / 2; v += step) ticks.push(Math.abs(v) < step / 1e6 ? 0 : v);
+  const L = Math.max(...ticks.map(v => axis(v).length)) * 7 + 14, T = 22, B = 48;
+  const Y = v => T + (hi - v) / (hi - lo) * (h - T - B);
+  const band = (w - L) / items.length, bw = Math.min(110, Math.max(2, band * 0.62));
+  const named = band >= 40;      // narrower columns have no room for a ticker; the tooltip has it
+  svgEl.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+  svgEl.innerHTML = ticks.map(v => `<line x1="${L}" x2="${w}" y1="${Y(v)}" y2="${Y(v)}" class="${v === 0 ? 'zero' : 'grid'}"/><text x="${L - 8}" y="${Y(v) + 4}" text-anchor="end" class="small">${axis(v)}</text>`).join('')
+    + items.map((d, i) => {
+      const x = L + band * (i + 0.5), up = d.cval >= 0, y = Y(d.cval), len = Math.max(1, Math.abs(y - Y(0)));
+      const sub = band > d.name.length * 6.4 ? `<text x="${x}" y="${h - 8}" text-anchor="middle" class="small">${d.name}</text>` : '';
+      return `<g class="pb-bar" data-i="${i}"><rect class="hit" x="${L + band * i}" y="0" width="${band}" height="${h}"/>
+        <rect x="${x - bw / 2}" y="${up ? y : Y(0)}" width="${bw}" height="${len}" rx="${Math.min(3, bw / 4)}" fill="var(${up ? '--green' : '--red'})"/>`
+        + (named ? `<text x="${x}" y="${up ? y - 7 : y + 16}" text-anchor="middle" class="val">${fmt(d.cval)}</text><text x="${x}" y="${h - 25}" text-anchor="middle">${d.underlying}</text>${sub}` : '') + '</g>';
+    }).join('');
+  const at = e => { const g = e.target.closest && e.target.closest('.pb-bar'); return g ? items[+g.dataset.i] : null; };
+  svgEl.onpointermove = e => { const d = at(e); if (d) showChartTip(e, posTipHtml(d)); else hideChartTip(); };
+  svgEl.onpointerleave = hideChartTip;
+  svgEl.onclick = e => { const d = at(e); if (d) { hideChartTip(); enterDetail(d.idx); } };
 }
 
 // Wire up the 30/90/52W toggle. Idempotent — safe to call on every overview
@@ -3485,7 +3679,7 @@ function renderEventsPanel() {
     if (!_ovEventsInflight) {
       _ovEventsInflight = fetch('/api/major-events?days=30')
         .then(r => r.json())
-        .then(d => { _ovEventsCache = d; _ovEventsInflight = null; renderEventsPanel(); })
+        .then(d => { _ovEventsCache = zeusSafe(d); _ovEventsInflight = null; renderEventsPanel(); })
         .catch(() => { _ovEventsInflight = null; host.innerHTML = '<div class="ov-corr-loading">Failed to load events.</div>'; });
     }
     return;
@@ -3871,11 +4065,7 @@ function corrBandHtml() {
   return `<div class="ov-corr-band" style="left:${left}%;width:${width}%"></div>`;
 }
 
-function fmtSign(v, digits) {
-  digits = digits || 0;
-  const s = v >= 0 ? '+' : '-';
-  return `${s}$${Math.abs(v).toFixed(digits)}`;
-}
+function fmtSign(v, digits) { return fmtUsd(v, digits, true); }
 
 // Sort state for risk table
 let riskSort = { col: 'worst2', dir: 'asc' };  // most-negative (worst) first by default
@@ -3897,19 +4087,20 @@ function buildRiskRows() {
     const st2 = computeStressTest(s, a, 2.0);
     const vc = computeVarCvar(s, a);
     const ep = expectedProfitAtExpiry(s, s.current_price, s.risk_free_rate, a.iv || s.iv || 0.3, a.maxProfit);
+    const priced = v => s.current_price > 0 ? v : null;      // no stock price: a loss of $0 would be a false comfort
     rows.push({
       idx: i,
-      name: `${s.underlying} ${s.name}`,
+      name: `${s.underlying} ${nameAndCode(s)}`,
       iv: a.iv || s.iv || 0,
-      dte: a.dte,
-      move: st1.move,
-      worst1: st1.worst,
-      worst2: st2.worst,
-      var: vc.var,
-      cvar: vc.cvar,
+      dte: daysLeft(s.expiration),
+      move: priced(st1.move),
+      worst1: priced(st1.worst),
+      worst2: priced(st2.worst),
+      var: priced(vc.var),
+      cvar: priced(vc.cvar),
       maxloss: a.maxLoss,
       maxprofit: a.maxProfit,
-      captured: (a.maxProfit > 0 && a.maxProfit < 1e9) ? (a.unrealizedPnl / a.maxProfit) : (a.maxProfit >= 1e9 ? Infinity : 0),
+      captured: a.unrealizedPnl != null && a.maxProfit > 0 && a.maxProfit < 1e9 ? a.unrealizedPnl / a.maxProfit : null,
       pnl: a.unrealizedPnl,
       netDebit: a.netDebit,
       ev: ep.ev,
@@ -3920,6 +4111,12 @@ function buildRiskRows() {
   return rows;
 }
 
+function riskCols() {
+  return { name: zt('仓位', 'Position'), iv: 'IV', dte: zt('剩余天数', 'Days left'), move: zt('1σ 波动', '1σ move'), worst1: zt('1σ 最差', '1σ worst'), worst2: zt('2σ 最差', '2σ worst'),
+           var: 'VaR 95%', cvar: 'CVaR 95%', maxloss: zt('最大亏损', 'Max loss'), maxprofit: zt('最大盈利', 'Max profit'), captured: zt('已赚到', 'Captured'),
+           pop: zt('盈利概率', 'Chance'), pmax: zt('赚满概率', 'Chance of max') };
+}
+
 function renderRiskView() {
   // 子tab 分发：full_refresh/softRefresh 只调这一个入口，按当前子tab重渲染
   if (riskTab === 'time') { renderTimeView(); return; }
@@ -3928,6 +4125,8 @@ function renderRiskView() {
   const NLV = liveNLV();
   const cash = (RAW_DATA.balance && RAW_DATA.balance.cash_balance) || 0;
   const rows = buildRiskRows();
+  document.getElementById('riskPaneStress').classList.toggle('none', !rows.length);
+  if (!rows.length) return;   // no rows of $0 for a book that is empty
   const b = _ckBand();   // regime 自适应止盈带(牛 70/80 · 震荡 50/60 · 中性 65/75)
 
   // Sort
@@ -3935,16 +4134,14 @@ function renderRiskView() {
   const mul = dir === 'asc' ? 1 : -1;
   rows.sort((a, b) => {
     if (col === 'name') return mul * a.name.localeCompare(b.name);
-    return mul * ((a[col]||0) - (b[col]||0));
+    return cmpKnown(a[col], b[col], mul);
   });
-
-  // Update header arrows
-  const arw = dir === 'asc' ? ' &#9650;' : ' &#9660;';
+  const labels = riskCols();
   document.querySelectorAll('#riskTable th').forEach(th => {
     const c = th.dataset.rsort;
-    const base = th.innerHTML.replace(/ [&#▲▼9650;▼9660;]+$/, '').replace(/ ▲$| ▼$/, '');
-    if (!th.dataset.rlabel) th.dataset.rlabel = base;
-    th.innerHTML = th.dataset.rlabel + (c === col ? arw : '');
+    const head = labels[c] + (c === col ? `<i class="zi s zi-${dir === 'asc' ? 'up' : 'down'}"></i>` : '');
+    if (th._head !== head) { th._head = head; th.innerHTML = head; }   // an unchanged header keeps its ? icon
+    th.classList.toggle('sorted', c === col);
   });
 
   // Compute totals (order-independent so use unsorted sum)
@@ -3961,56 +4158,42 @@ function renderRiskView() {
   });
 
   // Render rows
-  const col2 = v => v >= 0 ? 'var(--green)' : 'var(--red)';
-  let rowsHtml = '';
-  rows.forEach(r => {
-    const dteStr = r.dte < 1 ? r.dte.toFixed(1)+'d' : Math.round(r.dte)+'d';
-    const mlStr = r.maxloss <= -1e9 ? '&minus;∞' : fmtSign(r.maxloss);
-    rowsHtml += `<tr onclick="enterDetail(${r.idx})" style="cursor:pointer">
-      <td><div class="dash-name">${r.name}</div></td>
-      <td>${(r.iv*100).toFixed(0)}%</td>
-      <td>${dteStr}</td>
-      <td>±$${r.move.toFixed(2)}</td>
-      <td style="color:${col2(r.worst1)}">${fmtSign(r.worst1)}</td>
-      <td style="color:${col2(r.worst2)}">${fmtSign(r.worst2)}</td>
-      <td style="color:${col2(r.var)}">${fmtSign(r.var)}</td>
-      <td style="color:${col2(r.cvar)}">${fmtSign(r.cvar)}</td>
-      <td style="color:var(--red)">${mlStr}</td>
-      <td style="color:var(--green)">${r.maxprofit >= 1e9 ? '∞' : (r.maxprofit > 0 ? '$'+r.maxprofit.toFixed(0) : fmtSign(r.maxprofit))}</td>
-      <td style="color:${r.captured===Infinity?'var(--text2)':(r.captured>=b.soft?'var(--green)':r.captured>=b.near?'#d29922':'var(--text)')};font-weight:600">${r.captured===Infinity?'∞':((r.maxprofit>0&&r.maxprofit<1e9)?(r.captured*100).toFixed(0)+'%':'—')}</td>
-      <td style="color:${(r.pop||0)>=60?'var(--green)':(r.pop||0)>=40?'#d29922':'var(--text)'}">${r.pop!=null?r.pop.toFixed(0)+'%':'—'}</td>
-      <td style="color:${(r.pmax!=null&&r.pmax>=0.5)?'var(--green)':'var(--text2)'}">${r.pmax!=null?(r.pmax*100).toFixed(0)+'%':'—'}</td>
-    </tr>`;
-  });
+  const usd = v => `<td class="${gainCls(v)}">${fmtSign(v)}</td>`;
+  const rowsHtml = rows.map(r => `<tr onclick="enterDetail(${r.idx})">
+      <td><b>${r.name.split(' ')[0]}</b> ${r.name.split(' ').slice(1).join(' ')}</td>
+      <td>${fmtPct(r.iv * 100)}</td><td>${r.dte}</td><td>${r.move == null ? '-' : '±' + fmtUsd(r.move, 2)}</td>
+      ${usd(r.worst1)}${usd(r.worst2)}${usd(r.var)}${usd(r.cvar)}
+      <td>${fmtUsd(r.maxloss)}</td><td>${fmtUsd(r.maxprofit)}</td>
+      <td class="${r.captured >= b.soft ? 'zpos' : ''}">${r.captured == null ? '-' : fmtPct(r.captured * 100)}</td>
+      <td>${fmtPct(r.pop)}</td><td>${r.pmax == null ? '-' : fmtPct(r.pmax * 100)}</td></tr>`).join('')
+    || `<tr><td colspan="13" style="text-align:center">${zt('还没有持仓', 'No positions yet')}</td></tr>`;
 
-  const nlvStr = NLV > 0 ? `$${NLV.toFixed(0)}` : 'N/A';
-  const cashStr = cash > 0 ? `$${cash.toFixed(0)}` : 'N/A';
-  const riskPctNlv = NLV > 0 ? (totActualRisk / NLV * 100).toFixed(1) : '—';
-  const tot2sPctNlv = NLV > 0 ? (Math.abs(tot2s) / NLV * 100).toFixed(1) : '—';
-
-  const sumHtml = `
-    <div class="risk-summary-row"><span class="risk-summary-label">Account Net Liquidating Value (bankroll)</span><span class="risk-summary-value">${nlvStr}</span></div>
-    <div class="risk-summary-row"><span class="risk-summary-label">Cash available</span><span class="risk-summary-value">${cashStr}</span></div>
-    <div class="risk-summary-row"><span class="risk-summary-label">Current unrealized P/L</span><span class="risk-summary-value" style="color:${col2(totPnl)}">${fmtSign(totPnl)}</span></div>
-    <div class="risk-summary-row"><span class="risk-summary-label" id="riskTotalsLabel">Tomorrow 1σ worst (~68% band)</span><span class="risk-summary-value" style="color:${col2(tot1s)}">${fmtSign(tot1s)}</span></div>
-    <div class="risk-summary-row"><span class="risk-summary-label">Tomorrow 2σ worst (~95% band, stress) &nbsp;<span style="color:var(--text2);font-weight:400">${tot2sPctNlv}% of NLV</span></span><span class="risk-summary-value" style="color:${col2(tot2s)}">${fmtSign(tot2s)}</span></div>
-    <div class="risk-summary-row"><span class="risk-summary-label">VaR 95% (1-day)</span><span class="risk-summary-value" style="color:${col2(totVar)}">${fmtSign(totVar)}</span></div>
-    <div class="risk-summary-row"><span class="risk-summary-label">CVaR 95% (1-day expected shortfall)</span><span class="risk-summary-value" style="color:${col2(totCvar)}">${fmtSign(totCvar)}</span></div>
-    <div class="risk-summary-row"><span class="risk-summary-label">Max theoretical loss &nbsp;<span style="color:var(--text2);font-weight:400">${riskPctNlv}% of NLV</span></span><span class="risk-summary-value" style="color:var(--red)">${nUnlimitedLoss ? '&minus;∞' : fmtSign(totMaxLoss)}</span></div>
-  `;
+  const nlvStr = NLV > 0 ? fmtUsd(NLV) : '-';
+  const noPrice = rows.filter(r => r.worst1 == null).map(r => r.name.split(' ')[0]).join(' ');
+  const ofNlv = v => NLV > 0 ? zt('净值的 ' + fmtPct(Math.abs(v) / NLV * 100, 1), fmtPct(Math.abs(v) / NLV * 100, 1) + ' of NLV') : '';
   const captured = totMaxProfit > 0 ? (totPnlBounded / totMaxProfit * 100) : 0;
   const remaining = totMaxProfit - totPnlBounded;
-  const unbNote = nUnbounded > 0 ? ` <span style="color:var(--text2);font-weight:400">${zt(`(${nUnbounded} 个无限上限未计入)`, `(${nUnbounded} with unlimited upside not counted)`)}</span>` : '';
-  const upHtml = `
-    <div style="background:rgba(63,185,80,0.08);border:1px solid rgba(63,185,80,0.35);border-radius:8px;padding:8px 14px;margin-bottom:12px">
-      <div class="risk-summary-row"><span class="risk-summary-label" id="riskUpsideLabel">&#128176; 理想最大盈利(全部持有到期)${unbNote}</span><span class="risk-summary-value" style="color:var(--green)">$${totMaxProfit.toFixed(0)}</span></div>
-      <div class="risk-summary-row"><span class="risk-summary-label">&#127922; 概率加权期望(到期) <span style="color:var(--text2);font-weight:400">— IV/DTE 对数正态加权,无方向假设</span></span><span class="risk-summary-value" style="color:${col2(totEv)}">${fmtSign(totEv)}</span></div>
-      <div class="risk-summary-row"><span class="risk-summary-label">${zt(`当前浮盈 · 已吃到 <b style="color:var(--green)">${captured.toFixed(0)}%</b> 最大利润`, `Unrealized P/L · <b style="color:var(--green)">${captured.toFixed(0)}%</b> of max profit captured`)}</span><span class="risk-summary-value" style="color:${col2(totPnlBounded)}">${fmtSign(totPnlBounded)}</span></div>
-      <div class="risk-summary-row"><span class="risk-summary-label">还能赚到顶(剩余空间)</span><span class="risk-summary-value" style="color:var(--green)">+$${remaining.toFixed(0)}</span></div>
-      <div class="risk-summary-row"><span class="risk-summary-label">&#127919; ${zt(`${Math.round(b.soft*100)}% 软止盈线 <span style="color:var(--text2);font-weight:400">— ${b.label} ${b.zone} 建议落袋(强制 ${Math.round(b.forced*100)}%);随 regime 自适应</span>`, `${Math.round(b.soft*100)}% soft take-profit line <span style="color:var(--text2);font-weight:400">— ${b.label_en}: bank it at ${b.zone} (forced at ${Math.round(b.forced*100)}%); adapts to the regime</span>`)}</span><span class="risk-summary-value" style="color:var(--green)">$${(totMaxProfit*b.soft).toFixed(0)}</span></div>
+  const sum = document.getElementById('riskSummary');
+  const html = `<div class="rk-figs"><span class="h" id="riskTotalsLabel">${zt('明天最差', 'Worst tomorrow')}${noPrice ? `<small>${zt('不含 ' + noPrice + '：没有股价', 'without ' + noPrice + ': no stock price')}</small>` : stockRows().length ? `<small>${zt('只算期权', 'options only')}</small>` : ''}</span>
+      ${rkFig(zt('1σ 最差', '1σ worst'), fmtSign(tot1s), gainCls(tot1s), zt('68% 的日子不会更差', '68% of days are milder'))}
+      ${rkFig(zt('2σ 最差', '2σ worst'), fmtSign(tot2s), gainCls(tot2s), ofNlv(tot2s))}
+      ${rkFig('VaR 95%', fmtSign(totVar), gainCls(totVar), ofNlv(totVar))}
+      ${rkFig('CVaR 95%', fmtSign(totCvar), gainCls(totCvar), zt('最差 5% 的平均', 'average of the worst 5%'))}
+      ${rkFig(zt('账户净值', 'Account value (NLV)'), nlvStr, '', atCostNote())}
+      ${rkFig(zt('现金', 'Cash'), cash > 0 ? fmtUsd(cash) : '-')}
+      ${rkFig(zt('浮动盈亏', 'Open P/L'), fmtSign(totPnl), gainCls(totPnl), zt('只算期权', 'options only'))}
+    </div>
+    <div class="rk-figs"><span class="h" id="riskUpsideLabel">${zt('拿到到期', 'At expiry')}</span>
+      ${rkFig(zt('最多亏', 'Max loss'), nUnlimitedLoss ? '&minus;∞' : fmtSign(totMaxLoss), '', ofNlv(totActualRisk))}
+      ${rkFig(zt('按概率平均', 'Expected result'), fmtSign(totEv), gainCls(totEv))}
+      ${rkFig(zt('最多赚', 'Max profit'), fmtUsd(totMaxProfit), '', nUnbounded ? zt(nUnbounded + ' 个没有上限的没算', nUnbounded + ' without a limit left out') : '')}
+      ${rkFig(zt('已经赚到', 'Captured'), fmtSign(totPnlBounded), gainCls(totPnlBounded), zt('最多赚的 ' + fmtPct(captured), fmtPct(captured) + ' of max profit'))}
+      ${rkFig(zt('还能赚', 'Left to earn'), fmtUsd(remaining))}
+      ${rkFig(zt(Math.round(b.soft * 100) + '% 止盈线', Math.round(b.soft * 100) + '% take-profit line'), fmtUsd(totMaxProfit * b.soft), '', zt(b.label + '，赚到 ' + b.zone + ' 就收', b.label_en + ', close at ' + b.zone))}
     </div>`;
-  document.getElementById('riskSummary').innerHTML = upHtml + sumHtml;
-  document.getElementById('riskBody').innerHTML = rowsHtml;
+  if (sum._html !== html) { sum._html = html; sum.innerHTML = html; }
+  const tbody = document.getElementById('riskBody');
+  if (tbody._html !== rowsHtml) { tbody._html = rowsHtml; tbody.innerHTML = rowsHtml; }
   renderPortfolioGreeks();
 }
 
@@ -4018,40 +4201,65 @@ function renderRiskView() {
 // 全账户合计 vs SPY:净 β加权Delta(SPY当量)、净Theta/天、净Vega、净Gamma,
 // 外加"明天 SPY 涨跌% → 组合盈亏"折线图(逐策略在 β移动后的标的价上用 BSM 重定价)。
 let _pfBeta = { betas: {}, spy: null, missing: [], key: '' };
+let _pfBetaWait = null;
+// Beta of every ticker held, fetched once per set of tickers. True when it had to fetch.
+function loadPfBeta() {
+  const held = (RAW_DATA.strategies || []).map(s => s.underlying).concat(stockRows().map(s => s.symbol)).filter(Boolean);
+  const key = Array.from(new Set(held)).sort().join(',');
+  if (!key || key === _pfBeta.key && !(Date.now() > _pfBeta.again)) return Promise.resolve(false);
+  if (_pfBetaWait && _pfBetaWait.key === key) return _pfBetaWait.done;
+  const done = fetch('/api/portfolio/betas?symbols=' + encodeURIComponent(key)).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(d => { _pfBeta = { betas: d.betas || {}, spy: d.spy || null, missing: (d.missing || []).filter(u => u !== 'SPY'), key }; })   // SPY against itself is 1
+    .catch(() => { _pfBeta = { betas: {}, spy: null, missing: key.split(',').filter(u => u !== 'SPY'), key, again: Date.now() + 60000 }; })   // every beta counts as 1 and the page says so; asked again in a minute
+    .then(() => { _pfBetaWait = null; return true; });
+  _pfBetaWait = { key, done };
+  return done;
+}
+
+// Which stocks the lean comes from, the biggest first, as many as the height has room for.
+function drawLean(lean) {
+  const host = document.getElementById('pfLean');
+  const all = Object.entries(lean).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+  const room = Math.floor((host.clientHeight - 30) / 24);
+  const shown = all.length > 1 && room > 1 ? all.slice(0, room) : [];
+  const top = Math.max(1, ...shown.map(x => Math.abs(x[1]))), neg = shown.some(x => x[1] < 0), pos = shown.some(x => x[1] > 0);
+  const zero = neg && pos ? 50 : neg ? 100 : 0, span = neg && pos ? 50 : 100;
+  const html = shown.length ? `<h3 class="rk-h">${zt('各只股票占多少', 'By stock')}<span>${zt('折成 SPY 的金额', 'in dollars of SPY')}${shown.length < all.length ? zt('，最大的 ' + shown.length + ' 只，共 ' + all.length + ' 只', ', the ' + shown.length + ' largest of ' + all.length) : ''}</span></h3><div>${shown.map(([t, v]) => {
+    const w = Math.abs(v) / top * span;
+    return `<div><b>${t}</b><span><i style="left:${(v < 0 ? zero - w : zero).toFixed(1)}%;width:${Math.max(0.6, w).toFixed(1)}%"></i></span><b class="mine">${fmtUsd(v, 0, true)}</b></div>`;
+  }).join('')}</div>` : '';
+  if (host._html !== html) { host._html = html; host.innerHTML = html; }
+}
 
 async function renderPortfolioGreeks() {
   const host = document.getElementById('portfolioGreeksBlock');
   if (!host) return;
   const strats = (RAW_DATA.strategies || []).filter(s => s.legs && s.legs.length && s.current_price > 0);
-  if (!strats.length) { host.innerHTML = ''; return; }
+  host.style.display = strats.length ? '' : 'none';
+  if (!strats.length) return;
   const NLV = liveNLV();
 
   // 取 beta(按标的集合缓存;变了才重新 fetch)
-  const unders = Array.from(new Set(strats.map(s => s.underlying).filter(Boolean))).sort();
-  const key = unders.join(',');
-  if (key !== _pfBeta.key) {
-    host.innerHTML = '<div style="padding:14px;color:var(--text2);font-size:12px">⏳ 正在计算组合级希腊 + Beta加权…</div>';
-    try {
-      const r = await fetch('/api/portfolio/betas?symbols=' + encodeURIComponent(key));
-      const d = await r.json();
-      _pfBeta = { betas: d.betas || {}, spy: d.spy || null, missing: d.missing || [], key };
-    } catch (e) {
-      _pfBeta = { betas: {}, spy: null, missing: [], key };
-    }
-    if (document.getElementById('riskView').style.display === 'none') return; // 期间切走了
-  }
+  if (!_pfBeta.key) putHtml('pfLeanText', `<p class="rk-text">${zt('正在查各只股票的 beta', 'Loading betas')}</p>`);
+  await loadPfBeta();
+  if (document.getElementById('riskView').style.display === 'none') return; // 期间切走了
   const betaOf = u => (_pfBeta.betas[u] != null ? _pfBeta.betas[u] : 1.0);
 
   // 逐策略:greeks 聚合 + 预存情景重定价参数
-  let netDelta = 0, netTheta = 0, netVega = 0, netGamma = 0, bwdNotional = 0;
-  const params = [];
+  let netTheta = 0, netVega = 0, netGamma = 0, bwdNotional = 0;
+  const lean = {};                                      // dollars of SPY by ticker
   strats.forEach(s => {
     let a; try { a = analyzeStrategy(s); } catch (e) { return; }
     const g = a.greeks;
-    netDelta += g.delta; netTheta += g.theta; netVega += g.vega; netGamma += g.gamma;
+    netTheta += g.theta; netVega += g.vega; netGamma += g.gamma;
     const b = betaOf(s.underlying);
     bwdNotional += g.delta * s.current_price * b;     // $SPY 当量名义
-    params.push({ s, S: s.current_price, r: s.risk_free_rate, iv: a.iv, T: a.T, b });
+    lean[s.underlying] = (lean[s.underlying] || 0) + g.delta * s.current_price * b;
+  });
+  const stocks = stockRows();
+  stocks.forEach(e => {                                // a share is a delta of 1 and has no other Greek
+    const v = e.qty * e.price * betaOf(e.symbol);
+    bwdNotional += v; lean[e.symbol] = (lean[e.symbol] || 0) + v;
   });
   const per1pct = bwdNotional * 0.01;                  // SPY 每 +1% 的组合 $ 变化(线性近似)
   const spy = _pfBeta.spy;
@@ -4060,150 +4268,42 @@ async function renderPortfolioGreeks() {
   // 情景曲线:SPY -6%..+6%,逐策略在 β移动后价位重定价(纯价格冲击,过原点)
   const moves = [];
   for (let m = -0.06; m <= 0.0601; m += 0.0025) moves.push(Math.round(m * 10000) / 10000);
-  const base = params.reduce((acc, p) => acc + pnlAtFuture(p.s, p.S, p.T, p.r, p.iv), 0);
-  const curve = moves.map(m => {
-    let v = 0;
-    params.forEach(p => { v += pnlAtFuture(p.s, Math.max(0.01, p.S * (1 + p.b * m)), p.T, p.r, p.iv); });
-    return v - base;
-  });
+  const book = bookPricer(strats, stocks);
+  const curve = moves.map(m => book(0, (und, S) => S * (1 + betaOf(und) * m)));
   const pnlAt = mv => { const i = moves.findIndex(x => Math.abs(x - mv) < 1e-9); return i >= 0 ? curve[i] : null; };
   const dn2 = pnlAt(-0.02), up2 = pnlAt(0.02);
 
   // ── 渲染 ──
-  const money = v => (v >= 0 ? '+$' : '-$') + Math.abs(Math.round(v)).toLocaleString();
-  const col = v => v >= 0 ? 'var(--green)' : 'var(--red)';
-  const shares = v => (v >= 0 ? '+' : '-') + Math.round(Math.abs(v));
-  const pctNlv = v => NLV > 0 ? (v / NLV * 100).toFixed(1) + '%' : '—';
-
-  const tile = (label, big, bigColor, sub) =>
-    '<div style="flex:1;min-width:148px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 12px">' +
-      '<div style="font-size:11px;color:var(--text2);margin-bottom:3px">' + label + '</div>' +
-      '<div style="font-size:19px;font-weight:800;color:' + bigColor + ';font-variant-numeric:tabular-nums">' + big + '</div>' +
-      '<div style="font-size:10px;color:var(--text2);margin-top:2px;line-height:1.4">' + sub + '</div>' +
-    '</div>';
-
-  const tiles =
-    tile('β加权 Delta（SPY当量）', money(bwdNotional), col(bwdNotional),
-         zt('≈ ' + (spyShares != null ? shares(spyShares) + ' 股SPY' : '—') + ' · SPY每+1%≈ <b style="color:' + col(per1pct) + '">' + money(per1pct) + '</b>',
-            '≈ ' + (spyShares != null ? shares(spyShares) + ' SPY shares' : '—') + ' · each +1% in SPY ≈ <b style="color:' + col(per1pct) + '">' + money(per1pct) + '</b>')) +
-    tile('净 Theta / 天', money(netTheta), col(netTheta),
-         netTheta >= 0 ? zt('每天<b>收</b>时间价值', 'you <b>collect</b> time value every day') : zt('每天<b>付</b>时间价值', 'you <b>pay</b> time value every day')) +
-    tile('净 Vega（每+1vol点）', money(netVega), col(netVega),
-         netVega >= 0 ? zt('净<b>做多</b>波动率', 'net <b>long</b> volatility') : zt('净<b>做空</b>波动率', 'net <b>short</b> volatility')) +
-    tile('净 Gamma', (netGamma >= 0 ? '+' : '') + netGamma.toFixed(1), col(netGamma),
-         zt('曲率 · 市场涨则Delta变' + (netGamma >= 0 ? '多' : '空'), 'curvature · Delta gets ' + (netGamma >= 0 ? 'longer' : 'shorter') + ' as the market rises'));
-
-  const dirWord = bwdNotional >= 0 ? '多' : '空';
+  const usd = (v, d) => `<b class="${gainCls(v)}">${fmtUsd(v, d || 0, true)}</b>`;
+  const long = bwdNotional >= 0;
   const concPct = NLV > 0 ? Math.abs(bwdNotional) / NLV * 100 : 0;
-  let concNote;
-  if (concPct >= 50) concNote = zt(' <b style="color:var(--red)">⚠️ 方向性敞口偏大</b>(净敞口≈NLV的' + concPct.toFixed(0) + '%),小心无意中押同一边。',
-                                   ' <b style="color:var(--red)">⚠️ Large directional exposure</b> (net ≈ ' + concPct.toFixed(0) + '% of NLV): watch out for betting on one side without meaning to.');
-  else if (concPct >= 25) concNote = zt(' 方向性敞口中等(≈NLV的' + concPct.toFixed(0) + '%)。', ' Moderate directional exposure (≈ ' + concPct.toFixed(0) + '% of NLV).');
-  else concNote = zt(' 方向上相对均衡。', ' Fairly balanced in direction.');
+  const shares = spyShares != null ? Math.round(Math.abs(spyShares)) : null;
+  const narr = zt(`整个账户相当于${long ? '买入' : '卖空'} ${fmtUsd(Math.abs(bwdNotional))} 的 SPY${shares != null ? '（' + shares + ' 股）' : ''}。SPY 每涨 1%，大约 ${usd(per1pct)}。`
+      + (dn2 != null ? `SPY 跌 2% 是 ${usd(dn2)}，涨 2% 是 ${usd(up2)}。` : ''),
+    `The account acts like ${long ? 'owning' : 'being short'} ${fmtUsd(Math.abs(bwdNotional))} of SPY${shares != null ? ' (' + shares + ' shares)' : ''}. Each 1% up in SPY is about ${usd(per1pct)}.`
+      + (dn2 != null ? ` SPY down 2% is ${usd(dn2)}, up 2% is ${usd(up2)}.` : ''));
+  const conc = concPct >= 50 ? zt(`方向押得很重，是净值的 ${concPct.toFixed(0)}%。`, `That is a heavy bet on one direction: ${concPct.toFixed(0)}% of NLV.`) : '';
+  const miss = (_pfBeta.missing || []).filter(u => u in lean).length;
+  const line = (k, v, cls, sub) => `<div><span>${k}</span><b class="${cls}">${v}</b><small>${sub}</small></div>`;
 
-  const narr = zt(
-    '你整个仓位 β加权后 <b style="color:' + col(bwdNotional) + '">净' + dirWord + '头 ≈ ' + money(bwdNotional) + ' SPY当量</b>' +
-    (spyShares != null ? '(≈ ' + shares(spyShares) + ' 股SPY)' : '') + '。' +
-    'SPY 明天每 ±1%,组合约 <b style="color:' + col(per1pct) + '">' + money(per1pct) + '</b>;' +
-    (dn2 != null ? '若 SPY −2% 约 <b style="color:' + col(dn2) + '">' + money(dn2) + '</b>(' + pctNlv(dn2) + ' NLV),+2% 约 <b style="color:' + col(up2) + '">' + money(up2) + '</b>。' : '') +
-    concNote +
-    ' 另外时间价值每天 <b style="color:' + col(netTheta) + '">' + money(netTheta) + '</b>,IV每+1点 <b style="color:' + col(netVega) + '">' + money(netVega) + '</b>(净' + (netVega >= 0 ? '做多' : '做空') + '波动率)。',
-    'Beta-weighted, your whole book is <b style="color:' + col(bwdNotional) + '">net ' + (bwdNotional >= 0 ? 'long' : 'short') + ' ≈ ' + money(bwdNotional) + ' in SPY terms</b>' +
-    (spyShares != null ? ' (≈ ' + shares(spyShares) + ' SPY shares)' : '') + '. ' +
-    'Each ±1% move in SPY tomorrow is about <b style="color:' + col(per1pct) + '">' + money(per1pct) + '</b> for the portfolio' +
-    (dn2 != null ? '; SPY −2% is about <b style="color:' + col(dn2) + '">' + money(dn2) + '</b> (' + pctNlv(dn2) + ' of NLV) and +2% about <b style="color:' + col(up2) + '">' + money(up2) + '</b>.' : '.') +
-    concNote +
-    ' Time value adds <b style="color:' + col(netTheta) + '">' + money(netTheta) + '</b> a day, and each +1 point of IV <b style="color:' + col(netVega) + '">' + money(netVega) + '</b> (net ' + (netVega >= 0 ? 'long' : 'short') + ' volatility).');
-
-  host.innerHTML =
-    '<div style="display:flex;align-items:baseline;gap:10px;margin-bottom:8px;flex-wrap:wrap">' +
-      '<h3 id="pfGreeksTitle" style="margin:0;font-size:14px;color:var(--text)">📊 组合级希腊 · Beta加权（全账户合计 vs SPY）</h3>' +
-      '<span style="font-size:11px;color:var(--text2)">' + zt(strats.length + ' 个策略 · ' + unders.length + ' 个标的' +
-        (_pfBeta.missing && _pfBeta.missing.length ? ' · ' + _pfBeta.missing.length + ' 个无beta按1.0' : ''),
-        strats.length + ' strategies · ' + unders.length + ' underlyings' +
-        (_pfBeta.missing && _pfBeta.missing.length ? ' · ' + _pfBeta.missing.length + ' without a beta, counted as 1.0' : '')) + '</span>' +
-    '</div>' +
-    '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">' + tiles + '</div>' +
-    '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;font-size:12.5px;line-height:1.8;color:var(--text);margin-bottom:12px">' + narr + '</div>' +
-    '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 12px 6px">' +
-      '<div style="font-size:12px;color:var(--text2);margin-bottom:4px">明天 SPY 涨跌% → 组合盈亏($,β加权·纯价格冲击)<span style="float:right;font-size:10px;color:var(--text2)">悬停看具体数值</span></div>' +
-      '<div style="position:relative">' +
-        '<canvas id="spyScenCanvas" style="width:100%;height:230px;display:block"></canvas>' +
-        '<div id="spyScenTip" style="position:absolute;pointer-events:none;display:none;background:#0d1117;border:1px solid var(--border);border-radius:4px;padding:3px 7px;font-size:11px;color:var(--text);white-space:nowrap;z-index:6"></div>' +
-      '</div>' +
-    '</div>';
-
-  drawSpyScenario(moves, curve, NLV);
-}
-
-function drawSpyScenario(moves, curve, NLV) {
-  const canvas = document.getElementById('spyScenCanvas');
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  const W = rect.width || 600, H = rect.height || 230;
-  canvas.width = W * dpr; canvas.height = H * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, W, H);
-
-  const pad = { l: 60, r: 16, t: 12, b: 26 };
-  const gW = W - pad.l - pad.r, gH = H - pad.t - pad.b;
-  const xMin = moves[0], xMax = moves[moves.length - 1];
-  let yMin = Math.min(0, ...curve), yMax = Math.max(0, ...curve);
-  const yPad = (yMax - yMin) * 0.14 || 100; yMin -= yPad; yMax += yPad;
-  const X = m => pad.l + (m - xMin) / (xMax - xMin) * gW;
-  const Y = v => pad.t + gH - (v - yMin) / (yMax - yMin) * gH;
-  const fmtY = v => (v >= 0 ? '+$' : '-$') + Math.abs(Math.round(v)).toLocaleString();
-
-  ctx.font = '10px -apple-system,system-ui,monospace';
-  // 横网格 + y 轴标签
-  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-  for (let i = 0; i <= 4; i++) {
-    const v = yMin + (yMax - yMin) * i / 4, y = Y(v);
-    ctx.strokeStyle = 'rgba(120,130,150,0.13)'; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
-    ctx.fillStyle = '#8b949e'; ctx.fillText(fmtY(v), pad.l - 6, y);
-  }
-  // 竖网格 + x 轴标签(整 %)
-  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-  for (let p = -6; p <= 6; p += 2) {
-    const m = p / 100; if (m < xMin - 1e-9 || m > xMax + 1e-9) continue;
-    const x = X(m);
-    ctx.strokeStyle = 'rgba(120,130,150,0.10)'; ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + gH); ctx.stroke();
-    ctx.fillStyle = '#8b949e'; ctx.fillText((p > 0 ? '+' : '') + p + '%', x, pad.t + gH + 6);
-  }
-  // 盈/亏填充(绿上红下)
-  const fillHalf = (above, color) => {
-    ctx.save(); ctx.beginPath();
-    if (above) ctx.rect(pad.l, pad.t, gW, Math.max(0, Y(0) - pad.t));
-    else ctx.rect(pad.l, Y(0), gW, Math.max(0, pad.t + gH - Y(0)));
-    ctx.clip();
-    ctx.beginPath(); ctx.moveTo(X(moves[0]), Y(0));
-    moves.forEach((m, i) => ctx.lineTo(X(m), Y(curve[i])));
-    ctx.lineTo(X(moves[moves.length - 1]), Y(0)); ctx.closePath();
-    ctx.fillStyle = color; ctx.fill(); ctx.restore();
-  };
-  fillHalf(true, 'rgba(63,185,80,0.13)');
-  fillHalf(false, 'rgba(248,81,73,0.13)');
-  // 零线(P&L=0 横、move=0 竖)
-  ctx.setLineDash([4, 3]); ctx.strokeStyle = 'rgba(205,210,220,0.4)'; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(pad.l, Y(0)); ctx.lineTo(W - pad.r, Y(0)); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(X(0), pad.t); ctx.lineTo(X(0), pad.t + gH); ctx.stroke();
-  ctx.setLineDash([]);
-  // 曲线
-  ctx.lineWidth = 2.2; ctx.strokeStyle = '#58a6ff'; ctx.beginPath();
-  moves.forEach((m, i) => { const x = X(m), y = Y(curve[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
-  ctx.stroke();
-  // ±1/±2% 标记点
-  [-0.02, -0.01, 0.01, 0.02].forEach(mv => {
-    const i = moves.findIndex(x => Math.abs(x - mv) < 1e-9); if (i < 0) return;
-    ctx.fillStyle = curve[i] >= 0 ? '#3fb950' : '#f85149';
-    ctx.beginPath(); ctx.arc(X(moves[i]), Y(curve[i]), 3, 0, 6.3); ctx.fill();
+  putHtml('pfLeanText', `<h3 class="rk-h" id="pfGreeksTitle">${zt('整个账户偏哪个方向', 'Which way the account leans')}</h3>
+      <div class="rk-list">
+        ${line(zt('按 beta 折成 SPY', 'In SPY terms (by beta)'), fmtUsd(bwdNotional, 0, true), '', shares != null ? zt((long ? '' : '-') + shares + ' 股 SPY', (long ? '' : '-') + shares + ' SPY shares') : '')}
+        ${line(zt('时间价值每天', 'Theta a day'), fmtUsd(netTheta, 0, true), gainCls(netTheta), netTheta >= 0 ? zt('每天收', 'collected') : zt('每天付', 'paid'))}
+        ${line(zt('波动率每涨 1 点', 'Vega, per point of IV'), fmtUsd(netVega, 0, true), '', netVega >= 0 ? zt('波动率涨对你有利', 'gains when volatility rises') : zt('波动率跌对你有利', 'gains when volatility falls'))}
+        ${line('Gamma', (netGamma > 0 ? '+' : '') + netGamma.toFixed(1), '', netGamma >= 0 ? zt('越涨越偏多', 'longer as prices rise') : zt('越涨越偏空', 'shorter as prices rise'))}
+      </div>
+      <p class="rk-text">${narr}${conc ? ` <span class="warn">${conc}</span>` : ''}</p>`);
+  putHtml('spyPlotTitle', `${zt('SPY 涨跌，整个账户赚亏多少', 'The account as SPY moves')}<span>${miss ? zt(miss + ' 只查不到 beta，按 1.0 算', miss + ' without a beta count as 1.0') : ''}</span>`);
+  drawLean(lean);
+  drawLines(document.getElementById('spyPlot'), {
+    x: moves, lines: [{ y: curve, cls: 'now' }], fill: 0, label: zt('SPY 涨跌时的盈亏', 'P/L as SPY moves'),
+    xTicks: [-0.06, -0.04, -0.02, 0, 0.02, 0.04, 0.06].map(m => [m, m ? fmtPct(m * 100, 0, true) : zt('SPY 不动', 'SPY flat')]),
+    tip: i => `<div class="tt-price">SPY ${Math.abs(moves[i]) < 1e-9 ? zt('不动', 'flat') : fmtPct(moves[i] * 100, 2, true)}</div>${usd(curve[i])}${NLV > 0 ? ' ' + fmtPct(curve[i] / NLV * 100, 1, true) + zt('（占净值）', ' of NLV') : ''}`,
   });
-  canvas._scen = { moves, curve, X, Y, xMin, xMax, NLV, gW, pad };
-  _attachScenHover(canvas);
 }
+
+
 
 function _attachScenHover(canvas) {
   if (canvas._hover) return; canvas._hover = true;
@@ -4226,308 +4326,246 @@ function _attachScenHover(canvas) {
   canvas.addEventListener('mouseleave', () => { const t = document.getElementById('spyScenTip'); if (t) t.style.display = 'none'; });
 }
 
-function generatePriceRange(S, pctRange, steps) {
-  steps = steps || 200;
-  const low = S * (1 - pctRange);
-  const high = S * (1 + pctRange);
-  const step = (high - low) / steps;
-  const prices = [];
-  for (let p = low; p <= high + 0.01; p += step) prices.push(p);
-  return prices;
-}
-
-// Multi-expiration P/L at evaluation date — front-month legs use intrinsic
-// once expired, back-month legs use BSM theo at their remaining T. Same
-// model as analyzeStrategy's max profit/loss block. Required for breakeven
-// and chance-of-profit on calendar/diagonal (single-T intrinsic gave 0
-// values that never crossed zero, hence empty BE / 0% POP).
-function _pnlAtEarliestExp(strat, price, fallbackIv) {
-  const r = strat.risk_free_rate;
-  const legExps = strat.legs.map(l => nyClose(l.exp || strat.expiration));
-  // Slider override (fallbackIv) scales each leg's IV proportionally so
-  // the per-strike skew survives but moving the slider still changes the
-  // P/L curve / breakevens / POP.
-  const ivScale = (strat.iv > 0 && fallbackIv > 0) ? fallbackIv / strat.iv : 1;
-  const legIvs = strat.legs.map(l => (+l.iv > 0 ? +l.iv * ivScale : fallbackIv));
-  const earliestExp = new Date(Math.min(...legExps.map(d => d.getTime())));
-  let pnl = 0;
-  strat.legs.forEach((l, li) => {
-    const T_at = Math.max(0, (legExps[li] - earliestExp) / (365 * 86400000));
-    let val;
-    if (T_at <= 0) {
-      val = l.type === 'C' ? Math.max(0, price - l.strike)
-                           : Math.max(0, l.strike - price);
-    } else {
-      val = bsmPrice(price, l.strike, T_at, r, legIvs[li], l.type);
-    }
-    pnl += (val - l.entry) * l.qty * l.mult;
+// What the legs are worth at a stock price and a moment. Each leg keeps its own expiration and its own IV;
+// the IV slider scales them all together, so the skew survives. What the model misses on a leg at today's
+// price and IV is added back. That correction is for prices near today's: it fades with the distance from
+// the stock's price (gone at about 4 standard deviations) and with time, to zero at the leg's expiration.
+function legPricer(strat, iv) {
+  const S = strat.current_price, r = strat.risk_free_rate, now = Date.now(), year = 365 * 86400000;
+  const scale = (strat.iv > 0 && iv > 0) ? iv / strat.iv : 1;
+  const exps = strat.legs.map(l => nyClose(l.exp || strat.expiration).getTime());      // the true 4pm-ET close, see nyClose
+  const legs = strat.legs.map((l, i) => {
+    const own = +l.iv > 0 ? +l.iv : strat.iv > 0 ? strat.iv : iv, T0 = Math.max(0, (exps[i] - now) / year) || 0, quote = l.mid || l.current;
+    const miss = S > 0 && T0 > 0 && quote ? quote - bsmPrice(S, l.strike, T0, r, own, l.type) : 0;
+    return { l, n: l.qty * l.mult, exp: exps[i], sigma: +l.iv > 0 ? +l.iv * scale : iv, T0, miss, wide: 2 * own * Math.sqrt(T0) };
   });
-  return pnl;
+  const pnl = (price, when) => {
+    let sum = 0;
+    for (const g of legs) {
+      const T = Math.max(0, (g.exp - when) / year) || 0;
+      let value = bsmPrice(price, g.l.strike, T, r, g.sigma, g.l.type);            // intrinsic value once T is 0
+      if (g.miss && T > 0 && price > 0) {
+        const far = Math.log(price / S) / g.wide;
+        value = Math.max(0, value + g.miss * Math.min(1, T / g.T0) * Math.exp(-far * far / 2));
+      }
+      sum += (value - g.l.entry) * g.n;
+    }
+    return sum;
+  };
+  return { S, r, now, legs, pnl, front: Math.min(...exps) };
 }
 
-// pnlOffset shifts the whole curve down by a price-independent cost before
-// solving for zero — used to fold commissions into the breakeven so it agrees
-// with the fee-adjusted Max Loss / Max Profit shown next to it. Defaults to 0,
-// so every existing caller keeps the raw mid-price breakeven.
-function findBreakevens(strat, fallbackIv, pnlOffset) {
-  const S = strat.current_price;
-  const prices = generatePriceRange(S, 0.5, 1000);
-  const breakevens = [];
-  let prevPnl = null;
-  const off = +pnlOffset || 0;
-  const ivFb = (fallbackIv != null) ? fallbackIv : (strat.iv || 0.30);
-  for (const price of prices) {
-    const pnl = _pnlAtEarliestExp(strat, price, ivFb) - off;
-    if (prevPnl !== null && ((prevPnl < 0 && pnl >= 0) || (prevPnl >= 0 && pnl < 0))) {
-      const prevPrice = price - (prices[1] - prices[0]);
-      const ratio = Math.abs(prevPnl) / (Math.abs(prevPnl) + Math.abs(pnl));
-      breakevens.push(prevPrice + ratio * (price - prevPrice));
-    }
-    prevPnl = pnl;
-  }
-  return breakevens;
+// P/L at the first expiration among the legs, as a function of the stock price: the last column of the
+// table. The legs that expire then are worth their intrinsic value, later ones (calendars, diagonals)
+// their Black-Scholes value for the time they have left.
+function frontPayoff(strat, iv, pricer) {
+  const p = pricer || legPricer(strat, iv);
+  return price => p.pnl(price, p.front);
 }
 
-function calcChanceOfProfit(S, breakevens, T, r, iv, strat) {
-  // Sample prices, check which are profitable using multi-expiration P/L,
-  // weight by lognormal density to T_eval (earliest leg expiration).
-  // Guard iv=0 (sigma=0 → density divides by zero → NaN → POP=0%); use a
-  // sensible default so the user still sees a meaningful number.
-  const ivEff = (iv > 0.001) ? iv : 0.30;
-  const legExps = strat.legs.map(l => nyClose(l.exp || strat.expiration));
-  const earliestExp = new Date(Math.min(...legExps.map(d => d.getTime())));
-  const T_eval = Math.max(1e-6, (earliestExp - new Date()) / (365 * 86400000));
-  const prices = generatePriceRange(S, 0.5, 500);
-  let profitableProb = 0;
-  for (let i = 0; i < prices.length - 1; i++) {
-    const pMid = (prices[i] + prices[i+1]) / 2;
-    const width = prices[i+1] - prices[i];
-    const pnl = _pnlAtEarliestExp(strat, pMid, ivEff);
-    if (pnl > 0) {
-      const mu = Math.log(S) + (r - 0.5*ivEff*ivEff)*T_eval;
-      const sig = ivEff * Math.sqrt(T_eval);
-      const lnP = Math.log(pMid);
-      const density = Math.exp(-0.5*Math.pow((lnP-mu)/sig, 2)) / (pMid * sig * Math.sqrt(2*Math.PI));
-      profitableProb += density * width;
+// Prices far above the strikes, where a leg that lives on after the first expiration still has time value.
+// Empty when all legs expire together: then the payoff is a straight line above the top strike.
+function farPrices(p, from) {
+  const later = p.legs.filter(g => g.exp > p.front);
+  if (!later.length) return [];
+  const up = Math.min(8, 5 * Math.max(...later.map(g => g.sigma * Math.sqrt((g.exp - p.front) / (365 * 86400000)))));
+  return Array.from({ length: 60 }, (_, i) => from * Math.exp(up * (i + 1) / 60));
+}
+
+// What the position gains per dollar far above every strike: the shares behind its calls, bought minus sold.
+// Rounded, because multipliers such as 104.6 leave a dust of 1e-14 where nothing is left over.
+function netCallShares(strat) {
+  return Math.round(strat.legs.reduce((t, l) => t + (l.type === 'P' ? 0 : l.qty * l.mult), 0) * 1e6) / 1e6;
+}
+
+// The most and the least the position can make at its first expiration; 1e9 / -1e9 when there is no limit.
+// The payoff turns at the strikes and ends at a price of 0, so those exact points are checked beside a grid
+// that spans every strike, not only the prices around the stock's.
+function frontRange(strat, iv, pricer) {
+  const p = pricer || legPricer(strat, iv), at = frontPayoff(strat, iv, p);
+  const ks = strat.legs.map(l => l.strike).filter(k => k > 0);
+  const lo = Math.max(0.01, Math.min(p.S, ...ks) * 0.5), hi = Math.max(p.S, ...ks) * 1.5, prices = [0, ...ks, ...farPrices(p, hi)];
+  for (let i = 0; i <= 400; i++) prices.push(lo + (hi - lo) * i / 400);
+  let max = -Infinity, min = Infinity;
+  const take = v => { if (v > max) max = v; if (v < min) min = v; };
+  prices.forEach(price => take(at(price)));
+  // Without end the price takes the position up or down with the net number of calls. With none left over
+  // it comes to rest: puts are worth nothing, and the calls differ by their strikes.
+  const calls = netCallShares(strat);
+  if (calls > 0) max = 1e9;
+  else if (calls < 0) min = -1e9;
+  else take(p.legs.reduce((t, g) => t + ((g.l.type === 'C' ? -g.l.strike * Math.exp(-p.r * Math.max(0, (g.exp - p.front) / (365 * 86400000) || 0)) : 0) - g.l.entry) * g.n, 0));
+  return { max, min };
+}
+
+// The price ranges in which the position makes money at its first expiration, lowest first:
+// [[from, to], ...]. 0 and Infinity are open ends, everything else is a breakeven.
+function profitRegions(strat, iv) {
+  const ks = strat.legs.map(l => l.strike).filter(k => k > 0);
+  const pricer = legPricer(strat, iv), pnlAt = frontPayoff(strat, iv, pricer);
+  const near = Math.max(strat.current_price, ...ks) * 1.6, grid = [0, ...ks, ...farPrices(pricer, near)];      // the payoff only turns at a strike
+  for (let i = 1; i <= 400; i++) grid.push(near * i / 400);
+  grid.sort((a, b) => a - b);
+  const top = grid[grid.length - 1];
+  const out = [];
+  let p0 = 0, v0 = pnlAt(0), from = v0 > 0.005 ? 0 : null;
+  for (const p of grid) {
+    const v = pnlAt(p), gains = v > 0.005;
+    if (gains !== (from != null)) {
+      const edge = v === v0 ? p : p0 + (p - p0) * Math.abs(v0) / (Math.abs(v0) + Math.abs(v));
+      if (gains) from = edge;
+      else { out.push([from, edge]); from = null; }
     }
+    p0 = p; v0 = v;
   }
-  if (!isFinite(profitableProb)) return 0;
-  return Math.min(100, Math.max(0, profitableProb * 100));
+  // above every strike the payoff is a straight line with the slope of the net calls
+  const slope = netCallShares(strat);
+  const cross = slope ? top - v0 / slope : 0;
+  if (from != null) out.push([from, cross > top ? cross : Infinity]);
+  else if (cross > top) out.push([cross, Infinity]);
+  return out;
+}
+function regionEdges(regions) {
+  return [].concat(...regions).filter(p => p > 0 && p < Infinity);
+}
+function breakevenText(regions) {
+  const u = v => fmtUsd(v, 2);
+  const last = regions[regions.length - 1];
+  if (!regions.length) return zt('任何价格都亏', 'None: a loss at any price');
+  if (regions.length === 1 && regions[0][0] === 0 && last[1] === Infinity) return zt('任何价格都赚', 'None: a gain at any price');
+  if (regions.length === 2 && regions[0][0] === 0 && last[1] === Infinity)
+    return zt(u(regions[0][1]) + ' 以下或 ' + u(last[0]) + ' 以上', 'Outside ' + u(regions[0][1]) + ' – ' + u(last[0]));
+  return regions.map(([a, b]) => a === 0 ? zt(u(b) + ' 以下', 'Below ' + u(b))
+    : b === Infinity ? zt(u(a) + ' 以上', 'Above ' + u(a))
+    : zt(u(a) + ' 到 ' + u(b) + ' 之间', 'Between ' + u(a) + ' and ' + u(b))).join(zt('，', '; '));
+}
+
+// Chance in % that the stock ends inside the given price ranges after T years: log-normal at the implied
+// volatility with the risk-free rate as drift. null when the price or the volatility is not known.
+function calcChanceOfProfit(S, regions, T, r, iv) {
+  if (!(S > 0) || !(iv > 0)) return null;
+  if (!(T > 0)) return regions.some(([a, b]) => S > a && S < b) ? 100 : 0;
+  const mu = Math.log(S) + (r - 0.5 * iv * iv) * T, sig = iv * Math.sqrt(T);
+  const below = p => p <= 0 ? 0 : p === Infinity ? 1 : normCDF((Math.log(p) - mu) / sig);
+  const p = regions.reduce((t, [a, b]) => t + below(b) - below(a), 0);
+  return Math.min(100, Math.max(0, p * 100));
 }
 
 // 概率加权:到期 P/L 的期望值 + 到达最大盈利的概率。
-// 按对数正态(风险中性 drift=r, IV 隐含分布,无方向性假设)对到期 payoff 积分。
-// 网格 [0.02S, 4S] 比 COP 的 ±50% 宽,基本覆盖全部概率质量;按捕获质量归一化纠正截断。
+// 按对数正态(风险中性 drift=r, IV 隐含分布,无方向性假设)对到期 payoff 积分:±8σ 之间按 σ 等距取点,
+// 所以剩 1 天和剩 2 年一样准。
 function expectedProfitAtExpiry(strat, S, r, iv, maxProfit) {
   if (!(S > 0) || !strat.legs || !strat.legs.length) return { ev: null, pMax: null };
   const ivEff = (iv > 0.001) ? iv : 0.30;
-  const legExps = strat.legs.map(l => nyClose(l.exp || strat.expiration));
-  const T = Math.max(1e-6, (new Date(Math.min(...legExps.map(d => d.getTime()))) - new Date()) / (365 * 86400000));
+  const T = Math.max(1e-6, (Math.min(...strat.legs.map(l => nyClose(l.exp || strat.expiration).getTime())) - Date.now()) / (365 * 86400000));
   const mu = Math.log(S) + (r - 0.5 * ivEff * ivEff) * T;
   const sig = ivEff * Math.sqrt(T);
   if (!(sig > 0)) return { ev: null, pMax: null };
-  const intr = (p, k, t) => t === 'C' ? Math.max(0, p - k) : Math.max(0, k - p);
-  const lo = S * 0.02, hi = S * 4, N = 600, dp = (hi - lo) / N;
+  const at = frontPayoff(strat, iv), N = 1600, dz = 16 / N;
   const bounded = maxProfit > 0 && maxProfit < 1e9;
   const maxThresh = bounded ? maxProfit - Math.max(1, maxProfit * 0.01) : Infinity;
   let ev = 0, pMax = 0, tot = 0;
   for (let i = 0; i < N; i++) {
-    const p = lo + (i + 0.5) * dp;
-    const z = (Math.log(p) - mu) / sig;
-    const prob = (Math.exp(-0.5 * z * z) / (p * sig * Math.sqrt(2 * Math.PI))) * dp;
-    if (!isFinite(prob) || prob <= 0) continue;
-    let payoff = 0;
-    for (const l of strat.legs) payoff += (intr(p, l.strike, l.type) - l.entry) * l.qty * l.mult;
+    const z = -8 + (i + 0.5) * dz, prob = normPDF(z), payoff = at(Math.exp(mu + sig * z));
     ev += payoff * prob; tot += prob;
     if (bounded && payoff >= maxThresh) pMax += prob;
   }
-  if (tot <= 0) return { ev: null, pMax: null };
   return { ev: ev / tot, pMax: bounded ? pMax / tot : null };
 }
 
 // ── P/L Matrix Calculation ──
-function computePLMatrix(strat, rangePct, ivOverride) {
-  const S = strat.current_price;
-  const r = strat.risk_free_rate;
-  const iv = ivOverride != null ? ivOverride : strat.iv;
-  const today = new Date();
-  const expDate = nyClose(strat.expiration);
-  const totalDTE_exact = Math.max(0.01, (expDate - today) / 86400000);  // raw float for calculations
-  const totalDTE = Math.max(1, Math.round(totalDTE_exact));
+// P/L of the position at a stock price and a moment, as the table and the graph show it (see legPricer).
+// Until the first expiration it stays between the max loss and the max profit: what the position is worth
+// before is an average of what it can be worth then, at most a little less for the interest on the way.
+function makePnlPricer(strat, iv) {
+  const p = legPricer(strat, iv), { max, min } = frontRange(strat, iv, p);
+  const paid = p.legs.reduce((t, g) => t + g.l.entry * g.n, 0), interest = Math.exp(-p.r * Math.max(0, (p.front - p.now) / (365 * 86400000) || 0));
+  const today = p.S > 0 ? p.pnl(p.S, p.now) : 0;      // quotes that are themselves beyond the limits are shown as they are
+  const lo = min <= -1e9 ? -Infinity : Math.min(today, min + paid > 0 ? (min + paid) * interest - paid : min);
+  const hi = max >= 1e9 ? Infinity : Math.max(today, max + paid < 0 ? (max + paid) * interest - paid : max);
+  return (price, when) => {
+    const v = p.pnl(price, when);
+    return when < p.front ? Math.min(hi, Math.max(lo, v)) : v;
+  };
+}
 
-  // Generate date/time columns — 20 cols fixed
-  // Compact column count — ~10 time slices keeps the table from sprawling
-  // horizontally. Includes the expiration as the last column.
-  const FIXED_COLS = 10;
-  const dates = [];
-  const dateLabels = [];  // sub-header (time or day number)
-  const monthLabels = []; // group header (day+weekday or month)
-  const dayNames = ['Su','M','Tu','W','Th','F','Sa'];
+// Is the exchange open on this day ('YYYY-MM-DD')? The NYSE's rules for its full-day closings.
+function isTradingDay(iso) {
+  const d = new Date(iso + 'T12:00:00Z'), y = d.getUTCFullYear(), m = d.getUTCMonth() + 1, n = d.getUTCDate(), w = d.getUTCDay();
+  if (w === 0 || w === 6) return false;
+  const on = (month, day) => {                // a fixed date on a Saturday is kept on Friday, on a Sunday on Monday
+    const f = new Date(Date.UTC(y, month - 1, day)), k = f.getUTCDay();
+    f.setUTCDate(day + (k === 6 ? -1 : k === 0 ? 1 : 0));
+    return f.getUTCMonth() + 1 === m && f.getUTCDate() === n;
+  };
+  if (m === 1 && (n === 1 || (n === 2 && w === 1))) return false;      // New Year's Day is never kept on a Friday
+  if (on(6, 19) || on(7, 4) || on(12, 25)) return false;
+  const nth = Math.ceil(n / 7);
+  if (w === 1 && (((m === 1 || m === 2) && nth === 3) || (m === 5 && n > 24) || (m === 9 && nth === 1))) return false;
+  if (w === 4 && m === 11 && nth === 4) return false;
+  // Good Friday: two days before Easter Sunday
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100;
+  const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+  const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - c % 4) % 7, e = h + l - 7 * Math.floor((a + 11 * h + 22 * l) / 451) + 114;
+  const gf = new Date(Date.UTC(y, Math.floor(e / 31) - 1, e % 31 + 1 - 2));
+  return !(gf.getUTCMonth() + 1 === m && gf.getUTCDate() === n);
+}
 
-  const totalHours = (expDate - today) / 3600000;
+function nyDay(ms) {        // the calendar day in New York, 'YYYY-MM-DD'
+  const F = nyDay._f || (nyDay._f = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }));
+  return F.format(new Date(ms));
+}
 
-  // Convert NY ET market hours into the user's local clock — so a CT
-  // user sees columns 8:30am–3:00pm, a PT user sees 6:30am–1:00pm, etc.
-  // ET users see 9:30am–4:00pm unchanged.
-  const _nyToLocalOffsetHrs = (function () {
-    try {
-      const now = new Date();
-      // Same instant, formatted in NY tz
-      const nyStr = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'America/New_York',
-        hour: '2-digit', minute: '2-digit', hour12: false,
-      }).format(now);
-      const [nyH, nyM] = nyStr.split(':').map(Number);
-      const local = now.getHours() + now.getMinutes() / 60;
-      const ny    = nyH + nyM / 60;
-      let diff = local - ny;
-      if (diff > 12)  diff -= 24;  // wrap (e.g. Asia)
-      if (diff < -12) diff += 24;
-      return diff;
-    } catch (_) { return 0; }
-  })();
-  const marketOpen  = 9.5 + _nyToLocalOffsetHrs;  // 9:30 AM ET → user-local
-  const marketClose = 16  + _nyToLocalOffsetHrs;  // 4:00 PM ET → user-local
-  const marketHoursPerDay = marketClose - marketOpen; // 6.5h
+// Days from today (or another day) to a date, as New York counts them, so that every view says the same number.
+function daysLeft(iso, from) {
+  const d = (Date.parse(iso + 'T12:00:00Z') - Date.parse((from || nyDay(Date.now())) + 'T12:00:00Z')) / 86400000;
+  return isNaN(d) ? null : Math.max(0, Math.round(d));
+}
 
-  function _fmt12hr(hr) {
-    let h = Math.floor(hr) % 24;
-    if (h < 0) h += 24;
-    const m = Math.round((hr - Math.floor(hr)) * 60);
-    const ampm = h >= 12 ? 'pm' : 'am';
-    const h12 = h > 12 ? h - 12 : (h === 0 ? 12 : h);
-    return h12 + ':' + (m < 10 ? '0' : '') + m + ampm;
+// Is there a report ahead that the position still goes through? On the day of expiration one after the close comes too late.
+function earningsAhead(s) {
+  const d = s.earnings_date;
+  return !!d && nyClose(d) >= Date.now() && (d < s.expiration || (d === s.expiration && s.earnings_time !== 'AMC'));
+}
+
+// The moments that the table, the date slider and the graph offer: now, up to eight in between, and the
+// expiration. More than two weeks ahead they are closes of trading days; nearer, times within the sessions left.
+// kind: 'now' | 'day' | 'time' | 'exp'; iso: the day in New York.
+function planDates(expiration, now) {
+  const exp = { at: nyClose(expiration), iso: expiration, kind: 'exp' }, end = exp.at.getTime();
+  if (!(end > now)) return [exp];
+  const today = nyDay(now), days = [], MID = 8;
+  for (const d = new Date(today + 'T12:00:00Z'); ; d.setUTCDate(d.getUTCDate() + 1)) {
+    const iso = d.toISOString().slice(0, 10);
+    if (iso > expiration) break;
+    if (isTradingDay(iso)) days.push(iso);
   }
-
-  // Use intra-day sampling whenever trading-day count would fall short of
-  // 10 columns. ~14 calendar days ≈ 10 trading days; beyond that the day
-  // grid has enough headroom for 9 sampled days + 1 expiration = 10 cols.
-  if (totalDTE <= 14) {
-    // SHORT DTE: time-based columns (like OptionStrat)
-    // Collect all remaining market-hours slots in 1-minute granularity so
-    // even a single-day window (DTE=1, 6.5h × 60 = 390 slots) has enough
-    // resolution to sample 9 unique columns + expiration.
-    const slots = [];
-    // Bound the day loop by the expiration CALENDAR day, not the rounded
-    // `totalDTE`. A 0DTE's raw span is <1 day, so Math.round→0 then
-    // Math.max(1,…)→1 forced dayOff to reach 1 = TOMORROW, injecting phantom
-    // next-day columns (14 Tu → 15 W → 14 Tu) whose dt sat past the 4pm-ET
-    // expiry (T_at clamped to 0 → flat intrinsic). Anchor to expDate's date.
-    const _expCal   = new Date(expDate.getFullYear(), expDate.getMonth(), expDate.getDate());
-    const _todayCal = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const _daySpan  = Math.max(0, Math.round((_expCal - _todayCal) / 86400000));
-    for (let dayOff = 0; dayOff <= _daySpan; dayOff++) {
-      const dayDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() + dayOff);
-      if (dayDate.getDay() === 0 || dayDate.getDay() === 6) continue; // skip weekends
-      const dayLabel = dayDate.getDate() + ' ' + dayNames[dayDate.getDay()];
-      const monthLabel = dayDate.toLocaleString('en', {month: 'short'});
-      // Start hour: if today, from now; else from market open
-      let startH = marketOpen;
-      if (dayOff === 0) {
-        const nowH = today.getHours() + today.getMinutes() / 60;
-        startH = Math.max(marketOpen, nowH);
-      }
-      const endH = marketClose;
-      // 1-minute step gives ~390 slots per full trading day — plenty for
-      // the 9-slot sample to land on distinct timestamps.
-      for (let h = startH; h <= endH; h += 1/60) {
-        const dt = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), Math.floor(h), Math.round((h % 1) * 60));
-        slots.push({dt, dayLabel, monthLabel});
-      }
-    }
-    // Sample (FIXED_COLS - 1) slots EVENLY using fractional indexing —
-    // floor-step lost columns on small slot pools (5 slots → 5 cols
-    // instead of forcing 9 distinct samples). round(i × (N−1) / 8)
-    // distributes 9 picks across [0, N−1] with no clipping.
-    const _slotTarget = Math.max(1, FIXED_COLS - 1);
-    if (slots.length > 0) {
-      const denom = Math.max(1, _slotTarget - 1);
-      const seenIdx = new Set();
-      for (let i = 0; i < _slotTarget && dates.length < _slotTarget; i++) {
-        const idx = Math.min(slots.length - 1,
-                             Math.round(i * (slots.length - 1) / denom));
-        if (seenIdx.has(idx)) continue;
-        seenIdx.add(idx);
-        const s = slots[idx];
-        dates.push(s.dt);
-        const hh = s.dt.getHours();
-        const mm = s.dt.getMinutes();
-        const ampm = hh >= 12 ? 'pm' : 'am';
-        const h12 = hh > 12 ? hh - 12 : (hh === 0 ? 12 : hh);
-        dateLabels.push(h12 + ':' + (mm < 10 ? '0' : '') + mm + ampm);
-        monthLabels.push(s.dayLabel);
-      }
-    }
-    // Always include expiration as last column — the true 4pm-ET close instant
-    // (nyClose, == expDate). Same epoch as legExpDates below, so a same-day
-    // (0DTE) leg lands exactly on expiry (daysToExp=0 → intrinsic). The column
-    // LABEL still uses marketClose (local clock, e.g. 3:00pm CT).
-    const _expDt = nyClose(strat.expiration);
-    if (dates.length > 0 && dates[dates.length-1].getTime() !== _expDt.getTime()) {
-      dates.push(_expDt);
-      dateLabels.push(_fmt12hr(marketClose));
-      const expDay = _expDt.getDate() + ' ' + dayNames[_expDt.getDay()];
-      monthLabels.push(expDay);
+  const mid = [];
+  if (end - now > 14 * 86400000) {
+    const ahead = days.filter(iso => iso > today && iso < expiration), n = Math.min(MID, ahead.length);
+    for (let k = 0; k < n; k++) {
+      const iso = ahead[n > 1 ? Math.round(k * (ahead.length - 1) / (n - 1)) : 0];
+      mid.push({ at: nyClose(iso), iso, kind: 'day' });
     }
   } else {
-    // NORMAL DTE: date-based columns.
-    // Skip today's column when the market is closed — at/after 4pm local
-    // (or weekend), the live BSM curve already represents end-of-today, so
-    // a "today" column adds no information vs. the live overlay.
-    const nowH_today = today.getHours() + today.getMinutes() / 60;
-    const dow_today = today.getDay();
-    const isPostClose = (nowH_today >= 16) || dow_today === 0 || dow_today === 6;
-    const startBase = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    if (isPostClose) startBase.setDate(startBase.getDate() + 1);
-
-    // Build the list of TRADING days only (Mon–Fri) between startBase and
-    // expDate. Saturdays and Sundays were showing up as columns ("16Sa",
-    // "17Su") even though the market is closed — confusing and a waste of
-    // a column. Sampling from a weekday-only array fixes that without
-    // changing the per-leg BSM math (which already uses calendar T).
-    const tradingDays = [];
-    {
-      const cursor = new Date(startBase.getTime());
-      while (cursor <= expDate) {
-        const dow = cursor.getDay();
-        if (dow !== 0 && dow !== 6) {
-          tradingDays.push(new Date(cursor.getTime()));
-        }
-        cursor.setDate(cursor.getDate() + 1);
-      }
-    }
-    if (tradingDays.length === 0) tradingDays.push(new Date(startBase.getTime()));
-
-    // Sample exactly (FIXED_COLS - 1) distinct trading days using
-    // fractional indexing across [0, lastIdx] where lastIdx excludes
-    // expiration day (reserved for the 10th column). This guarantees
-    // 10 unique-day columns total — no "13W, 13W" duplicate header
-    // when the last sampled day equals the expiration day.
-    const _colTarget = Math.max(1, FIXED_COLS - 1);
-    const _denom = Math.max(1, _colTarget - 1);
-    const _lastIdx = Math.max(0, tradingDays.length - 2);  // exclude exp day
-    const _seenDayIdx = new Set();
-    for (let i = 0; i < _colTarget; i++) {
-      const idx = (_lastIdx <= 0) ? 0
-                : Math.min(_lastIdx, Math.round(i * _lastIdx / _denom));
-      if (_seenDayIdx.has(idx)) continue;
-      _seenDayIdx.add(idx);
-      const dt = tradingDays[idx];
-      dates.push(dt);
-      dateLabels.push(dt.getDate() + dayNames[dt.getDay()]);
-      monthLabels.push(dt.toLocaleString('en', {month: 'short'}));
-    }
-    // Always include expiration as last column. Dedupe — fractional
-    // sampling can land its 9th pick on the expiration day for short
-    // calendar windows; double-pushing would give 11 cols and a stuttery
-    // last header.
-    if (dates.length === 0 ||
-        dates[dates.length - 1].getTime() !== expDate.getTime()) {
-      dates.push(expDate);
-      dateLabels.push(expDate.getDate() + dayNames[expDate.getDay()]);
-      monthLabels.push(expDate.toLocaleString('en', {month: 'short'}));
+    const left = days.map(iso => { const close = nyClose(iso).getTime(); return { iso, from: Math.max(now, close - 6.5 * 3600000), close }; }).filter(s => s.close > s.from);
+    const total = left.reduce((t, s) => t + s.close - s.from, 0), step = total > 3 * 3600000 ? 300000 : 60000;
+    for (let k = 1; k <= MID; k++) {
+      let t = total * k / (MID + 1);
+      const s = left.find(x => { if (t <= x.close - x.from) return true; t -= x.close - x.from; return false; });
+      if (!s) continue;
+      const at = Math.round((s.from + t) / step) * step;
+      if (at > now && at < end && !mid.some(m => m.at.getTime() === at)) mid.push({ at: new Date(at), iso: s.iso, kind: 'time' });
     }
   }
+  return [{ at: new Date(now), iso: today, kind: 'now' }, ...mid, exp];
+}
+
+function computePLMatrix(strat, rangePct, ivOverride) {
+  const S = strat.current_price;
+  const iv = ivOverride != null ? ivOverride : strat.iv;
+  const plan = planDates(strat.expiration, Date.now());
+  const dates = plan.map(p => p.at);
 
   // Generate price rows — 15-row grid (7 above spot + spot + 7 below).
   // Slightly taller than the previous 11-row "compact" — gives better
@@ -4559,85 +4597,8 @@ function computePLMatrix(strat, rangePct, ivOverride) {
   prices.forEach((p, i) => { const d = Math.abs(p - S); if (d < nearestDist) { nearestDist = d; nearestIdx = i; } });
   prices[nearestIdx] = S;
 
-  // Per-leg expiration dates — calendars/diagonals have legs at different
-  // expirations. Falls back to strat.expiration when leg.exp is missing.
-  // Uses nyClose() = true 4pm-ET close instant (see nyClose for the non-ET
-  // machine bug this prevents). Same epoch as the expiration column `_expDt`,
-  // so a 0DTE leg lands exactly on expiry → daysToExp=0 → intrinsic max profit.
-  const legExpDates = strat.legs.map(l => nyClose(l.exp || strat.expiration));
-
-  // Per-leg IV — when each leg has its own implied vol from the chain
-  // (skew-aware), use it. Otherwise fall back to strat.iv. The single
-  // `iv` arg is treated as a multiplicative SCALE on top of skew so the
-  // IV slider still moves the whole table uniformly — without this, an
-  // override like 60% gets ignored because every leg has its own iv.
-  const _ivScalePm = (strat.iv > 0 && iv > 0) ? iv / strat.iv : 1;
-  const legIvs = strat.legs.map(l => (+l.iv > 0 ? +l.iv * _ivScalePm : iv));
-
-  // Per-leg calibration: adjust BSM so today's column matches actual market
-  // mids. For each leg we calibrate at ITS OWN remaining T_today.
-  const _now = new Date();
-  const legAdj = strat.legs.map((l, li) => {
-    const T_today = Math.max(0, (legExpDates[li] - _now) / (365 * 86400000));
-    const bsmToday = bsmPrice(S, l.strike, T_today, r, legIvs[li], l.type);
-    const actualMid = l.mid || l.current || bsmToday;
-    return actualMid - bsmToday;  // model error per share
-  });
-
-  // Matrix table matches unrealized P/L (pure mark-to-market, no fees) — TastyTrade style
-  const tableFees = 0;
-
-  // Compute P/L matrix — per-leg T per column. After a leg's expiration
-  // date, that leg collapses to intrinsic; longer-dated legs keep BSM
-  // theo value (this is what makes calendar/diagonal P/L move with price).
-  const values = [];
-  for (const price of prices) {
-    const row = [];
-    for (const dt of dates) {
-      let pnl = 0;
-      strat.legs.forEach((l, li) => {
-        const daysToExp_leg = Math.max(0, (legExpDates[li] - dt) / 86400000);
-        const T_leg = daysToExp_leg / 365;
-        let theoPrice;
-        if (T_leg <= 0) {
-          theoPrice = l.type === 'C' ? Math.max(0, price - l.strike)
-                                     : Math.max(0, l.strike - price);
-        } else {
-          theoPrice = bsmPrice(price, l.strike, T_leg, r, legIvs[li], l.type);
-        }
-        // Decay calibration toward zero as each leg approaches its own exp.
-        const T_today_leg = Math.max(0, (legExpDates[li] - _now) / (365 * 86400000));
-        const decay = T_today_leg > 0 ? Math.min(1, T_leg / T_today_leg) : 0;
-        const calibrated = theoPrice + legAdj[li] * decay;
-        pnl += (calibrated - l.entry) * l.qty * l.mult;
-      });
-      row.push(Math.round((pnl - tableFees) * 100) / 100);
-    }
-    values.push(row);
-  }
-
-  // Find breakeven row index
-  let beIdx = -1;
-  for (let i = 0; i < prices.length - 1; i++) {
-    const lastCol = values[i][values[i].length - 1];
-    const nextLastCol = values[i+1][values[i+1].length - 1];
-    if ((lastCol >= 0 && nextLastCol < 0) || (lastCol <= 0 && nextLastCol > 0)) {
-      beIdx = lastCol >= 0 ? i : i + 1;
-      break;
-    }
-  }
-
-  // Find earnings date column
-  let earningsColIdx = -1;
-  if (strat.earnings_date) {
-    const eDate = new Date(strat.earnings_date + 'T16:00:00');
-    for (let i = 0; i < dates.length; i++) {
-      if (Math.abs(dates[i] - eDate) < 86400000) {
-        earningsColIdx = i;
-        break;
-      }
-    }
-  }
+  // the first column on or after the report: from there on the price has reacted to it
+  const ed = strat.earnings_date, earningsColIdx = ed && ed >= plan[0].iso ? plan.findIndex(p => p.iso >= ed) : -1;
 
   // Find current price row index (closest to S)
   let currentIdx = 0;
@@ -4647,7 +4608,7 @@ function computePLMatrix(strat, rangePct, ivOverride) {
     if (dist < minDist) { minDist = dist; currentIdx = i; }
   });
 
-  return { dates, dateLabels, monthLabels, prices, values, beIdx, earningsColIdx, currentIdx, tableFees };
+  return { plan, dates, dateLabels: plan.map(p => p.iso), prices, earningsColIdx, currentIdx };
 }
 
 // ── Rendering ──
@@ -4660,15 +4621,11 @@ let state = {
   graphDateIdx: 0,
   pricingMode: 'mid',
   customPrice: null,  // user-entered price to highlight in table
+  legOpen: null,      // the leg whose quote is open under its tag
 };
 
 function init() {
-  const strategies = RAW_DATA.strategies;
-  if (!strategies || strategies.length === 0) {
-    document.getElementById('dashBody').innerHTML = '<tr><td colspan="10" style="padding:40px;text-align:center;color:var(--text2)">No option strategies found.</td></tr>';
-    return;
-  }
-  renderDashboard(strategies);
+  renderDashView();
 }
 
 // 默认按 underlying 今日涨跌幅 ↓(涨得最猛的仓位放最上面)
@@ -4691,14 +4648,14 @@ let dashVizCompact = false;
 // Warning thresholds — surface in the summary strip and on the buttons
 const DASH_BP_WARN_PCT = 50;     // BP used > 50% of NLV → yellow
 const DASH_TICKER_WARN = 15;     // distinct underlyings >= 15 → yellow
-const DASH_CASH_WARN_PCT = 50;   // cash < 50% of NLV → yellow(留半仓现金对冲急跌);< 30% → red
+const DASH_CASH_WARN_PCT = 50;   // cash < 50% of NLV → yellow(留半仓现金对冲急跌)
 
 // Update the summary strip (count of spreads, count of tickers, BP used).
 // BP Used = NLV − derivative_buying_power_remaining, matching how TT itself
 // computes "buying power consumed" (cash committed to debit spreads + margin
 // reserved for credit spreads + house overhead). Falls back to Σ|max_loss|
 // when DBP isn't reported (paper / partial data).
-// Adds .warn / .danger classes when thresholds breached.
+// A figure past its limit turns yellow and gets a warning icon.
 // ── 出场分类快捷筛选(主列表)─────────────────────────
 let dashExitFilter = '';   // '' = 全部 | cut | tp | near | hold
 function setExitFilter(code) {
@@ -4708,10 +4665,9 @@ function setExitFilter(code) {
 document.addEventListener('keydown', function (e) {
   const tag = (e.target && e.target.tagName) || '';
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
-  const dash = document.getElementById('dashboardView');
-  if (!dash || dash.style.display === 'none') return;            // 仅主列表可见时
-  const ck = document.getElementById('checkupOverlay');
-  if (ck && ck.style.display === 'block') return;                // 体检弹窗开着不拦
+  // only for the list that is on screen: on another tab, or under a pop-up, 1 to 4 filtered it unseen
+  if (!posVisible() || document.getElementById('dashboardView').style.display === 'none') return;
+  if ([...document.querySelectorAll('.pm-back')].some(p => p.style.display === 'block')) return;
   const map = { '1': 'cut', '2': 'tp', '3': 'near', '4': 'hold', '0': '' };
   if (Object.prototype.hasOwnProperty.call(map, e.key)) { e.preventDefault(); setExitFilter(map[e.key]); }
 });
@@ -4740,6 +4696,8 @@ function appBack() {
   if (_navVisFixed('riskRadarOverlay') && typeof closeRiskRadar === 'function') { closeRiskRadar(); return true; }
   if (_navVisFixed('alertOverlay')) { if (typeof closeAlertPanel === 'function') closeAlertPanel(); else document.getElementById('alertOverlay').style.display = 'none'; return true; }
   if (_navVisFixed('tvOverlay')) { if (typeof closeTvChart === 'function') closeTvChart(); else document.getElementById('tvOverlay').style.display = 'none'; return true; }
+  if (document.getElementById('positionModal').classList.contains('active')) { closeModal(); return true; }
+  if (state.legOpen != null) { showLeg(null); return true; }
   if (_navVisFlow('detailView') && typeof exitDetail === 'function') { exitDetail(); return true; }
   const subs = { overviewView: 'exitOverviewView', heatmapView: 'exitHeatmapView', pnlBarsView: 'exitPnlBarsView', riskView: 'exitRiskView' };
   for (const id in subs) {
@@ -4757,101 +4715,136 @@ window.addEventListener('popstate', function () { appBack(); });
 // = 现金 + Σ(每条腿 signed_qty × current × mult) + Σ股票市值。
 // leg.current 由 quote_update(逐 tick=DXLink mid)+ marks_refresh(每30s=REST mark)实时维护,
 // 与持仓卡未实现盈亏同源、对得上 TastyTrade App。balances 的 net-liq 后台整块慢更新,急涨可滞后
-function liveNLV() {
-  try {
-    const bal = (typeof RAW_DATA !== 'undefined' && RAW_DATA.balance) || {};
-    const booked = bal.net_liquidating_value || 0;
-    const cash = bal.cash_balance;
-    const strategies = (typeof RAW_DATA !== 'undefined' && RAW_DATA.strategies) || [];
-    if (cash == null || !strategies.length) return booked;
-    let opt = 0;
-    for (const s of strategies) {
-      for (const l of (s.legs || [])) {
-        const px = (l.current != null) ? l.current : (l.mark != null ? l.mark : l.mid);
-        if (px == null || !isFinite(px)) return booked;   // 任一腿缺价 → 回退 booked,别给半截数
-        opt += (l.qty || 0) * px * (l.mult || 100);
-      }
+function liveNLV() { return nlvNow().value; }
+// booked: the value is the account's own one, because not everything held has a price here.
+function nlvNow() {
+  const bal = (RAW_DATA && RAW_DATA.balance) || {}, strategies = (RAW_DATA && RAW_DATA.strategies) || [];
+  const booked = { value: bal.net_liquidating_value || 0, booked: true };
+  if (bal.cash_balance == null || !strategies.length) return booked;
+  let live = bal.cash_balance;
+  for (const s of strategies) {
+    for (const l of (s.legs || [])) {
+      const px = (l.current != null) ? l.current : (l.mark != null ? l.mark : l.mid);
+      if (px == null || !isFinite(px) || l.no_quote) return booked;   // 任一腿缺价 → 回退 booked,别给半截数
+      live += (l.qty || 0) * px * (l.mult || 100);
     }
-    let eq = 0;
-    const eqs = (typeof RAW_DATA !== 'undefined' && RAW_DATA.equities) || [];
-    for (const e of eqs) {
-      const q = (e.direction === 'Short' ? -1 : 1) * (e.quantity || 0);
-      eq += q * (e.current || 0);
-    }
-    const live = cash + opt + eq;
-    if (!isFinite(live) || live <= 0) return booked;
-    if (booked > 0 && Math.abs(live - booked) / booked > 0.5) return booked;  // 异常偏离 → 防灾回退
-    return live;
-  } catch (e) {
-    return (typeof RAW_DATA !== 'undefined' && RAW_DATA.balance && RAW_DATA.balance.net_liquidating_value) || 0;
   }
+  for (const e of (RAW_DATA.equities || [])) {
+    const q = (e.direction === 'Short' ? -1 : 1) * (e.quantity || 0);
+    if (q && !(e.current > 0)) return booked;                         // shares without a price are not worth 0
+    live += q * e.current || 0;
+  }
+  if (!isFinite(live) || live <= 0) return booked;
+  if (booked.value > 0 && Math.abs(live - booked.value) / booked.value > 0.5) return booked;  // 异常偏离 → 防灾回退
+  return { value: live, booked: false };
+}
+// What to say beside the account value while it counts positions at what they cost, for want of a quote.
+// The server lists contracts; the page counts positions, so the two legs of a spread are one.
+function atCostNote() {
+  const missing = ((RAW_DATA && RAW_DATA.balance) || {}).prices_missing || [];
+  if (!missing.length || !nlvNow().booked) return '';
+  const has = x => missing.includes(x.symbol);
+  const n = (RAW_DATA.strategies || []).filter(s => (s.legs || []).some(has)).length + (RAW_DATA.equities || []).filter(has).length || missing.length;
+  return zt(n + ' 个持仓暂时没有报价，按成本计', n + (n === 1 ? ' position has no quote yet and counts' : ' positions have no quote yet and count') + ' at cost');
 }
 
+// The figures of the account, above the list. Built once; after that only the numbers change, so the
+// ? icons beside the labels stay put.
 function updateDashSummary() {
   const el = document.getElementById('dashSummary');
   if (!el) return;
   const strategies = (RAW_DATA && RAW_DATA.strategies) || [];
   const balance = (RAW_DATA && RAW_DATA.balance) || {};
+  const stocks = stockRows();
   const NLV = liveNLV();                                  // 头条 NLV + 百分比分母 = 实时口径
   const NLV_booked = balance.net_liquidating_value || 0;  // BP Used 仍配 booked(与 DBP 同一快照)
   const DBP = balance.derivative_buying_power || 0;
-  const tickers = new Set(strategies.map(s => s.underlying));
-  const spreadCount = strategies.length;
-  const tickerCount = tickers.size;
+  const account = NLV > 0;   // no account connected and no starting cash set: nothing to warn about
+  const tickerCount = new Set(strategies.map(s => s.underlying).concat(stocks.map(s => s.symbol))).size;
 
-  let bpUsed = (NLV_booked > 0 && DBP > 0) ? Math.max(0, NLV_booked - DBP) : 0;
-  if (bpUsed === 0) {
-    // Fallback: Σ capital at risk per spread.
-    strategies.forEach(s => {
-      try {
-        const a = analyzeStrategy(s);
-        if (Math.abs(a.maxLoss) < 1e9) bpUsed += Math.abs(a.maxLoss);
-      } catch (e) { /* ignore malformed */ }
-    });
-  }
-  const bpPct = NLV > 0 ? (bpUsed / NLV * 100) : 0;
-
-  const tickerCls = tickerCount >= DASH_TICKER_WARN ? 'warn' : '';
-  const tickerWarn = tickerCount >= DASH_TICKER_WARN ? '<span class="warn-icon">&#9888;</span>' : '';
-  const bpCls = bpPct >= DASH_BP_WARN_PCT * 1.5 ? 'danger'
-              : bpPct >= DASH_BP_WARN_PCT      ? 'warn' : '';
-  const bpWarn = bpPct >= DASH_BP_WARN_PCT ? '<span class="warn-icon">&#9888;</span>' : '';
-
-  // Cash chip — 现金 + 占 NLV 百分比。低于 50% 黄警(留半仓现金对冲急跌),低于 30% 红警。
-  // Cash 来自 TT balances 的 cash-balance,与 liveNLV 分子里的 cash 同源。
-  const cash = balance.cash_balance || 0;
-  const cashPct = NLV > 0 ? (cash / NLV * 100) : 0;
-  const cashCls = cashPct < DASH_CASH_WARN_PCT * 0.6 ? 'danger'
-                : cashPct < DASH_CASH_WARN_PCT       ? 'warn' : '';
-  const cashWarn = cashPct < DASH_CASH_WARN_PCT ? '<span class="warn-icon">&#9888;</span>' : '';
-
-  // 出场四态计数(主列表快捷筛选 chip)
-  const vc = { cut: 0, tp: 0, near: 0, hold: 0 };
+  let open = 0, today = 0, atRisk = 0;
+  const noPrice = [];                                     // without any option price, so the P/L is not known
+  const noDay = [];                                       // without a previous close, so today's P/L is not known
+  const vc = { cut: 0, tp: 0, near: 0, hold: 0 };         // 出场四态计数
   strategies.forEach(s => {
     try {
       const a = analyzeStrategy(s);
-      const be = a.breakevens || []; let bp = null;
-      if (be.length && s.current_price > 0) { let c = be[0]; be.forEach(b => { if (Math.abs(b - s.current_price) < Math.abs(c - s.current_price)) c = b; }); bp = (c - s.current_price) / s.current_price * 100; }
-      const ev = ckExitVerdict(a.unrealizedPnl, a.maxProfit, s.dte, a.unrealizedPct);
-      if (vc[ev.code] != null) vc[ev.code]++;
-    } catch (e) { /* ignore */ }
+      if (a.unrealizedPnl == null) noPrice.push(s.underlying);
+      open += a.unrealizedPnl || 0;
+      if (a.todayPnl == null) noDay.push(s.underlying); else today += a.todayPnl;
+      if (a.maxLoss > -1e9) atRisk += Math.max(0, -a.maxLoss);
+      vc[exitGroup(ckExitVerdict(a.unrealizedPnl, a.maxProfit, daysLeft(s.expiration), a.unrealizedPct).code)]++;
+    } catch (e) { /* ignore malformed */ }
   });
-  const F = (typeof dashExitFilter !== 'undefined') ? dashExitFilter : '';
-  const _chip = (code, emoji, label, key, labelEn) => {
-    const on = F === code;
-    return `<span onclick="setExitFilter('${code}')" data-tip="${zt(`只看${label}的仓位(快捷键 ${key};再按一次清除)`, `Only ${labelEn} positions (shortcut ${key}; press again to clear)`)}" style="cursor:pointer;display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:5px;font-size:11px;border:1px solid ${on ? '#58a6ff' : '#30363d'};background:${on ? 'rgba(88,166,255,0.14)' : 'transparent'};color:#c9d1d9">${emoji} ${label} <strong style="color:#e6edf3">${vc[code]}</strong></span>`;
-  };
-  const filters = `<span style="display:inline-flex;gap:5px;margin-left:8px;align-items:center">`
-    + _chip('cut', '🔴', '深亏', '1', 'deep-loss') + _chip('tp', '🔵', '止盈', '2', 'take-profit')
-    + _chip('near', '🟡', '接近', '3', 'near-take-profit') + _chip('hold', '🟢', '持有', '4', 'hold')
-    + `<span onclick="setExitFilter('')" data-tip="显示全部(快捷键 0)" style="cursor:pointer;padding:2px 7px;border-radius:5px;font-size:11px;border:1px solid ${F ? '#30363d' : '#58a6ff'};background:${F ? 'transparent' : 'rgba(88,166,255,0.14)'};color:#8b949e">全部</span></span>`;
-  const html =
-    `<span class="dash-stat ${tickerCls}">${tickerWarn}<span class="lbl">Tickers</span><strong>${tickerCount}</strong></span>` +
-    `<span class="dash-stat ${bpCls}" title="NLV − remaining derivative buying power (matches TastyTrade's BP-consumed calc)">${bpWarn}<span class="lbl">BP Used</span><strong>$${bpUsed.toFixed(0)}</strong> <span style="color:var(--text3);font-size:10px">${bpPct.toFixed(1)}% of NLV</span></span>` +
-    `<span class="dash-stat ${cashCls}" title="账户现金余额 · 低于 50% NLV 触发预警(留半仓现金对冲急跌,低于 30% 转红)">${cashWarn}<span class="lbl">Cash</span><strong>$${cash.toFixed(0)}</strong> <span style="color:var(--text3);font-size:10px">${cashPct.toFixed(1)}% of NLV</span></span>` +
-    `<span class="dash-stat"><span class="lbl">NLV</span><strong>$${NLV.toFixed(0)}</strong></span>` +
-    filters;
-  if (el._html !== html) { el._html = html; el.innerHTML = html; }   // unchanged numbers keep their ? icons
+  const stockOpen = stocks.reduce((t, s) => t + (s.pnl || 0), 0);
+  const noShare = stocks.filter(s => s.pnl == null).map(s => s.symbol);
+  const noToday = Array.from(new Set(noDay.concat(stocks.filter(s => s.today == null).map(s => s.symbol))));
+  const stockToday = stocks.reduce((t, s) => t + (s.today || 0), 0);
+  // BP Used falls back to Σ capital at risk when the broker does not report buying power.
+  const bpUsed = (NLV_booked > 0 && DBP > 0 && NLV_booked > DBP) ? NLV_booked - DBP : atRisk;
+  const bpPct = account ? bpUsed / NLV * 100 : 0;
+  const cash = balance.cash_balance || 0;
+  const cashPct = account ? cash / NLV * 100 : 0;
+  const held = strategies.length + stocks.length;
+  // A total of which no part is known is not $0
+  const total = (v, unknown) => held > unknown ? { value: fmtUsd(v, 0, true), cls: gainCls(v) } : { value: '-' };
+  const ofNlv = v => account ? zt('净值的 ' + fmtPct(v, 1), fmtPct(v, 1) + ' of NLV') : '';
+
+  const figs = [
+    { id: 'nlv', value: account ? fmtUsd(NLV) : '-', sub: account ? atCostNote() : zt('还没有账户', 'no account yet') },
+    { id: 'today', ...total(today + stockToday, noDay.length + stocks.filter(s => s.today == null).length),
+      sub: noToday.length ? noToday.some(t => noPrice.includes(t) || noShare.includes(t)) ? zt('不含 ' + noToday.join(' ') + '：没有报价或昨收价', 'without ' + noToday.join(' ') + ': no price or no previous close')
+        : zt('不含 ' + noToday.join(' ') + '：没有昨收价', 'without ' + noToday.join(' ') + ': no previous close')
+        : account && held ? fmtPct((today + stockToday) / NLV * 100, 2, true) + zt('（占净值）', ' of NLV') : '' },
+    { id: 'open', ...total(open + stockOpen, noPrice.length + noShare.length),
+      sub: noPrice.length ? zt('不含 ' + noPrice.join(' ') + '：期权没有报价', 'without ' + noPrice.join(' ') + ': no option price')
+        : noShare.length ? zt('不含 ' + noShare.join(' ') + '：没有股价', 'without ' + noShare.join(' ') + ': no stock price')
+        : stocks.length ? zt('期权 ', 'options ') + fmtUsd(open, 0, true) + zt('，股票 ', ', stock ') + fmtUsd(stockOpen, 0, true) : '' },
+    { id: 'bp', value: account || held ? fmtUsd(bpUsed) : '-', sub: ofNlv(bpPct),
+      warn: account && bpPct >= DASH_BP_WARN_PCT && zt('占了净值的一半以上，仓位偏重', 'More than half of the account is tied up') },
+    { id: 'cash', value: account || cash ? fmtUsd(cash) : '-', sub: ofNlv(cashPct),
+      warn: account && cashPct < DASH_CASH_WARN_PCT && zt('不到净值的一半，急跌时没有余钱', 'Less than half of the account is cash, so little is left for a sharp drop') },
+    { id: 'tickers', value: String(held), sub: held ? zt(tickerCount + ' 个标的', tickerCount + (tickerCount === 1 ? ' ticker' : ' tickers')) : '',
+      warn: tickerCount >= DASH_TICKER_WARN && zt('标的太多，盯不过来', 'Too many tickers to keep an eye on') },
+  ];
+  figs.forEach(f => {
+    const box = el.querySelector('[data-fig="' + f.id + '"]');
+    const set = (cls, html, extra) => {
+      const n = box.querySelector('span.' + cls);      // the warning sign inside .v has a class s of its own
+      if (n._html !== html) { n._html = html; n.innerHTML = html; }
+      if (extra != null) n.className = cls + ' ' + extra;
+    };
+    set('v', f.value + (f.warn ? ` <i class="zi s zi-warning" data-tip="${f.warn}"></i>` : ''), f.warn ? 'warn' : f.cls || '');
+    set('s', f.sub || '');
+  });
+  renderExitSeg(vc, strategies.length);
+}
+
+// The exit-status filter. A forced take-profit is the same group as a take-profit.
+function exitGroup(code) { return code === 'force_tp' ? 'tp' : code; }
+const EXIT_GROUPS = [['', '全部', 'All', '0'], ['cut', '深亏', 'Deep loss', '1'], ['tp', '止盈', 'Take profit', '2'],
+                     ['near', '接近止盈', 'Near', '3'], ['hold', '持有', 'Hold', '4']];
+function renderExitSeg(counts, total) {
+  const el = document.getElementById('exitSeg');
+  if (!el) return;
+  el.style.display = total ? '' : 'none';
+  const html = EXIT_GROUPS.map(([code, zh, en, key]) =>
+    `<button onclick="setExitFilter('${code}')" class="${dashExitFilter === code ? 'on' : ''}" title="${zt('快捷键 ', 'Shortcut ')}${key}">${code ? `<i class="dot dot-${code}"></i>` : ''}<span>${zt(zh, en)}</span><b>${code ? counts[code] : total}</b></button>`).join('');
+  if (el._html !== html) { el._html = html; el.innerHTML = html; }
+}
+
+// Stock holdings with their P/L. today is null when the quote source gave no previous close, and the
+// whole P/L is null when it gave no price at all.
+function stockRows() {
+  const prev = (RAW_DATA && RAW_DATA.equity_prev_close) || {};
+  return ((RAW_DATA && RAW_DATA.equities) || []).filter(e => e.quantity).map(e => {
+    const qty = (e.direction === 'Short' ? -1 : 1) * e.quantity;
+    const price = +e.current || 0, entry = +e.entry || 0, pc = prev[e.symbol] || 0;
+    const base = dayBase(pc, qty, e);
+    if (!(price > 0)) return { symbol: e.symbol, qty, price, entry, pnl: null, pct: null, today: null, dayPct: null };
+    return { symbol: e.symbol, qty, price, entry, pnl: (price - entry) * qty, pct: entry ? (price - entry) / entry * 100 * Math.sign(qty) : 0,
+             today: base == null ? null : (price - base) * qty, dayPct: pc > 0 ? (price - pc) / pc * 100 : null };
+  });
 }
 
 // P/L at expiration at any underlying price. Pure leg payoffs minus net debit.
@@ -4961,6 +4954,54 @@ function loadDashAtr() {
     })
     .catch(() => { _dashAtrInflight = null; return false; });
   return _dashAtrInflight;
+}
+
+// Redraw the Positions view that is open. The others draw themselves when they are opened, and a
+// hidden one has no size to draw a chart in.
+// The same position before and after a refresh: same underlying, same contracts. Its place in the list may
+// have changed, and the page that is open must not turn into another position.
+function positionKey(s) { return s.underlying + '|' + s.legs.map(l => (l.qty > 0 ? '+' : '-') + (l.contract || '') + l.type + l.strike + l.exp).sort().join(); }
+
+function takePositions(d) {
+  if (!d || !Array.isArray(d.strategies)) throw new Error(zt('服务器没有给出持仓', 'the server sent no positions'));
+  cleanPositions(d);
+  const open = (RAW_DATA.strategies || [])[state.selectedIdx], detail = document.getElementById('detailView');
+  RAW_DATA.strategies = d.strategies;
+  RAW_DATA.equities = d.equities;
+  RAW_DATA.equity_prev_close = d.equity_prev_close;
+  if (d.balance) RAW_DATA.balance = d.balance;
+  if (!window.MAJOR_EVENTS) loadMacroAlerts();
+  if (!open) return;
+  const i = d.strategies.findIndex(s => positionKey(s) === positionKey(open));
+  if (i >= 0) state.selectedIdx = i;
+  else if (detail && detail.style.display !== 'none') exitDetail();        // closed or rolled: back to the list
+  else state.selectedIdx = 0;
+}
+
+// New option prices only. Each leg takes the price of its own contract: two positions can share a ticker and a date.
+function takeMarks(strategies) {
+  const fresh = {};
+  (strategies || []).forEach(s => s.legs.forEach(l => { fresh[l.symbol] = l; }));
+  RAW_DATA.strategies.forEach(s => s.legs.forEach(leg => {
+    const f = fresh[leg.symbol];
+    if (f) { leg.current = f.current; leg.mark = f.mark; leg.last = f.last; leg.no_quote = f.no_quote; leg.estimated = f.estimated;
+      if (f.prev_known) { leg.prev_close = f.prev_close; leg.prev_known = true; } }
+  }));
+}
+
+function posVisible() { return !document.hidden && (typeof currentTopTab === 'undefined' || currentTopTab === 'positions'); }
+document.addEventListener('visibilitychange', () => { if (posVisible()) renderOpenPosView(); });
+
+function renderOpenPosView() {
+  if (!posVisible()) return;                             // drawn when the user comes back (switchTopTab, visibilitychange)
+  const open = id => { const el = document.getElementById(id); return !!el && el.style.display !== 'none'; };
+  if (!RAW_DATA.strategies) return;
+  if (open('detailView')) { renderSidebar(RAW_DATA.strategies); renderStrategy(); }
+  else if (open('pnlBarsView')) renderPnlBarsView();
+  else if (open('heatmapView')) renderHeatmapView();
+  else if (open('riskView')) renderRiskView();
+  else if (open('overviewView')) renderOverviewView();
+  else renderDashView();
 }
 
 // Single dispatch — picks the active view + always updates summary.
@@ -5118,7 +5159,7 @@ function renderDashViz(strategies) {
         <div class="viz-row" onclick="enterDetail(${idx})">
           <div>
             <div class="viz-name">${s.underlying} ${strikeStr} ${s.name}</div>
-            <div class="viz-name-sub">Exp ${expLabel} · ${Math.round(s.dte)}d DTE · IV ${ivPct}%</div>
+            <div class="viz-name-sub">Exp ${expLabel} · ${daysLeft(s.expiration)}d DTE · IV ${ivPct}%</div>
           </div>
           <div class="viz-bar-wrap">
             <div class="viz-bar">${zoneHtml}${strikeHtml}${beHtml}${curHtml}</div>
@@ -5140,45 +5181,35 @@ function buildDashRows(strategies) {
   return strategies.map((s, i) => {
     const a = analyzeStrategy(s);
     const strikes = s.legs.map(l => l.strike).sort((a,b) => a-b).join('/');
-    const expD = new Date(s.expiration + 'T12:00:00');
-    const expLabel = expD.toLocaleDateString('en-US', {month:'short', day:'numeric'});
-    const ordinal = expD.getDate() <= 3 ? ['st','nd','rd'][expD.getDate()-1]||'th' : 'th';
 
-    // Breakeven % from current price
-    const beArr = a.breakevens || [];
-    let bePct = null;
-    if (beArr.length > 0 && s.current_price > 0) {
-      // Pick the closest breakeven
-      let closest = beArr[0];
-      beArr.forEach(b => { if (Math.abs(b - s.current_price) < Math.abs(closest - s.current_price)) closest = b; });
-      bePct = ((closest - s.current_price) / s.current_price) * 100;
-    }
+    // The breakeven nearest to the current price, and how far away it is
+    let be = null;
+    (a.breakevens || []).forEach(b => { if (be == null || Math.abs(b - s.current_price) < Math.abs(be - s.current_price)) be = b; });
+    const bePct = be != null && s.current_price > 0 ? (be - s.current_price) / s.current_price * 100 : null;
 
-    // Earnings before expiration?
-    let hasEarnings = false;
-    if (s.earnings_date) {
-      const eD = new Date(s.earnings_date + 'T16:00:00');
-      if (eD <= expD && eD >= new Date()) hasEarnings = true;
-    }
+    const hasEarnings = earningsAhead(s);
 
-    const _ev = ckExitVerdict(a.unrealizedPnl, a.maxProfit, s.dte, a.unrealizedPct);
     const _pc = (typeof RAW_DATA !== 'undefined' && RAW_DATA.equity_prev_close && RAW_DATA.equity_prev_close[s.underlying]) || 0;
-    const _underPct = _pc > 0 ? ((s.current_price - _pc) / _pc) * 100 : null;
     return {
       idx: i,
-      exitBadge: _ev,
-      name: `${s.underlying} ${expLabel}${ordinal} ${strikes} ${s.name}`,
+      exitBadge: ckExitVerdict(a.unrealizedPnl, a.maxProfit, daysLeft(s.expiration), a.unrealizedPct),
+      name: `${s.underlying} ${s.expiration} ${strikes} ${s.name}`,   // what the Position column sorts by
       underlying: s.underlying,
+      strategy: s.name,
+      strikes: strikes,
+      lots: Math.min(...s.legs.map(l => Math.abs(l.qty))),
+      changed: changedHtml(s.legs),
+      estimate: a.unrealizedPnl == null ? '' : estimateHtml(s.legs),
       underPrice: s.current_price,
-      underPct: _underPct,
+      underPct: _pc > 0 && s.current_price > 0 ? ((s.current_price - _pc) / _pc) * 100 : null,
       pnl: a.unrealizedPnl,
       pct: a.unrealizedPct,
       today: a.todayPnl,
-      todayPct: a.netDebit !== 0 ? (a.todayPnl / Math.abs(a.netDebit)) * 100 : 0,
+      todayPct: a.todayPnl != null && a.netDebit !== 0 ? (a.todayPnl / Math.abs(a.netDebit)) * 100 : null,
       created: s.created_at ? new Date(s.created_at).getTime() : 0,
-      createdStr: s.created_at ? new Date(s.created_at).toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'}) + ', ' + new Date(s.created_at).toLocaleTimeString('en-US', {hour:'numeric', minute:'2-digit'}) : '',
-      dte: s.dte,
+      dte: daysLeft(s.expiration),
       expiration: s.expiration,
+      be: be,
       bePct: bePct,
       maxProfit: a.maxProfit,
       maxLoss: a.maxLoss,
@@ -5194,25 +5225,23 @@ function buildDashRows(strategies) {
 // sidebar so the left list matches the table's current sort.
 function _dashCmp(a, b, col, mul) {
   if (col === 'name') return mul * a.name.localeCompare(b.name);
-  if (col === 'under') return mul * ((a.underPct==null ? -9999 : a.underPct) - (b.underPct==null ? -9999 : b.underPct));
-  if (col === 'total') return mul * (dashTotalMode === 'pct' ? ((a.pct||0) - (b.pct||0)) : (a.pnl - b.pnl));
-  if (col === 'today') return mul * ((a.today||0) - (b.today||0));
-  if (col === 'created') return mul * (a.created - b.created);
-  if (col === 'dte') return mul * (a.dte - b.dte);
-  if (col === 'be') return mul * ((a.bePct||0) - (b.bePct||0));
-  if (col === 'maxprofit') return mul * ((a.maxProfit||0) - (b.maxProfit||0));
-  if (col === 'maxloss') return mul * ((a.maxLoss||0) - (b.maxLoss||0));
-  if (col === 'cop') return mul * ((a.cop||0) - (b.cop||0));
-  if (col === 'progress') {
-    const pa = _dashProg(a), pb = _dashProg(b);
-    return mul * ((pa.avail ? pa.pct : -999) - (pb.avail ? pb.pct : -999));
-  }
-  return 0;
+  const prog = r => { const p = _dashProg(r); return p.avail ? p.pct : null; };
+  const value = { under: r => r.underPct, total: r => dashTotalMode === 'pct' ? r.pct : r.pnl, today: r => r.today,
+    created: r => r.created, dte: r => r.dte, be: r => r.bePct, maxprofit: r => r.maxProfit, maxloss: r => r.maxLoss,
+    cop: r => r.cop, progress: prog }[col];
+  return value ? cmpKnown(value(a), value(b), mul) : 0;
+}
+
+// Two numbers in the chosen order. One that is not known goes to the end in both directions: it is not a 0.
+function cmpKnown(a, b, mul) {
+  const na = a == null || isNaN(a), nb = b == null || isNaN(b);
+  return na || nb ? na - nb : a === b ? 0 : mul * (a < b ? -1 : 1);
 }
 
 // Progress 占比(作者口径):盈利按 max profit 算占比、亏损按 max loss 算占比。
 // 返回 {pct, avail};max profit/loss 为 ∞(≥1e9)时该侧无法算占比 → avail=false。
 function _dashProg(r) {
+  if (r.pnl == null) return { pct: 0, avail: false };
   if (r.pnl >= 0) {
     const mp = r.maxProfit;
     const avail = (mp > 0 && mp < 1e9);
@@ -5221,6 +5250,12 @@ function _dashProg(r) {
   const ml = Math.abs(r.maxLoss);
   const avail = (ml > 0 && ml < 1e9);
   return { pct: avail ? (r.pnl / ml * 100) : 0, avail };   // r.pnl<0 → 负
+}
+
+function dashCols() {
+  return { name: zt('持仓', 'Position'), under: zt('正股', 'Stock'), total: zt('浮动盈亏', 'Open P/L'), today: zt('今天', 'Today'),
+           be: zt('离盈亏平衡', 'To breakeven'), maxprofit: zt('最大盈利', 'Max profit'), maxloss: zt('最大亏损', 'Max loss'),
+           cop: zt('盈利概率', 'Chance'), dte: zt('剩余天数', 'Days left'), progress: zt('进度', 'Progress') };
 }
 
 function renderDashboard(strategies) {
@@ -5232,71 +5267,211 @@ function renderDashboard(strategies) {
   const mul = dir === 'asc' ? 1 : -1;
   rows.sort((a, b) => _dashCmp(a, b, col, mul));
 
-  // Update header arrows
-  const arw = dir === 'asc' ? ' &#9650;' : ' &#9660;';
+  const labels = dashCols();
+  const arrow = `<i class="zi s zi-${dir === 'asc' ? 'up' : 'down'}"></i>`;
   document.querySelectorAll('#dashTable th').forEach(th => {
     const c = th.dataset.sort;
-    const tog = (c === 'total')
-      ? ` <span onclick="event.stopPropagation();toggleTotalMode()" data-tip="切换 $/% 主显示(并按主显示排序)" style="cursor:pointer;font-size:9px;padding:1px 4px;border:1px solid var(--border);border-radius:3px;color:var(--text2);margin-left:5px">${dashTotalMode === 'pct' ? '%▸$' : '$▸%'}</span>`
-      : '';
-    const head = th.dataset.label + (c === col ? arw : '') + tog;
+    const unit = c === 'total'
+      ? `<span class="unit" onclick="event.stopPropagation();toggleTotalMode()" data-tip="${zt('换一种单位显示，并按它排序', 'Show the other unit first, and sort by it')}">${dashTotalMode === 'pct' ? zt('看 $', 'in $') : zt('看 %', 'in %')}</span>` : '';
+    const head = labels[c] + (c === col ? arrow : '') + unit;
     if (th._head !== head) { th._head = head; th.innerHTML = head; }   // an unchanged header keeps its ? icon
+    th.classList.toggle('sorted', c === col);
   });
 
-  const tbody = document.getElementById('dashBody');
-  const _view = (typeof dashExitFilter !== 'undefined' && dashExitFilter)
-    ? rows.filter(r => r.exitBadge && r.exitBadge.code === dashExitFilter) : rows;
-  let html = '';
-  if (!_view.length) html = '<tr><td colspan="10" style="padding:30px;text-align:center;color:var(--text2)">没有符合该筛选的仓位(按 0 看全部)</td></tr>';
-  _view.forEach(r => {
-    const cls = r.pnl >= 0 ? 'pos' : 'neg';
-    const todayCls = r.today >= 0 ? 'pos' : 'neg';
-    const dteStr = r.dte < 1 ? r.dte.toFixed(1)+'d' : Math.round(r.dte)+'d';
-    const earTicker = r.name.split(' ')[0];
-    const etLabel = r.earningsTime === 'BMO' ? ' BM' : r.earningsTime === 'AMC' ? ' AM' : '';
-    const earningsIcon = r.hasEarnings ? ` <span title="Earnings ${r.earningsDate}${etLabel} — Click for history" style="color:var(--yellow);font-size:11px;cursor:pointer" onclick="event.stopPropagation();showEarningsHistory('${earTicker}','${r.earningsDate}')">&#128227;${etLabel}</span>` : '';
-    const beStr = r.bePct != null ? `${r.bePct >= 0 ? '+' : ''}${r.bePct.toFixed(1)}%` : '-';
-    const beCls = r.bePct != null ? (Math.abs(r.bePct) < 2 ? 'color:var(--yellow)' : '') : '';
-    const mpStr = r.maxProfit >= 1e9 ? '∞' : `$${Math.abs(r.maxProfit).toFixed(0)}`;
-    const mlStr = r.maxLoss <= -1e9 ? '∞' : `$${Math.abs(r.maxLoss).toFixed(0)}`;
-    // Show each as % of current account NLV. Color the loss % aggressively
-    // because that's the relevant risk metric (≥5% red, ≥2% amber, else grey).
-    const NLV = liveNLV();
-    const fmtPctNlv = (v) => (NLV > 0 && Math.abs(v) < 1e9)
-      ? (Math.abs(v) / NLV * 100).toFixed(2) + '%'
-      : '';
-    const mpPctStr = fmtPctNlv(r.maxProfit);
-    const mlPct = NLV > 0 && Math.abs(r.maxLoss) < 1e9 ? Math.abs(r.maxLoss) / NLV * 100 : 0;
-    const mlPctColor = mlPct >= 5 ? 'var(--red)'
-                      : mlPct >= 2 ? 'var(--yellow)' : 'var(--text2)';
-    const mlPctStr = fmtPctNlv(r.maxLoss);
-    const copStr = r.cop > 0 ? `${r.cop.toFixed(0)}%` : '-';
-    const copCls = r.cop >= 50 ? 'color:var(--green)' : r.cop > 0 ? 'color:var(--red)' : '';
-    // Progress:盈利=占 max profit%、亏损=占 max loss%(clamp 到 [-100%,100%])
-    const _pg = _dashProg(r);
-    const progPct = _pg.pct;
-    const progClamped = Math.max(-100, Math.min(100, progPct));
-    const progFill = Math.min(100, Math.abs(progClamped));
-    const progColor = progPct >= 0 ? 'var(--green)' : 'var(--red)';
-    const progLabel = _pg.avail ? `${progPct >= 0 ? '+' : ''}${progPct.toFixed(0)}%` : '-';
-    const progHtml = `<div class="dash-progress"><div class="dash-progress-bar"><div class="dash-progress-fill" style="width:${progFill}%;background:${progColor}"></div></div><div class="dash-progress-label">${progLabel}</div></div>`;
-    const underCls = r.underPct == null ? '' : (r.underPct >= 0 ? 'color:var(--green)' : 'color:var(--red)');
-    const underPctStr = r.underPct == null ? '' : ` <span style="font-size:10px;font-weight:600;${underCls}">${r.underPct >= 0 ? '+' : ''}${r.underPct.toFixed(2)}%</span>`;
-    const underPriceStr = r.underPrice > 0 ? `<span style="font-weight:700">$${r.underPrice.toFixed(2)}</span>` : '<span style="color:var(--text3)">-</span>';
-    html += `<tr onclick="enterDetail(${r.idx})">
-      <td><div class="dash-name">${r.exitBadge?('<span data-tip="'+(zt(r.exitBadge.label, r.exitBadge.label_en)+': '+r.exitBadge.reason).replace(/"/g,'')+'" style="margin-right:5px;cursor:help">'+r.exitBadge.emoji+'</span>'):''}${r.name}${earningsIcon}</div></td>
-      <td><div style="font-size:11.5px"><span class="dash-meta" style="font-weight:600">${r.underlying||''}</span> ${underPriceStr}${underPctStr}</div></td>
-      <td><div class="dash-return ${cls}">${dashTotalMode==='pct' ? `${r.pct>=0?'+':'-'}${Math.abs(r.pct).toFixed(0)}% <span style="opacity:.55;font-weight:600">(${r.pnl>=0?'+':'-'}$${Math.abs(r.pnl).toFixed(0)})</span>` : `${r.pnl>=0?'+':'-'}$${Math.abs(r.pnl).toFixed(0)} <span style="opacity:.55;font-weight:600">(${r.pct>=0?'+':'-'}${Math.abs(r.pct).toFixed(0)}%)</span>`}</div></td>
-      <td><div class="dash-return ${todayCls}">${r.today>=0?'+':'-'}$${Math.abs(r.today).toFixed(0)} (${r.todayPct>=0?'+':'-'}${Math.abs(r.todayPct).toFixed(0)}%)</div></td>
-      <td><div class="dash-meta" style="${beCls}">${beStr}</div></td>
-      <td><div class="dash-meta" style="color:var(--green)">${mpStr}</div>${mpPctStr ? `<div style="font-size:9px;color:var(--text3)">${mpPctStr} of NLV</div>` : ''}</td>
-      <td><div class="dash-meta" style="color:var(--red)">-${mlStr}</div>${mlPctStr ? `<div style="font-size:9px;color:${mlPctColor};font-weight:600">${mlPctStr} of NLV</div>` : ''}</td>
-      <td><div class="dash-meta" style="${copCls}">${copStr}</div></td>
-      <td><div class="dash-dte">${dteStr}</div></td>
-      <td>${progHtml}</td>
+  const NLV = liveNLV();
+  const view = dashExitFilter ? rows.filter(r => exitGroup(r.exitBadge.code) === dashExitFilter) : rows;
+  const two = (a, b, ca, cb) => `<div class="a ${ca || ''}">${a}</div><div class="b ${cb || ''}">${b == null ? '' : b}</div>`;
+  const num = (...x) => `<td class="znum">${two(...x)}</td>`;
+  const ofNlv = v => NLV > 0 && Math.abs(v) < 1e9 ? Math.abs(v) / NLV * 100 : null;
+  let html = view.map(r => {
+    const usd = fmtUsd(r.pnl, 0, true), pct = fmtPct(r.pct, 0, true), pg = _dashProg(r);
+    const when = r.earningsTime === 'BMO' ? zt('盘前', 'before open') : r.earningsTime === 'AMC' ? zt('盘后', 'after close') : '';
+    const earn = r.hasEarnings ? `<button class="earn" title="${zt('到期前有财报：', 'Earnings before expiration: ')}${fmtDay(r.earningsDate)} ${when}" onclick="event.stopPropagation();showEarningsHistory('${r.underlying}','${r.earningsDate}')"><i class="zi s zi-calendar"></i><span data-no-i18n>${fmtDay(r.earningsDate)}</span></button>` : '';
+    const g = exitGroup(r.exitBadge.code);
+    const risk = ofNlv(r.maxLoss);
+    return `<tr onclick="enterDetail(${r.idx})">
+      <td class="nm"><i class="dot dot-${g}" data-tip="${escHtml(zt(r.exitBadge.label, r.exitBadge.label_en) + zt('：', ': ') + r.exitBadge.reason)}"></i><div>
+        <div class="a"><b>${r.underlying}</b> ${r.strategy}${earn}</div>
+        <div class="b">${fmtDay(r.expiration, true)} · ${r.strikes}${r.lots > 1 ? ' × ' + r.lots : ''}${r.changed}</div></div></td>
+      ${num(r.underPrice > 0 ? fmtUsd(r.underPrice, 2) : '-', r.underPct == null ? '' : fmtPct(r.underPct, 2, true), '', gainCls(r.underPct))}
+      ${num(dashTotalMode === 'pct' ? pct : usd, r.estimate + (dashTotalMode === 'pct' ? usd : pct), 'strong ' + gainCls(r.pnl), gainCls(r.pnl))}
+      ${num(fmtUsd(r.today, 0, true), fmtPct(r.todayPct, 0, true), gainCls(r.today), gainCls(r.today))}
+      ${num(fmtPct(r.bePct, 1, true), r.be == null ? '' : fmtUsd(r.be, 2), r.bePct != null && Math.abs(r.bePct) < 2 ? 'warn' : '')}
+      ${num(fmtUsd(r.maxProfit), ofNlv(r.maxProfit) == null ? '' : fmtPct(ofNlv(r.maxProfit), 1))}
+      ${num(fmtUsd(r.maxLoss), risk == null ? '' : fmtPct(risk, 1), '', risk >= 2 ? 'warn' : '')}
+      ${num(fmtPct(r.cop))}
+      ${num(r.dte)}
+      <td class="prog">${pg.avail ? `<div><span class="bar"><i class="${pg.pct >= 0 ? 'up' : 'down'}" style="width:${Math.min(100, Math.abs(pg.pct)).toFixed(0)}%"></i></span><span class="znum">${fmtPct(pg.pct, 0, true)}</span></div>` : '-'}</td>
     </tr>`;
+  }).join('');
+  // Stock has no strikes, no expiration and no exit rule, so it comes after the option positions.
+  const stocks = dashExitFilter ? [] : stockRows();
+  html += stocks.map(s => `<tr class="stock" onclick="openTvChart('${s.symbol}')">
+      <td class="nm"><i class="dot"></i><div><div class="a"><b>${s.symbol}</b> ${zt(Math.abs(s.qty) + ' 股', Math.abs(s.qty) + (Math.abs(s.qty) === 1 ? ' share' : ' shares'))}${s.qty < 0 ? zt('（卖空）', ', short') : ''}</div><div class="b">${zt('均价 ', 'average cost ')}${fmtUsd(s.entry, 2)}</div></div></td>
+      ${num(s.price > 0 ? fmtUsd(s.price, 2) : '-', s.dayPct == null ? '' : fmtPct(s.dayPct, 2, true), '', gainCls(s.dayPct))}
+      ${num(dashTotalMode === 'pct' ? fmtPct(s.pct, 0, true) : fmtUsd(s.pnl, 0, true), dashTotalMode === 'pct' ? fmtUsd(s.pnl, 0, true) : fmtPct(s.pct, 0, true), 'strong ' + gainCls(s.pnl), gainCls(s.pnl))}
+      ${num(s.today == null ? '-' : fmtUsd(s.today, 0, true), '', gainCls(s.today))}<td colspan="6"></td></tr>`).join('');
+
+  const none = !rows.length && !stocks.length;
+  document.querySelector('#dashTable thead').style.display = none ? 'none' : '';
+  document.querySelector('.dash-tablewrap').classList.toggle('none', none);
+  document.getElementById('exitLabel').style.display = rows.length ? '' : 'none';
+  if (none) html = `<tr class="empty"><td colspan="10">${zt('还没有持仓。有了以后，这里列出每个仓位，下面画出全部仓位的盈亏和到期日。', 'No positions yet. Once you have some, each one is listed here, with charts of the P/L and the expiration dates below.')}</td></tr>`;
+  else if (dashExitFilter && !view.length) {
+    const g = EXIT_GROUPS.find(x => x[0] === dashExitFilter);
+    html = `<tr class="empty"><td colspan="10">${zt(`现在没有「${g[1]}」的持仓`, `No position is in “${g[2]}” right now`)} <button class="zb" onclick="setExitFilter('')">${zt('看全部', 'Show all')}</button></td></tr>`;
+  }
+  const tbody = document.getElementById('dashBody');
+  if (tbody._html !== html) { tbody._html = html; tbody.innerHTML = html; }
+  _updateMacroBanner();
+  renderDashCharts();
+}
+
+// ── The two charts under the list ──
+// P/L of everything held if SPY moves by m and every stock follows by its own beta. now: today, with
+// the option values matched to the market. end: every position held to its own expiration at that price.
+// by: each position's P/L today, to name the one that hurts most.
+function portfolioCurve(strategies, stocks, betaOf, moves) {
+  const now = new Date();
+  const parts = strategies.filter(s => s.legs && s.legs.length && s.current_price > 0).map(s => {
+    const a = analyzeStrategy(s), price = makePnlPricer(s, a.iv);
+    const off = a.unrealizedPnl == null ? 0 : a.unrealizedPnl - price(s.current_price, now);   // so that a move of 0 is exactly the open P/L
+    return { name: s.underlying, S: s.current_price, b: betaOf(s.underlying), now: p => price(p, now) + off, end: frontPayoff(s, a.iv) };
+  }).concat(stocks.filter(e => e.price > 0).map(e => {
+    const f = p => (p - e.entry) * e.qty;
+    return { name: e.symbol, S: e.price, b: betaOf(e.symbol), now: f, end: f };
+  }));
+  return moves.map(m => {
+    const at = parts.map(q => ({ q, p: Math.max(0.01, q.S * (1 + q.b * m)) }));
+    const by = at.map(x => ({ name: x.q.name, pnl: x.q.now(x.p) }));
+    return { m, now: by.reduce((t, x) => t + x.pnl, 0), end: at.reduce((t, x) => t + x.q.end(x.p), 0), by };
   });
-  tbody.innerHTML = html;
+}
+
+// Capital at risk per expiration, soonest first: [{exp, dte, total, parts: [{idx, name, risk, pnl}]}].
+// risk is Infinity for a position whose loss has no limit; total counts the limited ones.
+function expiryRisk(strategies) {
+  const by = {};
+  strategies.forEach((s, idx) => {
+    if (!s.expiration) return;
+    let a; try { a = analyzeStrategy(s); } catch (e) { return; }
+    const g = by[s.expiration] = by[s.expiration] || { exp: s.expiration, dte: daysLeft(s.expiration), total: 0, parts: [] };
+    const risk = a.maxLoss <= -1e9 ? Infinity : Math.max(0, -a.maxLoss);
+    const own = changedContract(s.legs);
+    g.parts.push({ idx, ticker: s.underlying, label: own ? own.code : s.underlying, kind: s.name || '', name: s.underlying + ' ' + nameAndCode(s), risk, pnl: a.unrealizedPnl });
+    if (isFinite(risk)) g.total += risk;
+  });
+  return Object.keys(by).sort().map(k => { by[k].parts.sort((a, b) => b.risk - a.risk); return by[k]; });
+}
+
+function renderDashCharts() {
+  const box = document.getElementById('dashCharts');
+  if (!box) return;
+  const strategies = RAW_DATA.strategies || [], stocks = stockRows();
+  box.style.display = strategies.length || stocks.length ? '' : 'none';
+  document.getElementById('expPanel').style.display = strategies.length ? '' : 'none';
+  box.firstElementChild.classList.toggle('one', !strategies.length);
+  if (box.style.display === 'none') return;
+  drawPfCurve(strategies, stocks);
+  drawExpiryRisk(strategies);
+  loadPfBeta().then(fresh => { if (fresh) drawPfCurve(RAW_DATA.strategies || [], stockRows()); });
+}
+
+// A mark's tooltip: the same box as the payoff graph's.
+function showChartTip(e, html) {
+  const tip = document.getElementById('graphTooltip');
+  tip.classList.add('book');             // about several positions: blurred in privacy mode, unlike the open one's own graph
+  tip.innerHTML = html;
+  tip.style.display = 'block';
+  tip.style.left = Math.max(4, e.clientX + 16 + tip.offsetWidth > window.innerWidth ? e.clientX - tip.offsetWidth - 16 : e.clientX + 16) + 'px';
+  tip.style.top = Math.min(e.clientY + 16, window.innerHeight - tip.offsetHeight - 8) + 'px';
+}
+function hideChartTip() { document.getElementById('graphTooltip').style.display = 'none'; }
+
+function drawPfCurve(strategies, stocks) {
+  const host = document.getElementById('pfCurve');
+  const betaOf = t => _pfBeta.betas[t] != null ? _pfBeta.betas[t] : 1.0;
+  const moves = []; for (let i = -20; i <= 20; i++) moves.push(i / 200);
+  const pts = portfolioCurve(strategies, stocks, betaOf, moves);
+  const note = document.getElementById('pfCurveNote');
+  const miss = _pfBeta.key ? (_pfBeta.missing || []) : [];
+  note.textContent = miss.length
+    ? (miss.length > 3 ? zt('有 ' + miss.length + ' 只查不到 beta，按和 SPY 涨跌一样多算', miss.length + ' tickers have no beta, so they move as much as SPY')
+      : zt(miss.join('、') + ' 查不到 beta，按和 SPY 涨跌一样多算', 'No beta for ' + miss.join(', ') + ', so they move as much as SPY'))
+    : zt('每只股票按自己的 beta 跟着 SPY 走', 'Each stock follows SPY by its own beta');
+
+  const names = [zt('今天', 'Today'), zt('拿到到期', 'At expiry')];
+  const row = (k, v) => `<div class="tt-row"><span>${k}</span><b class="${gainCls(v)}">${fmtUsd(v, 0, true)}</b></div>`;
+  drawLines(host, {
+    x: moves, lines: [{ y: pts.map(p => p.now), cls: 'now', name: names[0] }, { y: pts.map(p => p.end), cls: 'end', name: names[1] }],
+    fill: 1, dot: 20, label: zt('SPY 涨跌时的总盈亏', 'Total P/L as SPY moves'),
+    xTicks: [-0.1, -0.05, 0, 0.05, 0.1].map(m => [m, m ? fmtPct(m * 100, 0, true) : zt('SPY 不动', 'SPY flat')]),
+    tip: i => {
+      const p = pts[i], worst = p.by.slice().sort((a, b) => a.pnl - b.pnl)[0];
+      return `<div class="tt-price">SPY ${p.m ? fmtPct(p.m * 100, 1, true) : zt('不动', 'flat')}</div>` + row(names[0], p.now) + row(names[1], p.end)
+        + (p.by.length > 1 ? row(zt('今天最差的：', 'Worst today: ') + worst.name, worst.pnl) : '');
+    },
+  });
+}
+
+// The days ahead, soonest first: a bar for every position under its expiration date, as long as the money
+// it can lose, or one bar per date when they do not all fit. Earnings and macro releases in between take
+// the rows that are left.
+function drawExpiryRisk(strategies) {
+  const host = document.getElementById('expRisk');
+  const H = host.clientHeight, W = host.clientWidth;
+  const groups = expiryRisk(strategies);
+  if (W < 160 || H < 60 || !groups.length) return;
+  const last = groups[groups.length - 1].exp, today = nyDay(Date.now()), days = daysLeft;
+
+  const until = {};
+  strategies.forEach(s => { if (!until[s.underlying] || s.expiration > until[s.underlying]) until[s.underlying] = s.expiration; });
+  const events = {};                       // one row per day
+  const add = (date, what, earnings) => {
+    if (!date || date < today || date > last) return;
+    const ev = events[date] = events[date] || { date, earnings: [], macro: [] };
+    const list = earnings ? ev.earnings : ev.macro;
+    if (!list.includes(what)) list.push(what);
+  };
+  strategies.forEach(s => { if (s.earnings_date && s.earnings_date <= until[s.underlying]) add(s.earnings_date, s.underlying, true); });
+  (window.MAJOR_EVENTS || []).forEach(e => { if (e.tier === 1 && MACRO_TYPES.includes(e.type)) add(e.date, e.type, false); });
+  const lines = groups.reduce((n, g) => n + (g.parts.length > 1 ? g.parts.length + 1 : 1), 0);
+  const split = W >= 420 && lines <= Math.floor(H / 25);
+  const room = Math.max(0, Math.floor(H / 27) - (split ? lines : groups.length));
+  const shown = Object.values(events).sort((a, b) => (!!b.earnings.length - !!a.earnings.length) || (a.date < b.date ? -1 : 1)).slice(0, room);
+
+  const top = Math.max(1, ...groups.map(g => split ? Math.max(...g.parts.map(p => isFinite(p.risk) ? p.risk : 0)) : g.total));
+  const open = top * 0.3;                  // a loss without a limit has no length of its own
+  const wide = split ? top : Math.max(...groups.map(g => g.total + g.parts.filter(p => !isFinite(p.risk)).length * open));
+  const barRoom = Math.max(60, W - 122 - 78 - (split ? 166 : 0));
+  const rows = groups.map(g => {
+    const seg = (p, text) => {
+      const w = (isFinite(p.risk) ? p.risk : open) / wide * barRoom;
+      return `<button class="seg${isFinite(p.risk) ? '' : ' open'}" data-i="${p.idx}" aria-label="${p.name}" style="width:${Math.max(4, w).toFixed(0)}px">${text && w > p.ticker.length * 8 + 12 ? p.ticker : ''}</button>`;
+    };
+    const sum = (g.parts.some(p => !isFinite(p.risk)) ? '∞' + (g.total ? ' + ' : '') : '') + (g.total ? fmtUsd(g.total) : '');
+    const day = body => `<div class="exp"><b>${fmtDay(g.exp)}</b><span>${zt(days(g.exp) + ' 天', days(g.exp) + 'd')}</span><div>${body}</div></div>`;
+    const one = p => `<span class="nm" data-i="${p.idx}"><b>${p.label}</b> ${p.kind}</span>${seg(p)}<b>${isFinite(p.risk) ? fmtUsd(p.risk) : '∞'}</b>`;
+    return { date: g.exp, z: 1, html: !split ? day(g.parts.map(p => seg(p, true)).join('') + `<b>${sum}</b>`)
+      : g.parts.length === 1 ? day(one(g.parts[0]))
+      : day(`<span class="nm">${zt(g.parts.length + ' 个仓位合计', g.parts.length + ' positions in all')}</span><b>${sum}</b>`) + g.parts.map(p => `<div class="pos"><i></i><i></i><div>${one(p)}</div></div>`).join('') };
+  }).concat(shown.map(ev => ({ date: ev.date, z: 0, html:
+    `<div><b>${fmtDay(ev.date)}</b><span>${zt(days(ev.date) + ' 天', days(ev.date) + 'd')}</span><div>${ev.macro.length ? `<span>${ev.macro.join(', ')}</span>` : ''}${ev.earnings.length ? `<span class="warn">${ev.earnings.join(', ') + zt(' 财报', ' earnings')}</span>` : ''}</div></div>` })));
+  rows.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.z - b.z);
+  const html = rows.map(r => r.html).join('');
+  if (host._html !== html) { host._html = html; host.innerHTML = html; }
+
+  const find = e => { const s = e.target.closest && e.target.closest('[data-i]'); return s ? +s.dataset.i : -1; };
+  host.onpointermove = e => {
+    const i = find(e);
+    if (i < 0) { hideChartTip(); return; }
+    const g = groups.find(x => x.parts.some(p => p.idx === i)), p = g.parts.find(x => x.idx === i);
+    showChartTip(e, `<div class="tt-price">${p.name}</div><div class="tt-row"><span>${zt('到期', 'Expires')}</span><b>${fmtDay(g.exp, true)}</b></div>
+      <div class="tt-row"><span>${zt('最多亏', 'Can lose')}</span><b>${isFinite(p.risk) ? fmtUsd(p.risk) : zt('没有上限', 'no limit')}</b></div>
+      <div class="tt-row"><span>${zt('现在盈亏', 'P/L now')}</span><b class="${gainCls(p.pnl)}">${fmtUsd(p.pnl, 0, true)}</b></div>`);
+  };
+  host.onpointerleave = hideChartTip;
+  host.onclick = e => { const i = find(e); if (i >= 0) { hideChartTip(); enterDetail(i); } };
 }
 
 function sortDash(col) {
@@ -5315,6 +5490,7 @@ function _currentPosView() {
   const pb = document.getElementById('pnlBarsView');
   if (pb && pb.style.display === 'flex') return 'pnlbars';
   if (hv && hv.style.display === 'flex') return 'heatmap';
+  if (document.getElementById('riskView').style.display !== 'none') return 'risk';
   if (ov && ov.style.display === '') return 'overview';
   return 'dash';   // dashboard (Table or Spreads, restored by renderDashView)
 }
@@ -5330,6 +5506,7 @@ function enterDetail(idx) {
   document.getElementById('dashboardView').style.display = 'none';
   document.getElementById('heatmapView').style.display = 'none';
   document.getElementById('overviewView').style.display = 'none';
+  document.getElementById('riskView').style.display = 'none';
   { const _pb = document.getElementById('pnlBarsView'); if (_pb) _pb.style.display = 'none'; }
   document.getElementById('detailView').style.display = 'flex';
   // News drawer disabled — element no longer in DOM. Null-guard every
@@ -5337,7 +5514,6 @@ function enterDetail(idx) {
   // strategy-detail render (POP=0%, Graph button dead, Back → empty list).
   { const _nd = document.getElementById('tickerNewsDrawer'); if (_nd) _nd.style.display = 'block'; }
   const strategies = RAW_DATA.strategies;
-  state.ivPct = Math.round(strategies[idx].iv * 100);
   renderSidebar(strategies);
   setupTabs();
   setupControls();
@@ -5345,6 +5521,7 @@ function enterDetail(idx) {
 }
 
 function exitDetail() {
+  state.legOpen = null;
   document.getElementById('detailView').style.display = 'none';
   { const _nd = document.getElementById('tickerNewsDrawer'); if (_nd) _nd.style.display = 'none'; }
   // Return to whichever sub-view we drilled in from.
@@ -5354,6 +5531,9 @@ function exitDetail() {
   } else if (_posDrillSrc === 'heatmap') {
     document.getElementById('heatmapView').style.display = 'flex';
     renderHeatmapView();
+  } else if (_posDrillSrc === 'risk') {
+    document.getElementById('riskView').style.display = '';
+    renderRiskView();
   } else if (_posDrillSrc === 'overview') {
     document.getElementById('overviewView').style.display = '';
     renderOverviewView();
@@ -5374,91 +5554,52 @@ function toggleNewsDrawer() {
   if (arrow) arrow.innerHTML = _newsOpen ? '&#9660;' : '&#9650;';
 }
 
+// From 760 px on the list is a side panel of the shared part, which redraws the page itself.
 function toggleSidebar() {
-  const sb = document.getElementById('sidebar');
-  const btn = document.getElementById('sidebarToggle');
-  sb.classList.toggle('collapsed');
-  const hidden = sb.classList.contains('collapsed');
-  btn.innerHTML = hidden ? '&#9654;' : '&#9664;';
-  btn.style.left = '';   // the style sheet places it: 0 when collapsed, else the sidebar's width
+  const panel = window.zeusSide && window.zeusSide.get('positions-list');
+  if (panel && panel.active) { window.zeusSide.toggle('positions-list'); return; }
+  const hidden = document.getElementById('sidebar').classList.toggle('collapsed');
+  document.getElementById('sidebarToggle').innerHTML = '<i class="zi s zi-' + (hidden ? 'right' : 'left') + '"></i>';
+}
+// On a phone the list lies over the page, so it starts closed and closes after a pick.
+function closeSidebarOnPhone() {
+  if (window.innerWidth < 760 && !document.getElementById('sidebar').classList.contains('collapsed')) toggleSidebar();
 }
 
 function refreshPositions() {
   const btn = document.getElementById('refreshBtn');
-  btn.textContent = '⟳ Loading...';
   btn.disabled = true;
+  btn.classList.add('busy');
+  const done = () => { btn.disabled = false; btn.classList.remove('busy'); };
   fetch('/api/refresh', {method:'POST'})
-    .then(r => r.json())
-    .then(() => fetch('/api/data'))
-    .then(r => r.json())
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return fetch('/api/data'); })
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(d => {
-      RAW_DATA.strategies = d.strategies;
-      RAW_DATA.equities = d.equities;
-      RAW_DATA.equity_prev_close = d.equity_prev_close;
-      if (d.balance) RAW_DATA.balance = d.balance;
-      renderDashView();
+      takePositions(d);
+      renderOpenPosView();
       try { checkAlerts(RAW_DATA.strategies || []); } catch(e) {}
-      btn.textContent = '↻ Refresh';
-      btn.disabled = false;
+      done();
     })
-    .catch(e => {
-      btn.textContent = '↻ Refresh';
-      btn.disabled = false;
-      alert('Refresh failed: ' + e.message);
-    });
+    .catch(e => { done(); alert(zt('刷新失败：', 'Refresh failed: ') + e.message); });
 }
 
 function openModal(stratIdx) {
   const strat = RAW_DATA.strategies[stratIdx];
   const a = analyzeStrategy(strat);
-  const pnl = a.unrealizedPnl;
-  const pct = a.unrealizedPct;
-  const cls = pnl >= 0 ? '' : ' neg';
-
-  let html = `<div class="modal-total${cls}">Total unrealized: ${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)} (${pct >= 0 ? '+' : '-'}${Math.abs(pct).toFixed(0)}%)</div>`;
-
-  strat.legs.forEach(l => {
-    const isBuy = l.qty > 0;
-    const tag = isBuy ? 'BTO' : 'STO';
-    const tagCls = isBuy ? 'bto' : 'sto';
-    const absQty = Math.abs(l.qty);
-    const typeName = l.type === 'C' ? 'Call' : 'Put';
-    const legPnl = (l.current - l.entry) * l.qty * l.mult;
-    const legCls = legPnl >= 0 ? 'color:var(--green)' : 'color:var(--red)';
-    const expShort = l.exp.substring(5).replace('-', '/');
-    html += `<div class="modal-leg">
-      <span class="modal-leg-tag ${tagCls}">${tag}</span>
-      <span class="modal-leg-detail">${absQty}&times; ${strat.underlying} ${l.strike}${l.type} ${expShort} at $${l.entry.toFixed(2)}</span>
-      <span class="modal-leg-pnl" style="${legCls}">${legPnl >= 0 ? '+' : ''}$${legPnl.toFixed(2)}</span>
-    </div>`;
-  });
-
-  // Cost breakdown
-  const totalContracts = strat.legs.reduce((sum, l) => sum + Math.abs(l.qty), 0);
-  let commission = 0;
-  strat.legs.forEach(l => { commission += Math.min(Math.abs(l.qty) * 1.00, 10); });
-  html += `<div class="modal-section"><h3>Cost Breakdown</h3>`;
-  html += `<div class="modal-row"><span class="label">Net Debit/Credit</span><span>$${Math.abs(a.netDebit).toFixed(2)}</span></div>`;
-  html += `<div class="modal-row"><span class="label">Commissions (est.)</span><span style="color:var(--red)">$${commission.toFixed(2)}</span></div>`;
-  html += `<div class="modal-row"><span class="label">Per trade</span><span>$0.00</span></div>`;
-  html += `<div class="modal-row"><span class="label">Per contract (open)</span><span>$1.00 &times; ${totalContracts} (cap $10/leg)</span></div>`;
-  html += `</div>`;
-
-  // Pricing mode
-  html += `<div class="modal-section"><h3>Pricing Mode</h3>`;
-  html += `<div class="modal-toggle"><button class="${state.pricingMode !== 'bidask' ? 'active' : ''}" onclick="setPricingMode('mid')">Midpoint</button><button class="${state.pricingMode === 'bidask' ? 'active' : ''}" onclick="setPricingMode('bidask')">Bid / Ask</button></div>`;
-  html += `</div>`;
-
-  // Per-leg details
-  html += `<div class="modal-section"><h3>Leg Details</h3>`;
-  strat.legs.forEach(l => {
-    const bid = l.bid || 0;
-    const ask = l.ask || 0;
-    const mid = l.mid || l.current;
-    html += `<div class="modal-row"><span class="label">${l.strike}${l.type}</span><span>Bid $${bid.toFixed(2)} / Ask $${ask.toFixed(2)} / Mid $${mid.toFixed(2)}</span></div>`;
-  });
-  html += `</div>`;
-
+  const contracts = strat.legs.reduce((sum, l) => sum + Math.abs(l.qty), 0);
+  const fees = strat.legs.reduce((sum, l) => sum + Math.min(Math.abs(l.qty) * 1.00, 10), 0);
+  const px = v => v ? v.toFixed(2) : '-';
+  const row = (k, v, cls) => `<div class="pm-row"><div class="m">${k}</div><div class="r"><b class="${cls || ''}">${v}</b></div></div>`;
+  const html = `<h2>${strat.underlying} ${strat.name}</h2>
+    <div class="pm-sec"><table class="pm-table"><thead><tr><th>${zt('合约', 'Contract')}</th><th>${zt('开仓价', 'Entry')}</th><th>Bid</th><th>Ask</th><th>${zt('中间价', 'Mid')}</th><th>${zt('盈亏', 'P/L')}</th></tr></thead><tbody>${strat.legs.map(l => {
+      const pnl = l.no_quote ? null : (l.current - l.entry) * l.qty * l.mult;
+      return `<tr><td>${l.qty > 0 ? zt('买 ', 'Buy ') : zt('卖 ', 'Sell ')}${Math.abs(l.qty)} ${l.strike} ${l.type === 'C' ? 'Call' : 'Put'} ${fmtDay(l.exp)}${l.contract ? '<br>' + changedHtml([l]) : ''}</td><td>${px(l.entry)}</td><td>${px(l.bid)}</td><td>${px(l.ask)}</td><td>${px(l.mid || l.current)}${estimateHtml([l])}</td><td class="${gainCls(pnl)}">${fmtUsd(pnl, 2, true)}</td></tr>`;
+    }).join('')}</tbody></table></div>
+    <div class="pm-sec">${row(zt('浮动盈亏', 'Open P/L'), fmtUsd(a.unrealizedPnl, 2, true) + ' (' + fmtPct(a.unrealizedPct, 0, true) + ')', gainCls(a.unrealizedPnl))}
+      ${row(a.netDebit >= 0 ? zt('开仓付出', 'Paid to open') : zt('开仓收入', 'Received to open'), fmtUsd(Math.abs(a.netDebit), 2))}
+      ${row(zt(`手续费估算（${contracts} 张，每张 $1，每条腿最多 $10）`, `Estimated fees (${contracts} contract${contracts === 1 ? '' : 's'} at $1, $10 a leg at most)`), fmtUsd(fees, 2))}</div>
+    <div class="pm-sec"><div class="pm-t">${zt('用哪个价算盈亏', 'Price the position at')}</div>
+      <div class="zseg"><button class="${state.pricingMode !== 'bidask' ? 'on' : ''}" onclick="setPricingMode('mid')">${zt('中间价', 'Midpoint')}</button><button class="${state.pricingMode === 'bidask' ? 'on' : ''}" onclick="setPricingMode('bidask')">${zt('平仓能拿到的价（bid / ask）', 'What closing pays (bid / ask)')}</button></div></div>`;
   document.getElementById('modalContent').innerHTML = html;
   document.getElementById('positionModal').classList.add('active');
 }
@@ -5469,52 +5610,25 @@ function closeModal() {
 
 // ── Earnings History Modal ──
 async function showEarningsHistory(ticker, nextDate) {
-  const modal = document.getElementById('earningsModal');
   const content = document.getElementById('earningsModalContent');
-  modal.classList.add('active');
-  content.innerHTML = `<h2 style="margin:0 0 12px">&#128227; ${ticker} Earnings History</h2><div style="color:var(--text2);padding:20px;text-align:center">Loading 5 years of earnings data...</div>`;
-
+  document.getElementById('earningsModal').classList.add('active');
+  const head = `<h2>${ticker} ${zt('历次财报', 'past earnings')}</h2>`;
+  content.innerHTML = head + `<div class="pm-wait">${zt('正在读过去 5 年的财报', 'Loading 5 years of earnings')}</div>`;
   try {
-    const r = await fetch('/api/earnings-history/' + ticker);
-    const d = await r.json();
-    if (d.error) { content.innerHTML = `<h2>&#128227; ${ticker}</h2><div style="color:var(--red);padding:20px">${d.error}</div>`; return; }
-    if (!d.rows || !d.rows.length) { content.innerHTML = `<h2>&#128227; ${ticker}</h2><div style="color:var(--text2);padding:20px">No earnings history found.</div>`; return; }
-
-    let html = `<h2 style="margin:0 0 4px">&#128227; ${ticker} Earnings History</h2>`;
-    html += `<div style="display:flex;gap:16px;margin-bottom:12px;font-size:12px;color:var(--text2)">`;
-    html += `<span>Next: <strong style="color:var(--yellow)">${nextDate || 'TBD'}</strong></span>`;
-    html += `<span>Avg Day: <strong style="color:${d.avg_day_pct >= 0 ? 'var(--green)' : 'var(--red)'}">${d.avg_day_pct >= 0 ? '+' : ''}${d.avg_day_pct}%</strong></span>`;
-    html += `<span>Avg Next: <strong style="color:${d.avg_next_pct >= 0 ? 'var(--green)' : 'var(--red)'}">${d.avg_next_pct >= 0 ? '+' : ''}${d.avg_next_pct}%</strong></span>`;
-    html += `<span>Next-Day Down: <strong style="color:${d.down_prob >= 50 ? 'var(--red)' : 'var(--green)'}">${d.down_prob}%</strong> (${d.down_count}/${d.total_count})</span>`;
-    html += `</div>`;
-
-    html += `<table style="width:100%;border-collapse:collapse;font-size:12px">`;
-    html += `<thead><tr style="border-bottom:1px solid var(--border)">`;
-    html += `<th style="text-align:left;padding:4px 8px;color:var(--text2);font-size:10px;text-transform:uppercase">Date</th>`;
-    html += `<th style="text-align:right;padding:4px 8px;color:var(--text2);font-size:10px;text-transform:uppercase">Day %</th>`;
-    html += `<th style="text-align:right;padding:4px 8px;color:var(--text2);font-size:10px;text-transform:uppercase">Next %</th>`;
-    html += `<th style="text-align:right;padding:4px 8px;color:var(--text2);font-size:10px;text-transform:uppercase">EPS</th>`;
-    html += `<th style="text-align:right;padding:4px 8px;color:var(--text2);font-size:10px;text-transform:uppercase">Est</th>`;
-    html += `<th style="text-align:right;padding:4px 8px;color:var(--text2);font-size:10px;text-transform:uppercase">Surprise</th>`;
-    html += `</tr></thead><tbody>`;
-
-    d.rows.forEach(row => {
-      const dayClr = row.day_pct >= 0 ? 'var(--green)' : 'var(--red)';
-      const nxtClr = row.next_pct == null ? 'var(--text2)' : row.next_pct >= 0 ? 'var(--green)' : 'var(--red)';
-      const surpClr = row.surprise == null ? 'var(--text2)' : row.surprise >= 0 ? 'var(--green)' : 'var(--red)';
-      html += `<tr style="border-bottom:1px solid rgba(48,54,61,0.3)">`;
-      html += `<td style="padding:3px 8px;color:var(--text1)">${row.date}</td>`;
-      html += `<td style="padding:3px 8px;text-align:right;color:${dayClr};font-weight:600">${row.day_pct >= 0 ? '+' : ''}${row.day_pct.toFixed(2)}%</td>`;
-      html += `<td style="padding:3px 8px;text-align:right;color:${nxtClr};font-weight:600">${row.next_pct != null ? (row.next_pct >= 0 ? '+' : '') + row.next_pct.toFixed(2) + '%' : 'n/a'}</td>`;
-      html += `<td style="padding:3px 8px;text-align:right;color:var(--text1)">${row.eps_act != null ? row.eps_act.toFixed(2) : '-'}</td>`;
-      html += `<td style="padding:3px 8px;text-align:right;color:var(--text2)">${row.eps_est != null ? row.eps_est.toFixed(2) : '-'}</td>`;
-      html += `<td style="padding:3px 8px;text-align:right;color:${surpClr};font-weight:600">${row.surprise != null ? (row.surprise >= 0 ? '+' : '') + row.surprise.toFixed(1) + '%' : '-'}</td>`;
-      html += `</tr>`;
-    });
-    html += `</tbody></table>`;
-    content.innerHTML = html;
-  } catch(e) {
-    content.innerHTML = `<h2>&#128227; ${ticker}</h2><div style="color:var(--red);padding:20px">Error: ${e.message}</div>`;
+    const r = await fetch('/api/earnings-history/' + encodeURIComponent(ticker));
+    const d = zeusSafe(await r.json());
+    if (d.error) { content.innerHTML = head + `<div class="pm-wait">${d.error}</div>`; return; }
+    if (!d.rows || !d.rows.length) { content.innerHTML = head + `<div class="pm-wait">${zt('没有查到财报记录', 'No earnings history found')}</div>`; return; }
+    const pct = (v, digits) => `<td class="${gainCls(v)}">${v == null ? '-' : fmtPct(v, digits, true)}</td>`;
+    content.innerHTML = head + `<div class="pm-figs">
+        ${rkFig(zt('下次财报', 'Next'), nextDate ? fmtDay(nextDate, true) : '-')}
+        ${rkFig(zt('当天平均', 'Average day'), fmtPct(d.avg_day_pct, 2, true), gainCls(d.avg_day_pct))}
+        ${rkFig(zt('第二天平均', 'Average next day'), fmtPct(d.avg_next_pct, 2, true), gainCls(d.avg_next_pct))}
+        ${rkFig(zt('第二天下跌', 'Down the next day'), fmtPct(d.down_prob), '', zt(`${d.total_count} 次里 ${d.down_count} 次`, `${d.down_count} of ${d.total_count}`))}</div>
+      <table class="pm-table"><thead><tr><th>${zt('日期', 'Date')}</th><th>${zt('当天', 'Day')}</th><th>${zt('第二天', 'Next day')}</th><th>EPS</th><th>${zt('预期', 'Estimate')}</th><th>${zt('超出预期', 'Surprise')}</th></tr></thead><tbody>${d.rows.map(x =>
+        `<tr><td>${x.date}</td>${pct(x.day_pct, 2)}${pct(x.next_pct, 2)}<td>${x.eps_act != null ? x.eps_act.toFixed(2) : '-'}</td><td class="dim">${x.eps_est != null ? x.eps_est.toFixed(2) : '-'}</td>${pct(x.surprise, 1)}</tr>`).join('')}</tbody></table>`;
+  } catch (e) {
+    content.innerHTML = head + `<div class="pm-wait">${zt('没读到：', 'Could not load: ') + escHtml(e.message)}</div>`;
   }
 }
 
@@ -5530,7 +5644,8 @@ function setPricingMode(mode) {
 
 function renderSidebar(strategies) {
   const sb = document.getElementById('sidebar');
-  sb.innerHTML = '<div class="sidebar-title" style="display:flex;align-items:center;gap:8px"><button class="back-btn" style="display:flex" onclick="exitDetail()">&#8592;</button> Strategies</div>';
+  sb.innerHTML = '<div class="sidebar-title" data-no-i18n><button class="zb quiet" id="backBtn" onclick="exitDetail()"><i class="zi zi-back s"></i>'
+    + zt('返回', 'Back') + '</button><span>' + zt(strategies.length + ' 个持仓', strategies.length + ' positions') + '</span></div>';
   // Order the sidebar the SAME way the dashboard table is sorted, so the left
   // list matches what you clicked from (sort by COP/maxloss → sidebar follows).
   // Keep original indices for selection/active state.
@@ -5544,33 +5659,43 @@ function renderSidebar(strategies) {
   } catch (_) {}
   order.forEach(i => {
     const s = strategies[i];
-    const analysis = analyzeStrategy(s);
-    const pnl = analysis.unrealizedPnl;
     const div = document.createElement('div');
     div.className = 'strat-item' + (i === state.selectedIdx ? ' active' : '');
     div.dataset.idx = i;
     const credWarn = isCreditVertical(s)
-      ? ' <span title="Credit spread — 方向可能开反，请检查" style="color:#ff9f0a;font-size:12px">⚠️</span>'
-      : '';
-    // ⚠ 未挂止盈 GTC — MISSING_GTC.indexSet 由 loadMissingGtc() 填充
-    const _mgSet = (window.MISSING_GTC && window.MISSING_GTC.indexSet) || null;
-    const noGtc = _mgSet && _mgSet.has(i)
-      ? ' <span class="strat-nogtc" title="TastyTrade 上没有这个 (ticker, exp) 的 working closing GTC 单 —— 别忘了挂 90% 止盈" style="color:#f85149;font-size:11px;font-weight:700">⚠未挂止盈</span>'
-      : '';
-    div.innerHTML = `
-      <div class="strat-ticker">${s.underlying}${credWarn}${noGtc}</div>
-      <div class="strat-name">${s.name}</div>
-      <div class="strat-pnl ${pnl >= 0 ? 'pos' : 'neg'}">${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(0)} (${analysis.unrealizedPct >= 0 ? '+' : '-'}${Math.abs(analysis.unrealizedPct).toFixed(1)}%)</div>
-    `;
+      ? `<i class="zi zi-warning s strat-warn" title="${zt('净收权利金的价差，检查一下方向有没有开反', 'This spread took in a credit. Check that the direction is what you meant')}"></i>` : '';
+    const changed = changedContract(s.legs);
+    div.innerHTML = `<div class="strat-ticker"><b>${s.underlying}</b>${changed ? `<span class="strat-code">${changed.code}</span>` : ''}${credWarn}${lacksGtc(s) ? noGtcBadge() : ''}</div>
+      <div class="strat-pnl"></div>
+      <div class="strat-name">${s.name} ${fmtDay(s.expiration)}</div>
+      <div class="strat-pct"></div>`;
+    fillSidebarPnl(div, analyzeStrategy(s));
     div.onclick = () => selectStrategy(i);
     sb.appendChild(div);
   });
+}
+// The sidebar's two P/L cells. The full redraw and the one on every quote both write them here, so
+// they cannot show the same number in two formats.
+function fillSidebarPnl(item, a) {
+  const set = (cls, text) => {
+    const el = item.querySelector('.' + cls);
+    if (!el) return;
+    el.className = cls + ' ' + (a.unrealizedPnl == null ? '' : a.unrealizedPnl >= 0 ? 'pos' : 'neg');
+    el.textContent = text;
+  };
+  set('strat-pnl', fmtUsd(a.unrealizedPnl, 0, true));
+  set('strat-pct', fmtPct(a.unrealizedPct, 1, true));
+}
+function noGtcBadge() {
+  return `<span class="strat-nogtc" title="${zt('券商那边没有这个仓位的止盈单（GTC）', 'The broker has no working take-profit order (GTC) for this position')}">${zt('没挂止盈', 'No take-profit')}</span>`;
 }
 
 // ── 未挂止盈 GTC 检测(server-side missing_gtc_loop 60s 轮询,前端读快照)──
 // 显示:①sidebar 每个缺 GTC 的仓位挂 ⚠ 红徽章  ②体检 modal 顶部 banner 列出所有缺单
 // 数据源: GET /api/missing_gtc → {items:[{ticker,exp,strategy_indices}], at}
-window.MISSING_GTC = {items: [], expiring_today: [], indexSet: new Set(), expIndexSet: new Set(), at: null};
+window.MISSING_GTC = {items: [], expiring_today: [], at: null};
+// By ticker and date: the places in the list that the server sends along are those of its last look, a minute ago.
+function lacksGtc(s) { return window.MISSING_GTC.items.some(g => g.ticker === s.underlying && s.legs.some(l => l.exp === g.exp)); }
 async function bzReloginFlow(ev) {
   if (ev) ev.stopPropagation();
   try {
@@ -5590,14 +5715,10 @@ async function loadMissingGtc() {
   try {
     const r = await fetch('/api/missing_gtc');
     if (!r.ok) return;
-    const d = await r.json();
+    const d = zeusSafe(await r.json());
     const items = d.items || [];
     const expiring = d.expiring_today || [];
-    const idxSet = new Set();
-    items.forEach(g => (g.strategy_indices || []).forEach(i => idxSet.add(i)));
-    const expIdxSet = new Set();
-    expiring.forEach(g => (g.strategy_indices || []).forEach(i => expIdxSet.add(i)));
-    window.MISSING_GTC = {items, expiring_today: expiring, indexSet: idxSet, expIndexSet: expIdxSet, at: d.at};
+    window.MISSING_GTC = {items, expiring_today: expiring, at: d.at};
     _mgUpdateSidebarBadges();
     _mgUpdateBanner();
     _mgUpdateTopBar();
@@ -5606,24 +5727,13 @@ async function loadMissingGtc() {
 
 // 只更新徽章(不重画整个 sidebar,避免打断 P/L 闪烁的 updateSidebarPnl)。
 function _mgUpdateSidebarBadges() {
-  const idxSet = window.MISSING_GTC.indexSet;
   document.querySelectorAll('.strat-item').forEach(item => {
-    const idx = parseInt(item.dataset.idx, 10);
     const tickerEl = item.querySelector('.strat-ticker');
     if (!tickerEl) return;
     const existing = tickerEl.querySelector('.strat-nogtc');
-    if (idxSet.has(idx)) {
-      if (!existing) {
-        const s = document.createElement('span');
-        s.className = 'strat-nogtc';
-        s.title = 'TastyTrade 上没有这个 (ticker, exp) 的 working closing GTC 单 —— 别忘了挂 90% 止盈';
-        s.setAttribute('style', 'color:#f85149;font-size:11px;font-weight:700;margin-left:4px');
-        s.textContent = '⚠未挂止盈';
-        tickerEl.appendChild(s);
-      }
-    } else if (existing) {
-      existing.remove();
-    }
+    const s = (RAW_DATA.strategies || [])[parseInt(item.dataset.idx, 10)], missing = !!s && lacksGtc(s);
+    if (missing && !existing) tickerEl.insertAdjacentHTML('beforeend', noGtcBadge());
+    else if (!missing && existing) existing.remove();
   });
 }
 
@@ -5633,85 +5743,60 @@ function _mgUpdateBanner() {
   const items = window.MISSING_GTC.items || [];
   const expiring = window.MISSING_GTC.expiring_today || [];
   if (!items.length && !expiring.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
-  const chip = (g, palette) => {
-    const idx = (g.strategy_indices || [])[0];
-    const s = (RAW_DATA && RAW_DATA.strategies && RAW_DATA.strategies[idx]) || {};
-    const name = s.name || '';
-    return `<span style="display:inline-block;background:${palette.bg};border:1px solid ${palette.br};border-radius:6px;padding:2px 8px;margin:2px 4px 2px 0;color:${palette.fg}"><b>${g.ticker}</b> <span style="color:#8b949e">exp ${g.exp}</span>${name ? ` <span style="color:#6e7681;font-size:11px">(${name})</span>` : ''}</span>`;
-  };
-  let h = '';
-  if (items.length) {
-    h += `<div style="font-weight:700;margin-bottom:4px;color:#f85149">⚠ ${items.length} 个 spread 没有对应的 closing GTC —— 顺手把 90% 止盈挂上:</div>`;
-    h += items.map(g => chip(g, {bg:'#1f1409', br:'#58421e', fg:'#f0b429'})).join('');
-  }
-  if (expiring.length) {
-    if (items.length) h += `<div style="height:8px"></div>`;
-    h += `<div style="font-weight:700;margin-bottom:4px;color:#ff9f0a">⏰ ${expiring.length} 个 spread 今天(ET)到期:</div>`;
-    h += expiring.map(g => chip(g, {bg:'#1c1409', br:'#5a3a10', fg:'#ffa657'})).join('');
-  }
-  el.innerHTML = h;
+  const list = l => l.map(g => `<b>${g.ticker}</b> ${fmtDay(g.exp)}`).join(zt('、', ', '));
+  const line = (t, l) => l.length ? `<div><i class="zi s zi-warning warn"></i> ${t} ${list(l)}</div>` : '';
+  el.innerHTML = line(zt(items.length + ' 个价差还没挂止盈单，可以按最大盈利的 90% 挂上：', items.length + (items.length === 1 ? ' spread has' : ' spreads have') + ' no take-profit order yet; 90% of max profit is a good place:'), items)
+    + line(zt(expiring.length + ' 个价差今天到期：', expiring.length + (expiring.length === 1 ? ' spread expires' : ' spreads expire') + ' today:'), expiring);
   el.style.display = 'block';
 }
 
 // 顶部全局告警条 —— 无论切到哪个 tab 都能看见, 点击=开体检 modal 查详情
-window.MACRO_ALERTS = [];
 function _mgUpdateTopBar() {
   const bar = document.getElementById('posAlertBar');
   if (!bar) return;
   const items = (window.MISSING_GTC && window.MISSING_GTC.items) || [];
   const expiring = (window.MISSING_GTC && window.MISSING_GTC.expiring_today) || [];
-  const total = items.length + expiring.length;
-  if (!total) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
-  const short = (g) => `<span style="display:inline-block;padding:1px 7px;margin:0 4px 0 0;background:rgba(0,0,0,.28);border-radius:4px"><b>${g.ticker}</b> <span style="color:#f0b0a8">${g.exp.slice(5)}</span></span>`;
+  if (!items.length && !expiring.length) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
+  const list = l => l.slice(0, 6).map(g => `<b>${g.ticker}</b> ${fmtDay(g.exp)}`).join(zt('、', ', ')) + (l.length > 6 ? ' +' + (l.length - 6) : '');
   const parts = [];
-  if (items.length) parts.push(`<span style="color:#ffb4b4"><b style="color:#f85149">⚠ ${items.length}</b> 未挂止盈</span> ${items.slice(0,6).map(short).join('')}${items.length>6?`<span style="color:#8b949e">+${items.length-6}</span>`:''}`);
-  if (expiring.length) parts.push(`<span style="color:#ffdda8"><b style="color:#ff9f0a">⏰ ${expiring.length}</b> 今日到期</span> ${expiring.slice(0,6).map(short).join('')}${expiring.length>6?`<span style="color:#8b949e">+${expiring.length-6}</span>`:''}`);
-  bar.innerHTML = parts.join(' · ') + ` <span style="float:right;color:#f85149;font-size:11px">点开体检 &#8250;</span>`;
+  if (items.length) parts.push(zt(items.length + ' 个没挂止盈单：', items.length + ' without a take-profit order: ') + list(items));
+  if (expiring.length) parts.push(zt(expiring.length + ' 个今天到期：', expiring.length + (expiring.length === 1 ? ' expires today: ' : ' expire today: ')) + list(expiring));
+  bar.innerHTML = `<i class="zi s zi-warning warn"></i> ${parts.join(zt('；', '; '))}<span class="go">${zt('打开体检', 'Open the checkup')}</span>`;
   bar.style.display = 'block';
 }
 
+const MACRO_TYPES = ['FOMC', 'CPI', 'NFP', 'PCE', 'GDP'];
+
+// The next big macro release and the positions that are still open when it comes out. Worked out from the
+// positions on every draw, so it goes when they go and comes when they come.
 function _updateMacroBanner() {
   const el = document.getElementById('macroEventBanner');
   if (!el) return;
-  const macros = window.MACRO_ALERTS || [];
-  if (!macros.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
-  const byEvent = {};
-  macros.forEach(m => {
-    if (!byEvent[m.event]) byEvent[m.event] = [];
-    byEvent[m.event].push(m);
-  });
-  const chip = (m) => `<span style="display:inline-block;padding:1px 7px;margin:0 3px 2px 0;background:rgba(88,166,255,.12);border:1px solid rgba(88,166,255,.25);border-radius:4px"><b>${m.ticker}</b> <span style="color:#8b949e">${m.exp.slice(5)}</span></span>`;
-  let h = '';
-  for (const [ev, items] of Object.entries(byEvent)) {
-    h += `<div style="margin-bottom:4px"><span style="color:#58a6ff;font-weight:700">📅 ${ev}</span> <span style="color:#8b949e">→</span> ${items.map(chip).join('')}</div>`;
-  }
-  h += `<div style="font-size:10px;color:#6e7681;margin-top:2px">点击查看完整日历 →</div>`;
-  el.innerHTML = h;
-  el.style.display = 'block';
+  const today = nyDay(Date.now());
+  const events = (window.MAJOR_EVENTS || []).filter(e => e.tier === 1 && MACRO_TYPES.includes(e.type) && e.date > today);
+  const macros = (RAW_DATA.strategies || []).map(s => {
+    const e = events.filter(e => e.date <= s.expiration).sort((a, b) => a.date < b.date ? -1 : 1)[0];
+    return e && { ticker: s.underlying, type: e.type, date: e.date };
+  }).filter(Boolean);
+  if (!macros.length) { el.style.display = 'none'; el.innerHTML = el._html = ''; return; }
+  const next = macros.reduce((a, b) => b.date < a.date ? b : a);
+  const held = Array.from(new Set(macros.filter(m => m.date === next.date && m.type === next.type).map(m => m.ticker)));
+  const html = `<i class="zi s zi-calendar"></i><b>${next.type} ${fmtDay(next.date)}</b>
+    <span>${zt('公布时这些仓位还没到期：' + held.join('、'), 'comes out before these positions expire: ' + held.join(', '))}</span>
+    <span class="go">${zt('看日历', 'Calendar')}<i class="zi s zi-right"></i></span>`;
+  if (el._html !== html) { el._html = html; el.innerHTML = html; }
+  el.style.display = 'flex';
 }
 
 async function loadMacroAlerts() {
   try {
-    if (!RAW_DATA || !RAW_DATA.strategies || !RAW_DATA.strategies.length) return;
+    if (!(RAW_DATA.strategies || []).length) return;     // takePositions asks when the first one comes
     const r = await fetch('/api/major-events?days=90');
     if (!r.ok) return;
-    const d = await r.json();
-    const events = (d.events || []).filter(e => e.tier === 1 && ['FOMC','CPI','NFP','PCE','GDP'].includes(e.type));
-    const todayStr = d.today || new Date().toISOString().slice(0, 10);
-    const alerts = [];
-    const seen = new Set();
-    for (const s of RAW_DATA.strategies) {
-      if (!s.expiration || s.expiration <= todayStr) continue;
-      const matching = events.filter(e => e.date > todayStr && e.date <= s.expiration);
-      if (!matching.length) continue;
-      const key = s.underlying + '|' + s.expiration;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const nearest = matching[0];
-      alerts.push({ticker: s.underlying, exp: s.expiration, event: nearest.type + ' ' + nearest.date.slice(5)});
-    }
-    window.MACRO_ALERTS = alerts;
+    window.MAJOR_EVENTS = zeusSafe(await r.json()).events || [];   // the expiry chart marks them on its axis
     _updateMacroBanner();
+    const dash = document.getElementById('dashboardView');
+    if (dash && dash.offsetParent) renderDashCharts();   // the banner took a line, and the axis has events now
   } catch (_) {}
 }
 
@@ -5728,53 +5813,49 @@ function calcExpectedMove(strat) {
 // strategy. Called from sidebar clicks so the user doesn't see the previous
 // ticker's price for up to 1s while waiting for the next DXLink push.
 function updateLivePriceBar(strat) {
-  const livePriceEl = document.getElementById('livePrice');
-  if (!livePriceEl || !strat) return;
-  const price = strat.current_price || 0;
-  const prevClose = (RAW_DATA && RAW_DATA.equity_prev_close) || {};
-  const pc = prevClose[strat.underlying] || 0;
-  const chg = pc > 0 ? price - pc : 0;
-  const chgPct = pc > 0 ? (chg / pc * 100) : 0;
-  const chgCls = chg >= 0 ? 'color:var(--green)' : 'color:var(--red)';
-  const sign = chg >= 0 ? '+' : '';
-  let priceHtml = strat.underlying + ' <strong>$' + price.toFixed(2) + '</strong>';
-  if (pc > 0) {
-    priceHtml += ' <span style="' + chgCls + ';font-weight:700">' + sign + '$' + chg.toFixed(2) +
-                 ' (' + sign + chgPct.toFixed(2) + '%)</span>';
-  }
-  livePriceEl.innerHTML = priceHtml;
+  const el = document.getElementById('livePrice');
+  if (!el || !strat) return;
+  const price = strat.current_price || null;              // 0 = not known: shown as '-'
+  const pc = price && ((RAW_DATA && RAW_DATA.equity_prev_close) || {})[strat.underlying] || 0;
+  const chg = price - pc;
+  const html = '<b>' + fmtUsd(price, 2) + '</b>' + (pc > 0
+    ? '<span class="chg ' + gainCls(chg) + '"><span>' + fmtPct(chg / pc * 100, 2, true) + '</span><span>' + fmtUsd(chg, 2, true) + '</span></span>' : '');
+  if (el._html !== html) { el._html = html; el.innerHTML = html; }
 }
 
 function selectStrategy(idx) {
   state.selectedIdx = idx;
   const strat = RAW_DATA.strategies[idx];
 
-  // Repaint LIVE bar immediately with the new ticker — RAW_DATA already has
-  // fresh prices, no need to wait for the next DXLink push (~1s batch).
+  // Show the new ticker's price at once: RAW_DATA already has it, the next push is up to 1s away.
   updateLivePriceBar(strat);
 
   // Reset overrides when switching strategy. Floor to 30% if the server
   // somehow handed back a zero IV (DXLink Greeks not yet streamed +
   // metrics-API miss) so downstream BSM/POP math doesn't degenerate.
-  state.ivPct = Math.max(5, Math.round((strat.iv || 0.30) * 100));
+  state.ivPct = _ivWhole(strat);
   state.customPrice = null;
+  state.legOpen = null;
+  state.graphDateIdx = 0;                 // the same place on the slider is another day for another expiration
   _ivSliderFit(state.ivPct);
   document.getElementById('ivVal').textContent = state.ivPct + '%';
   document.getElementById('ivResetBtn').style.display = 'none';
   document.getElementById('priceInput').value = '';
+  document.getElementById('priceClearBtn').style.display = 'none';
 
   // Set range to expected move × 1.5 (e.g., EM 15.6% → range ±23%)
   const em = calcExpectedMove(strat);
   state.rangePct = Math.max(2, Math.min(50, Math.round(em.pct * 1.5)));
   document.getElementById('rangeSlider').value = state.rangePct;
   document.getElementById('rangeVal').textContent = '\u00B1' + state.rangePct + '%';
-  document.getElementById('expectedMoveLabel').textContent =
-    'EM: \u00B1$' + em.dollar.toFixed(2) + ' (' + em.pct.toFixed(1) + '%)';
+  showExpectedMove(strat);
 
-  // Update sidebar active
-  document.querySelectorAll('.strat-item').forEach((el, i) => {
-    el.classList.toggle('active', i === idx);
+  // The sidebar is in the list's sort order, so a row is found by the position it stands for
+  // (dataset.idx), never by where it sits.
+  document.querySelectorAll('.strat-item').forEach(el => {
+    el.classList.toggle('active', +el.dataset.idx === idx);
   });
+  closeSidebarOnPhone();
 
   renderStrategy();
   // Fetch news for this ticker
@@ -5782,140 +5863,274 @@ function selectStrategy(idx) {
   if (_tk) fetchTickerNews(_tk);
 }
 
+function showExpectedMove(strat) {
+  const em = calcExpectedMove(strat);
+  const note = document.getElementById('expectedMoveLabel');
+  note.textContent =
+    zt('预期 ', 'expected ') + '\u00B1' + fmtUsd(em.dollar, em.dollar < 10 ? 2 : 0) + ' (' + em.pct.toFixed(1) + '%)';
+}
+
 function renderStrategy() {
   const strat = RAW_DATA.strategies[state.selectedIdx];
-  const iv = state.ivPct / 100;
+  if (!strat) return;
+  // The slider shows whole percents. Until it is moved the position's own volatility counts, to the
+  // last digit, so the chance and the P/L here are the ones in the list.
+  const iv = state.ivPct === _ivWhole(strat) && strat.iv > 0.05 ? strat.iv : state.ivPct / 100;
   const analysis = analyzeStrategy(strat, iv);
 
   updateCreditSpreadBanner(strat);
+  ['rangeSlider', 'ivSlider'].forEach(id => fillSlider(document.getElementById(id)));
   renderLegs(strat);
   renderSummary(strat, analysis);
   renderGreeks(analysis);
+  renderPlViews(strat, analysis, iv);
+}
 
-  if (state.view === 'table') {
-    renderTable(strat, analysis, iv);
-  } else {
-    renderGraph(strat, analysis, iv);
-  }
+// A wide window has room for the table and the graph next to each other; a narrow one shows whichever
+// the Table / Graph switch says. The same width is on the graph's panel (data-zside-from).
+function detailWide() { return window.innerWidth >= 960; }
+
+function renderPlViews(strat, analysis, iv) {
+  const both = detailWide();
+  const matrix = computePLMatrix(strat, state.rangePct, iv);
+  if (state.graphDateIdx >= matrix.dates.length) state.graphDateIdx = 0;
+  document.getElementById('viewTabs').style.display = both ? 'none' : '';
+  document.getElementById('tableView').style.display = both || state.view === 'table' ? '' : 'none';
+  document.getElementById('graphView').style.display = both || state.view === 'graph' ? '' : 'none';
+  renderDateControl(strat, matrix);
+  document.getElementById('content').classList.toggle('usd', plInDollars());
+  if (both || state.view === 'table') renderTable(strat, analysis, iv, matrix);
+  if (both || state.view === 'graph') renderGraph(strat, analysis, iv, matrix);
+}
+
+// The shared slider draws its filled part from --p.
+function fillSlider(el) { el.style.setProperty('--p', ((el.value - el.min) / (el.max - el.min || 1) * 100).toFixed(1) + '%'); }
+
+function renderDateControl(strat, matrix) {
+  const slider = document.getElementById('dateSlider');
+  slider.max = matrix.dates.length - 1;
+  slider.value = state.graphDateIdx;
+  const at = matrix.plan[state.graphDateIdx], atExp = at.kind === 'exp';
+  const left = Math.max(0, (nyClose(strat.expiration) - at.at) / 86400000);
+  const days = daysLeft(strat.expiration, at.iso) || left.toFixed(1);
+  document.getElementById('dateVal').textContent = planName(at);
+  document.getElementById('dateNote').textContent = atExp ? zt('到期', 'At expiry') : zt('剩 ' + days + ' 天', days + 'd left');
+  fillSlider(slider);
+}
+
+// A click on a column of the table, or the date slider: the graph draws that day.
+function setGraphDate(i) {
+  state.graphDateIdx = i;
+  renderStrategy();
 }
 
 function renderLegs(strat) {
-  const el = document.getElementById('legsDetail');
+  const put = (id, html) => {   // redrawn with every quote: unchanged parts keep their elements
+    const el = document.getElementById(id);
+    if (el && el._html !== html) { el._html = html; el.innerHTML = html; }
+  };
+  updateLivePriceBar(strat);
+  const days = daysLeft(strat.expiration);
+  put('detailTitle', `<b>${strat.underlying} ${strat.name}</b><span class="dt-exp">${zt(`${fmtDay(strat.expiration, true)} 到期，剩 ${days} 天`, `expires ${fmtDay(strat.expiration, true)}, ${days} days left`)}</span>${changedHtml(strat.legs)}`);
 
-  // Per-leg with entry, current, and P/L from TastyTrade
-  const legsHtml = strat.legs.map(l => {
-    const dir = l.qty > 0 ? 'long' : 'short';
-    const action = l.qty > 0 ? 'Buy' : 'Sell';
-    const absQty = Math.abs(l.qty);
-    const typeName = l.type === 'C' ? 'Call' : 'Put';
-    // ⚠️ 这里曾经把佣金摊进腿的 P/L, 还把**成交价本身**改成了"含费有效价"
-    //    (l.entry ± fee/share)。后果: 同一条腿, 头部 chip 显示 @$46.04 / −$2552,
-    //    而详情弹窗和真实成交是 @$46.03 / −$2551, 且几条腿加起来对不上下面两行的
-    //    UNREALIZED P/L(实测每个仓位都差 $1×手数×腿数)。
-    //    全仓其余四处(analyzeStrategy 摘要/仪表盘/侧栏/风险视图、openModal 详情)
-    //    都是纯 mark-to-market 不含费 —— 见 analyzeStrategy 注释"Fees are realized
-    //    separately on close", 也是对齐 TastyTrade 的 P/L Opn 列。chip 是唯一的异类,
-    //    改成跟其余一致。改口径的是显示, 不是钱。
-    const legPnl = (l.current - l.entry) * l.qty * l.mult;
-    const pnlColor = legPnl >= 0 ? 'var(--green)' : 'var(--red)';
-    const pnlSign = legPnl >= 0 ? '+' : '';
-    return `<span class="leg-chip leg-${dir}">
-      ${action} ${absQty} ${strat.underlying} $${l.strike} ${typeName}
-      <span style="color:var(--text2)">@ $${l.entry.toFixed(2)}</span>
-      <span style="color:var(--text2)">&rarr;</span>
-      <span>$${l.current.toFixed(2)}</span>
-      <span style="color:${pnlColor};font-weight:700">(${pnlSign}$${legPnl.toFixed(0)})</span>
-    </span>`;
-  }).join('');
+  let earn = '';
+  if (strat.earnings_date) {
+    const t = strat.earnings_time;
+    const when = t === 'BMO' ? zt('盘前', 'before open') : t === 'AMC' ? zt('盘后', 'after close') : '';
+    const inside = earningsAhead(strat);
+    earn = `<button class="zb${inside ? ' dt-warn' : ''}" onclick="event.stopPropagation();showEarningsHistory('${strat.underlying}','${strat.earnings_date}')"
+      title="${inside ? zt('到期前有财报。点开看以往财报后的涨跌', 'Earnings come before expiration. Click for how the stock moved after past reports') : zt('点开看以往财报后的涨跌', 'Click for how the stock moved after past reports')}"><i class="zi zi-calendar s"></i>${zt('财报', 'Earnings')} <span data-no-i18n>${fmtDay(strat.earnings_date)}${when ? zt('', ', ') + when : ''}</span></button>`;
+  }
+  put('detailLinks', earn + `
+    <button class="zb" onclick="openTvChart('${strat.underlying}')"><i class="zi zi-candles s"></i>${zt('K 线图', 'Chart')}</button>
+    <button class="zb" onclick="openModal(${state.selectedIdx})"><i class="zi zi-list s"></i>${zt('成交明细', 'Details')}</button>`);
 
-  const _etLbl = strat.earnings_time === 'BMO' ? 'BM' : strat.earnings_time === 'AMC' ? 'AM' : strat.earnings_time || '';
-  const earningsHtml = strat.earnings_date
-    ? `<span style="margin-left:auto;color:var(--yellow);font-size:11px;cursor:pointer" onclick="event.stopPropagation();showEarningsHistory('${strat.underlying}','${strat.earnings_date}')">&#128227; Earnings: ${strat.earnings_date}${_etLbl ? ' <span style="background:#d2992244;padding:1px 5px;border-radius:3px;font-size:10px">' + _etLbl + '</span>' : ''}</span>`
-    : '';
+  const host = document.getElementById('legsDetail');
+  put('legsDetail', rulerHtml(strat, host.clientWidth || 900));
+  renderLegPop(strat);
+}
 
-  el.innerHTML = `
-    <span style="font-weight:700;font-size:14px;cursor:pointer;text-decoration:underline;text-decoration-color:#30363d;text-underline-offset:3px" onclick="openTvChart('${strat.underlying}')" title="Click for chart">${strat.underlying} ${strat.name}</span>
-    <span style="color:var(--text2);font-size:12px">Exp: ${strat.expiration} (${Math.round(strat.dte)}d)</span>
-    ${legsHtml}
-    <span class="gear-icon" onclick="openModal(${state.selectedIdx})" title="Position Details">&#9881;</span>
-    ${earningsHtml}
-  `;
+// ── Strike ruler ──
+// Left edges for tags that want to be centered on their strike (x) and must not overlap. Neighbors
+// that would are kept together as one group around the middle of their strikes.
+function placeTags(tags, lo, hi) {
+  const gap = 4, groups = [];
+  const fit = items => {
+    let w = -gap;
+    const offs = items.map(t => { const at = w + gap; w = at + t.w; return at; });
+    const want = items.reduce((sum, t, i) => sum + t.x - t.w / 2 - offs[i], 0) / items.length;
+    return { items, offs, w, left: Math.max(lo, Math.min(hi - w, want)) };
+  };
+  tags.slice().sort((a, b) => a.x - b.x).forEach(t => {
+    let g = fit([t]);
+    while (groups.length && groups[groups.length - 1].left + groups[groups.length - 1].w + gap > g.left) g = fit(groups.pop().items.concat(g.items));
+    groups.push(g);
+  });
+  groups.forEach(g => g.items.forEach((t, i) => { t.left = g.left + g.offs[i]; }));
+}
+
+// A line of prices with a tag for every leg at its strike: calls green, puts red, bought legs above
+// the line and sold ones below. W is the width of the box in pixels; the heights match .dt-ruler.
+function rulerHtml(strat, W) {
+  const S = strat.current_price;
+  const legs = strat.legs.map((l, i) => ({ l, i })).filter(o => o.l.strike > 0);
+  if (!legs.length) return '';
+  const ks = legs.map(o => o.l.strike);
+  let lo = Math.min(S, ...ks), hi = Math.max(S, ...ks);
+  const pad = Math.max((hi - lo) * 0.16, S * 0.05);
+  lo = Math.max(0, lo - pad); hi += pad;
+  const x0 = 50, x1 = W, X = p => x0 + (p - lo) / (hi - lo) * (x1 - x0), at = p => X(p).toFixed(1);
+
+  // a number at round prices, and small ticks that split each step into round parts
+  const step = niceStep(hi - lo, Math.max(3, (x1 - x0) / 95));
+  const first = Math.round(step / Math.pow(10, Math.floor(Math.log10(step) + 1e-9)));
+  const parts = first === 2 ? 4 : first === 5 ? 5 : 10;
+  let ticks = '', nums = '';
+  for (let k = Math.ceil(lo / step * parts); k * step / parts <= hi; k++) {
+    const p = k * step / parts, big = k % parts === 0;
+    ticks += `M${at(p)} 33v${big ? 6 : 3}M${at(p)} 65v-${big ? 6 : 3}`;
+    if (big && X(p) > x0 + 14 && X(p) < x1 - 18) nums += `<text x="${at(p)}" y="53">${p.toLocaleString('en-US', { minimumFractionDigits: step < 1 ? 2 : 0, maximumFractionDigits: 2 })}</text>`;
+  }
+
+  const manyExps = new Set(strat.legs.map(l => l.exp)).size > 1;   // a calendar: say which month a leg is
+  const wide = t => [...t].reduce((n, c) => n + (c > '\u2e80' ? 11 : 6.5), 0);
+  const tags = legs.map(({ l, i }) => {
+    const name = String(l.strike) + l.type;
+    const more = (Math.abs(l.qty) > 1 ? '×' + Math.abs(l.qty) : '') + (manyExps && l.exp ? (Math.abs(l.qty) > 1 ? ' ' : '') + fmtDay(l.exp) : '');
+    return { l, i, name, more, x: X(l.strike) + (l.type === 'P' ? -0.01 : 0), w: Math.round(name.length * 8.4 + 13 + (more ? wide(more) + 4 : 0)) };
+  });
+  const above = tags.filter(t => t.l.qty > 0), below = tags.filter(t => t.l.qty < 0);
+  let html = '', shapes = '';
+  [[above, 2, 24, 32], [below, 74, 74, 66]].forEach(([side, top, base, tip]) => {
+    placeTags(side, x0, x1);
+    side.forEach(t => {
+      const foot = Math.max(t.left + 9, Math.min(t.left + t.w - 9, t.x)), cls = t.l.type === 'C' ? 'call' : 'put';
+      shapes += `<path class="${cls}" d="M${(foot - 6).toFixed(1)} ${base}h12L${t.x.toFixed(1)} ${tip}z"/>`;
+      html += `<button class="ztag ${cls}" data-no-i18n data-leg="${t.i}" style="left:${t.left.toFixed(1)}px;top:${top}px;width:${t.w}px" aria-expanded="${state.legOpen === t.i}"
+        aria-label="${legTitle(strat, t.l)}" onclick="showLeg(${t.i})">${t.name}${t.more ? `<small>${t.more}</small>` : ''}</button>`;
+    });
+  });
+
+  // the stock: an arrow on both rows of ticks, and its name where no tag is in the way
+  const sx = X(S), half = strat.underlying.length * 4.5 + 4;
+  const free = side => side.every(t => t.left > sx + half || t.left + t.w < sx - half);
+  shapes += `<path class="spot" d="M${at(S)} 39l-4-7h8zM${at(S)} 59l-4 7h8z"/>`;
+  if (free(above)) shapes += `<path class="spot" d="M${at(S)} 32v-8"/><text x="${at(S)}" y="19">${strat.underlying}</text>`;
+  else if (free(below)) shapes += `<path class="spot" d="M${at(S)} 66v8"/><text x="${at(S)}" y="88">${strat.underlying}</text>`;
+  const side = (on, top, text) => on.length ? `<span class="side" style="top:${top}px">${text}</span>` : '';
+  return side(above, 2, zt('买入', 'Bought')) + side(below, 74, zt('卖出', 'Sold'))
+    + `<svg aria-hidden="true"><path class="tick" d="${ticks}"/>${nums}${shapes}</svg>` + html;
+}
+
+function legTitle(strat, l) {
+  const n = Math.abs(l.qty);
+  return (l.qty > 0 ? zt(`买入 ${n} 张 `, `Bought ${n} `) : zt(`卖出 ${n} 张 `, `Sold ${n} `)) + `${l.contract ? l.contract + ' ' : ''}${l.strike} ${l.type === 'C' ? 'Call' : 'Put'}, ${fmtDay(l.exp || strat.expiration)}`;
+}
+
+// What the market says about one leg. Volume and open interest come with the option chain, which is
+// read when a tag is opened and kept for a minute.
+const _legChains = {};
+function legChain(strat, l) { return _legChains[strat.underlying + ' ' + (l.exp || strat.expiration)]; }
+function legQuote(strat, l) {
+  const chain = l.contract ? null : legChain(strat, l);          // the chain lists ordinary contracts: a changed one is not in it
+  const row = chain && chain.strikes.find(r => Math.abs(r.strike - l.strike) < 0.001);
+  return (row && row[l.type === 'C' ? 'call' : 'put']) || {};
+}
+async function loadLegChain(strat, l) {
+  if (l.contract) return;
+  const exp = l.exp || strat.expiration, key = strat.underlying + ' ' + exp, had = _legChains[key];
+  if (had && (had.loading || Date.now() - had.at < 60000)) return;
+  _legChains[key] = { strikes: had ? had.strikes : [], loading: true };
+  let strikes = null;
+  try {
+    const d = await fetch('/api/checkup/chain/' + encodeURIComponent(strat.underlying) + '?expiration=' + exp).then(r => r.json());
+    strikes = d.strikes && d.strikes.length ? d.strikes : null;
+  } catch (e) {}
+  _legChains[key] = { strikes: strikes || (had ? had.strikes : []), at: strikes ? Date.now() : 0, failed: !strikes };
+  renderLegPop(RAW_DATA.strategies[state.selectedIdx]);
+}
+
+function showLeg(i) {
+  const strat = RAW_DATA.strategies[state.selectedIdx];
+  state.legOpen = i == null || i === state.legOpen ? null : i;
+  document.querySelectorAll('#legsDetail .ztag').forEach(t => t.setAttribute('aria-expanded', +t.dataset.leg === state.legOpen));
+  if (state.legOpen != null) loadLegChain(strat, strat.legs[state.legOpen]);
+  renderLegPop(strat);
+}
+document.addEventListener('pointerdown', e => {
+  if (state.legOpen != null && !e.target.closest('.leg-pop, .ztag')) showLeg(null);
+});
+
+function renderLegPop(strat) {
+  const box = document.getElementById('legPop'), l = state.legOpen == null ? null : strat.legs[state.legOpen];
+  const tag = l && document.querySelector(`#legsDetail .ztag[data-leg="${state.legOpen}"]`);
+  if (!tag) { box.style.display = 'none'; box._html = ''; return; }
+  const chain = !l.contract && legChain(strat, l) || {}, q = legQuote(strat, l);
+  const pnl = l.no_quote ? null : (l.current - l.entry) * l.qty * l.mult;      // mark to market without fees, as in the list and the broker's app
+  const iv = +l.iv > 0 ? +l.iv : q.iv > 0 ? q.iv : strat.iv;
+  const T = Math.max(0, (nyClose(l.exp || strat.expiration) - Date.now()) / (365 * 86400000));
+  const g = strat.current_price > 0 ? bsmGreeks(strat.current_price, l.strike, T, strat.risk_free_rate, iv, l.type) : null;
+  const greek = (k, d) => g ? g[k].toFixed(d).replace(/^-(?=[0.]+$)/, '') : '-';      // no "-0.000"
+  const none = chain.loading ? '…' : '-';
+  const price = v => v > 0 ? fmtUsd(v, 2) : none, count = v => v == null ? none : v.toLocaleString('en-US');
+  const own = k => `<span>${k}</span>`, big = (v, cls) => `<b class="${cls || ''}">${v}</b>`;
+  const stat = (k, v) => `<span>${k}</span><b>${v}</b>`;
+  const html = `<div class="h"><span>${legTitle(strat, l)}</span><button class="zb icon quiet" onclick="showLeg(null)" title="${zt('关闭', 'Close')}"><i class="zi s zi-close"></i></button></div>
+    <div class="own">${own(zt('开仓价', 'Entry'))}${own(zt('现价', 'Now') + estimateHtml([l]))}${own(zt('盈亏', 'P/L'))}
+      ${big(fmtUsd(l.entry, 2))}${big(l.no_quote ? '-' : fmtUsd(l.current, 2))}${big(fmtUsd(pnl, 0, true), gainCls(pnl))}</div>
+    <div class="q">${stat('Bid', price(l.bid || q.bid))}${stat('Ask', price(l.ask || q.ask))}
+      ${stat(zt('今天成交', 'Volume'), count(q.vol))}${stat(zt('未平仓量', 'Open int.'), count(q.oi))}
+      ${stat('IV', fmtPct(iv * 100, 1))}${stat('Delta', greek('delta', 3))}
+      ${stat('Theta', greek('theta', 3))}${stat('Gamma', greek('gamma', 4))}
+      ${stat('Vega', greek('vega', 3))}${stat('Rho', greek('rho', 3))}</div>
+    <div class="note">${chain.loading && !chain.strikes.length ? zt('正在读报价，第一次要等十秒左右。', 'Reading the quotes. The first time takes about ten seconds.')
+      : (l.estimated && !l.no_quote ? zt('这张期权没有免费报价，现价是估算的。', 'Nobody quotes this option for free; its price is an estimate. ') : '') + (chain.failed ? zt('成交量和未平仓量没查到。', 'Volume and open interest could not be read. ') : '') + zt(`希腊值按 1 股算（1 张 = ${l.mult} 股）`, `Greeks per share (1 contract = ${l.mult} shares)`)}</div>`;
+  if (box._html !== html) { box._html = html; box.innerHTML = html; }
+  const room = document.getElementById('legsDetail').clientWidth - 262;
+  box.style.left = Math.max(0, Math.min(room, tag.offsetLeft + tag.offsetWidth / 2 - 131)) + 'px';
+  box.style.top = tag.offsetTop + tag.offsetHeight + 4 + 'px';
+  box.style.display = 'block';
 }
 
 function renderSummary(strat, analysis) {
   const S = strat.current_price;
-  const be = analysis.breakevens;
-  const beStr = be.length > 0
-    ? be.map(b => `$${b.toFixed(2)}`).join(' / ')
-    : 'N/A';
-  const bePctStr = be.length > 0
-    ? be.map(b => {
-        const pct = ((b - S) / S * 100);
-        return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
-      }).join(' / ')
-    : '';
-
-  const isDebit = analysis.netDebit > 0;
-  const debitLabel = isDebit ? 'NET DEBIT' : 'NET CREDIT';
-  const debitVal = Math.abs(analysis.netDebit);
-
-  // Determine breakeven direction: check if P/L is positive ABOVE the breakeven
-  let beDirection = '';
-  if (be.length > 0) {
-    let pnlAbove = 0;
-    const testPrice = be[0] * 1.05;
-    strat.legs.forEach(l => {
-      const expVal = l.type === 'C' ? Math.max(0, testPrice - l.strike) : Math.max(0, l.strike - testPrice);
-      pnlAbove += (expVal - l.entry) * l.qty * l.mult;
-    });
-    beDirection = pnlAbove > 0 ? 'Above' : 'Below';
-  }
-
-  document.getElementById('summaryBar').innerHTML = `
-    <div class="summary-item">
-      <div class="summary-label">${debitLabel}</div>
-      <div class="summary-value">${isDebit ? '&#x1F4B0;' : '&#x1F4B5;'} $${debitVal.toFixed(2)}</div>
-    </div>
-    <div class="summary-item">
-      <div class="summary-label">MAX LOSS</div>
-      <div class="summary-value" style="color:var(--red)">&#8600; ${analysis.maxLoss <= -1e9 ? '∞' : '$' + Math.abs(analysis.maxLoss).toFixed(2)}</div>
-    </div>
-    <div class="summary-item">
-      <div class="summary-label">MAX PROFIT</div>
-      <div class="summary-value" style="color:var(--green)">&#8599; ${analysis.maxProfit >= 1e9 ? '∞' : '$' + analysis.maxProfit.toFixed(2)}</div>
-    </div>
-    <div class="summary-item">
-      <div class="summary-label">CHANCE OF PROFIT</div>
-      <div class="summary-value">&#127922; ${Math.round(analysis.cop)}%</div>
-    </div>
-    <div class="summary-item">
-      <div class="summary-label">BREAKEVEN</div>
-      <div class="summary-value">&#8594; ${beDirection} ${beStr}</div>
-      <div class="summary-sub">(${bePctStr})</div>
-    </div>
-    <div class="summary-item">
-      <div class="summary-label">UNREALIZED P/L</div>
-      <div class="summary-value" style="color:${analysis.unrealizedPnl >= 0 ? 'var(--green)' : 'var(--red)'}">
-        ${analysis.unrealizedPnl >= 0 ? '&#128200;' : '&#128201;'} ${analysis.unrealizedPnl >= 0 ? '+' : ''}$${analysis.unrealizedPnl.toFixed(2)}
-        (${analysis.unrealizedPct >= 0 ? '+' : ''}${analysis.unrealizedPct.toFixed(1)}%)
-      </div>
-      <div class="summary-sub">entry vs mid</div>
-    </div>
-  `;
+  const regions = profitRegions(strat, analysis.iv);
+  const edges = regionEdges(regions);
+  const debit = analysis.netDebit > 0;
+  const nlv = liveNLV();
+  const ofNlv = v => nlv > 0 && Math.abs(v) < 1e9 ? zt('净值的 ' + fmtPct(Math.abs(v) / nlv * 100, 1), fmtPct(Math.abs(v) / nlv * 100, 1) + ' of NLV') : '';
+  const prog = _dashProg({ pnl: analysis.unrealizedPnl, maxProfit: analysis.maxProfit, maxLoss: analysis.maxLoss });
+  const fig = (label, value, sub, cls) => `<div class="summary-item${cls || ''}">
+      <div class="summary-label">${label}</div>
+      <div class="summary-value">${value}</div>
+      <div class="summary-sub">${sub}</div></div>`;
+  const html = fig(debit ? zt('净付出', 'Net debit') : zt('净收入', 'Net credit'), fmtUsd(Math.abs(analysis.netDebit), 2),
+      debit ? zt('开仓时付的钱', 'paid to open') : zt('开仓时收的钱', 'received to open'), ' usd')
+    + fig(zt('最大亏损', 'Max loss'), fmtUsd(analysis.maxLoss, 2),
+      analysis.maxLoss <= -1e9 ? zt('没有下限', 'no limit') : ofNlv(analysis.maxLoss), ' usd')
+    + fig(zt('最大盈利', 'Max profit'), fmtUsd(analysis.maxProfit, 2),
+      analysis.maxProfit >= 1e9 ? zt('没有上限', 'no limit') : prog.avail && analysis.unrealizedPnl >= 0 ? zt('已赚到 ' + fmtPct(prog.pct), fmtPct(prog.pct) + ' of it made') : ofNlv(analysis.maxProfit), ' usd')
+    + fig(zt('盈利概率', 'Chance of profit'), fmtPct(analysis.cop), zt('按期权价格推算，持有到期', 'from option prices, held to expiry'))
+    + fig(zt('盈亏平衡', 'Breakeven'), breakevenText(regions),
+      edges.length ? zt('离现价 ', 'from now ') + edges.map(b => fmtPct((b - S) / S * 100, 1, true)).join(' / ') : '');
+  const put = (id, html) => { const el = document.getElementById(id); if (el._html !== html) { el._html = html; el.innerHTML = html; } };
+  put('summaryBar', html);
+  const up = gainCls(analysis.unrealizedPnl);
+  put('detailPnl', `<span class="k">${zt('浮动盈亏', 'Open P/L')}</span><b class="${up}">${fmtUsd(analysis.unrealizedPnl, 2, true)}</b><span class="${up}">${fmtPct(analysis.unrealizedPct, 1, true)}</span>${analysis.unrealizedPnl == null ? '' : estimateHtml(strat.legs)}
+    <span class="day"><span class="k">${zt('今天', 'Today')}</span><b class="${gainCls(analysis.todayPnl)}">${fmtUsd(analysis.todayPnl, 0, true)}</b></span>`);
 }
 
 function renderGreeks(analysis) {
   const g = analysis.greeks;
-  document.getElementById('greeksBar').innerHTML = `
-    <div class="greek-item"><span class="greek-symbol">&Delta;</span> <span class="greek-value">${g.delta.toFixed(1)}</span></div>
-    <div class="greek-item"><span class="greek-symbol">&Gamma;</span> <span class="greek-value">${g.gamma.toFixed(3)}</span></div>
-    <div class="greek-item"><span class="greek-symbol">&Theta;</span> <span class="greek-value" style="color:${g.theta < 0 ? 'var(--red)' : 'var(--green)'}">${g.theta.toFixed(3)}</span></div>
-    <div class="greek-item"><span class="greek-symbol">&nu;</span> <span class="greek-value">${g.vega.toFixed(2)}</span></div>
-    <div class="greek-item"><span class="greek-symbol">&rho;</span> <span class="greek-value">${g.rho.toFixed(2)}</span></div>
-    <div style="margin-left:auto;color:var(--text2);font-size:12px">
-      Stock: $${RAW_DATA.strategies[state.selectedIdx].current_price.toFixed(2)} | IV: ${(analysis.iv*100).toFixed(0)}% | DTE: ${Math.round(analysis.dte)}
-    </div>
-  `;
+  const plain = (v, d) => v == null ? '-' : (+v.toFixed(d) || 0).toFixed(d);   // no "-0.00"
+  const one = (name, value, tip, cls) => `<div class="greek" title="${tip}"><span>${name}</span><b class="${cls || ''}">${value}</b></div>`;
+  const html = one('Delta', plain(g.delta, 1), zt('正股涨 $1，这个仓位大约变动这么多美元', 'Dollars this position moves when the stock rises $1'))
+    + one('Gamma', plain(g.gamma, 2), zt('正股涨 $1，Delta 变动这么多', 'How much Delta moves when the stock rises $1'))
+    + one('Theta', fmtUsd(g.theta, 2, true), zt('什么都不动，过一天赚或亏这么多', 'Made or lost per day if nothing else moves'), gainCls(g.theta))
+    + one('Vega', fmtUsd(g.vega, 2, true), zt('隐含波动率升 1 个点，赚或亏这么多', 'Made or lost when implied volatility rises one point'))
+    + one('Rho', fmtUsd(g.rho, 2, true), zt('利率升 1 个点，赚或亏这么多', 'Made or lost when the interest rate rises one point'));
+  const el = document.getElementById('greeksBar');
+  if (el._html !== html) { el._html = html; el.innerHTML = html; }
 }
 
 // ── Ticker News (below Greeks) ──
@@ -5939,7 +6154,7 @@ async function fetchTickerNews(ticker) {
   box.innerHTML = '<div style="color:var(--text2);font-size:12px;padding:4px">Loading news...</div>';
   try {
     const r = await fetch('/api/finviz/' + ticker);
-    const d = await r.json();
+    const d = zeusSafe(await r.json());
     const news = d.news || [];
     _newsCache[ticker] = news;
     renderTickerNews(ticker, news);
@@ -6031,7 +6246,8 @@ let _alertCfg = { enabled: true, sound: false, exit: Object.assign({}, EXIT_DEFA
 function loadAlertConfig() {
   try {
     const raw = localStorage.getItem('alert_config');
-    if (raw) _alertCfg = JSON.parse(raw);
+    const saved = raw && JSON.parse(raw);
+    if (saved && typeof saved === 'object') _alertCfg = saved;
   } catch(e) {}
   // Migrate configs saved before the Exit rule existed.
   if (!_alertCfg.exit) _alertCfg.exit = Object.assign({}, EXIT_DEFAULTS);
@@ -6044,6 +6260,16 @@ function loadAlertConfig() {
   if (_alertCfg.sound == null) _alertCfg.sound = false;         // 声音(独立于总开关)
   if (!_alertCfg.creditSpread) _alertCfg.creditSpread = { enabled: true };
 }
+// The percent in one of the panel's number fields: a whole number within the field's own limits. What the
+// field cannot hold (empty, 0, 500) is corrected in the field too, so the panel shows what is in force.
+function alertPct(id, dflt) {
+  const el = document.getElementById(id);
+  if (!el) return dflt;
+  const v = parseFloat(el.value);
+  const ok = isNaN(v) ? dflt : Math.round(Math.min(+el.max || 100, Math.max(+el.min || 1, v)));
+  el.value = ok;
+  return ok;
+}
 function saveAlertConfig() {
   _alertCfg.enabled = document.getElementById('alertEnabled')?.checked ?? true;
   _alertCfg.sound = document.getElementById('alertSound')?.checked || false;
@@ -6054,8 +6280,8 @@ function saveAlertConfig() {
     const _freq = document.querySelector('input[name=alertExitFreq]:checked')?.value || 'daily';
     _alertCfg.exit = {
       enabled: _exEn.checked,
-      bullPct: parseInt(document.getElementById('alertExitBullPct')?.value || EXIT_DEFAULTS.bullPct),
-      chopPct: parseInt(document.getElementById('alertExitChopPct')?.value || EXIT_DEFAULTS.chopPct),
+      bullPct: alertPct('alertExitBullPct', EXIT_DEFAULTS.bullPct),
+      chopPct: alertPct('alertExitChopPct', EXIT_DEFAULTS.chopPct),
       neutralPct: (_alertCfg.exit && _alertCfg.exit.neutralPct) || EXIT_DEFAULTS.neutralPct,
       freq: _freq,
     };
@@ -6070,8 +6296,19 @@ function saveAlertConfig() {
       body: JSON.stringify({ enabled: _alertCfg.enabled, sound: _alertCfg.sound,
                              exit: _alertCfg.exit, creditSpread: _alertCfg.creditSpread,
                              muted: _alertCfg.muted || false }),
-    }).catch(() => {});
+    }).then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then(d => { if (!d.ok) throw new Error(d.error || ''); })
+      .catch(() => posToast('warn', zt('告警设置没有存到后台', 'The alert settings did not reach the server'),
+        zt('这个页面会照新设置提醒，但推送还按旧的。等连上以后再改一次。', 'This page follows the new settings, pushes still follow the old ones. Change it again once the server answers.')));
   } catch (e) {}
+  renderOpenPosView();              // the exit dots and the filter follow the new line at once
+}
+// The server's copy is the one that pushes, and the one another browser or the phone saved last.
+function adoptAlertConfig(cfg) {
+  _alertCfg.muted = cfg.muted || false;
+  if (!cfg.exit || !cfg.exit.freq) return;      // never saved from a page: the server's defaults
+  ['enabled', 'sound', 'exit', 'creditSpread'].forEach(k => { if (cfg[k] != null) _alertCfg[k] = cfg[k]; });
+  localStorage.setItem('alert_config', JSON.stringify(_alertCfg));
 }
 
 function toggleMute() {
@@ -6090,12 +6327,12 @@ function _syncMuteBtn() {
   const b = document.getElementById('muteBtn');
   if (!b) return;
   const m = _alertCfg.muted;
-  b.innerHTML = m ? '&#128277;' : '&#128276;';
+  b.innerHTML = '<i class="zi zi-bell' + (m ? '-off' : '') + '"></i>';
   b.title = m ? '通知已静音 — 点击恢复' : '静音所有通知(止盈/异动/风险/AI持仓)';
-  b.style.color = m ? '#f85149' : '';
+  b.classList.toggle('active', !!m);
 }
 fetch('/api/alert-config').then(r => r.json()).then(cfg => {
-  _alertCfg.muted = cfg.muted || false;
+  adoptAlertConfig(cfg);
   _syncMuteBtn();
 }).catch(() => {});
 
@@ -6115,8 +6352,7 @@ function _syncAiPauseBtn() {
   if (!b) return;
   b.title = _aiPaused ? 'AI 定时已暂停 — 点击恢复' : '暂停定时 AI(选股/叙事)';
   b.textContent = 'AI';
-  b.style.color = _aiPaused ? '#f85149' : '#8b949e';
-  b.style.borderColor = _aiPaused ? '#f85149' : '';
+  b.classList.toggle('active', _aiPaused);
 }
 fetch('/api/ai-pause').then(r => r.json()).then(d => {
   _aiPaused = d.paused;
@@ -6198,7 +6434,7 @@ setInterval(ckLoadRegime, 30 * 60 * 1000);   // regime 半小时刷新一次
 // 每天一次 / 每次1分钟限流。以前 checkAlerts 是孤儿(没人调)→ 开着 PWA 永远不弹,这里接上。
 function _alertPoll() {
   try {
-    if (!_alertCfg || !_alertCfg.enabled || _alertCfg.muted) return;
+    if (!alertsMayShow()) return;
     fetch('/api/data').then(r => r.json())
       .then(d => { if (d && d.strategies) checkAlerts(d.strategies); }).catch(() => {});
   } catch (e) {}
@@ -6211,6 +6447,9 @@ setTimeout(loadMissingGtc, 5000);   // 首次:等 sidebar render 完再挂徽章
 setTimeout(loadMacroAlerts, 6000);  // 宏观事件 vs 持仓到期交叉告警
 setInterval(loadMacroAlerts, 300000); // 5 分钟刷一次(事件表很少变)
 function ckExitVerdict(unrealizedPnl, maxProfit, dte, pnlPct) {
+  if (unrealizedPnl == null)
+    return {code:'hold', emoji:'', label:'没有报价', label_en:'No price', sev:'warn',
+      reason: zt('有一条腿没有报价，盈亏和止盈都算不出来', 'one leg has no price, so its P/L and exit level are not known')};
   const prog = (maxProfit != null && maxProfit > 0 && maxProfit < 1e9) ? (unrealizedPnl / maxProfit) : null;
   const b = _ckBand(); const rg = b.label, zone = b.zone;
   const rgEn = b.label_en, RgEn = rgEn.charAt(0).toUpperCase() + rgEn.slice(1);
@@ -6249,32 +6488,24 @@ function openCheckup() {
   if (o) o.style.display = 'block';
   switchCheckupTab('pre');
   ckLoadRegime();  // refresh bull/chop band so 止盈区 is current
-  fetch('/api/checkup/profile').then(x => x.json()).then(renderCommonMistakes).catch(() => {});
+  fetch('/api/checkup/profile').then(x => x.json()).then(p => renderCommonMistakes(zeusSafe(p))).catch(() => {});
   loadMissingGtc();  // ⚠ 未挂止盈 GTC —— 打开体检时立即刷一次,banner 拿最新
   setTimeout(() => { const t = document.getElementById('ckTickers'); if (t) t.focus(); }, 50);
 }
 // 你的高频错误 bullet 列表(开单前一打开就照镜子)
+// 你的高频错误(开单前看一眼)
 function renderCommonMistakes(prof) {
   const el = document.getElementById('ckCommon'); if (!el) return;
   const cm = (prof && prof.common_mistakes) || [];
   if (!cm.length) { el.innerHTML = ''; return; }
   const hl = (prof && prof.headline) || {};
-  const money = (v) => '$' + Math.abs(Math.round(v)).toLocaleString();
-  let h = `<div style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:11px 13px">
-    <div style="color:#f85149;font-weight:700;font-size:13px;margin-bottom:7px">📋 你的高频错误(按累计亏损 — 开单前先照照镜子)</div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 18px">`;
-  h += cm.map(m => {
-    const pnl = m.net_pnl || 0; const wr = m.win_rate != null ? (m.win_rate * 100).toFixed(0) + '%' : '-';
-    return `<div style="font-size:11px;color:#c9d1d9">• <b>${m.label}</b> <span style="color:#8b949e">${m.n}单 · </span><span style="color:${pnl < 0 ? '#f85149' : '#3fb950'}">${pnl < 0 ? '亏' : '赚'}${money(pnl)}</span> <span style="color:#8b949e">· 胜率${wr}</span></div>`;
-  }).join('');
-  h += `</div>`;
-  const hb = [];
-  if (hl.no_logic) hb.push(`无自主逻辑 ${hl.no_logic.n}单亏${money(hl.no_logic.net_pnl)}`);
-  if (hl.short_hold) hb.push(`持有≤5天 ${hl.short_hold.n}单亏${money(hl.short_hold.net_pnl)}`);
-  if (hl.emotion) hb.push(`情绪化 ${hl.emotion.n}单亏${money(hl.emotion.net_pnl)}`);
-  if (hb.length) h += `<div style="margin-top:8px;padding-top:7px;border-top:1px solid #21262d;color:#ff9f0a;font-size:11px">⚠ 最大的洞:${hb.join('  ·  ')}</div>`;
-  h += `</div>`;
-  el.innerHTML = h;
+  const usd = v => `<b class="${gainCls(v)}">${fmtUsd(v, 0, true)}</b>`;
+  const holes = [[hl.no_logic, zt('没有自己的理由', 'no reason of your own')], [hl.short_hold, zt('拿了不到 5 天', 'held 5 days or less')], [hl.emotion, zt('情绪化', 'emotional')]]
+    .filter(x => x[0]).map(x => `${x[1]} ${zt(x[0].n + ' 单 ', x[0].n + ' trades ')}${usd(x[0].net_pnl)}`);
+  el.innerHTML = `<div class="pm-t">${zt('你常犯的错', 'Your most common mistakes')}<span>${zt('按累计盈亏排', 'by total P/L')}</span></div>
+    <table class="pm-table"><thead><tr><th>${zt('错误', 'Mistake')}</th><th>${zt('单数', 'Trades')}</th><th>${zt('胜率', 'Win rate')}</th><th>${zt('盈亏', 'P/L')}</th></tr></thead><tbody>${cm.map(m =>
+      `<tr><td>${m.label}</td><td>${m.n}</td><td>${m.win_rate != null ? fmtPct(m.win_rate * 100) : '-'}</td><td>${usd(m.net_pnl || 0)}</td></tr>`).join('')}</tbody></table>
+    ${holes.length ? `<p class="pm-p">${zt('亏得最多的习惯：', 'The costliest habits: ')}${holes.join(zt('，', ', '))}</p>` : ''}`;
 }
 function closeCheckup() {
   const o = document.getElementById('checkupOverlay');
@@ -6286,10 +6517,23 @@ function openRiskRadar() {
   // 首次打开时 re-parent 到 body → 任何 tab 都能弹(position:fixed z-index:401)。
   if (o && o.parentElement !== document.body) document.body.appendChild(o);
   appNavInto();
-  if (o) o.style.display = 'block';
+  if (o) {
+    const nav = document.getElementById('topNav');   // it stays on top of every pop-up, so the radar starts below it
+    o.style.top = nav ? Math.max(0, nav.getBoundingClientRect().bottom) + 'px' : '';
+    o.style.display = 'block';
+  }
   setRRTab('radar');
   renderRiskRadar();
 }
+// The radar opens over other pages. While it is open [ and ] belong to its own panel, not to the one behind it.
+document.addEventListener('keydown', e => {
+  const o = document.getElementById('riskRadarOverlay'), t = e.target;
+  if ((e.key !== '[' && e.key !== ']') || e.ctrlKey || e.metaKey || e.altKey || !o || o.style.display !== 'block') return;
+  if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+  e.preventDefault();
+  const side = window.zeusSide && zeusSide.get('events-radar'), shown = document.getElementById('rrPaneRadar').style.display !== 'none';
+  if (side && side.active && shown && side.side === (e.key === '[' ? 'left' : 'right')) zeusSide.toggle('events-radar');
+}, true);
 function closeRiskRadar() {
   const o = document.getElementById('riskRadarOverlay');
   if (o) o.style.display = 'none';
@@ -6298,204 +6542,208 @@ function setRRTab(t) {
   const pr = document.getElementById('rrPaneRadar'), pp = document.getElementById('rrPanePlaybook');
   if (pr) pr.style.display = (t === 'radar') ? '' : 'none';
   if (pp) pp.style.display = (t === 'playbook') ? '' : 'none';
-  const on = 'background:#1f6feb;color:#fff;border:1px solid #1f6feb;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer;font-weight:600';
-  const off = 'background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer;font-weight:600';
   const br = document.getElementById('rrTabRadar'), bp = document.getElementById('rrTabPlaybook');
-  if (br) br.style.cssText = (t === 'radar') ? on : off;
-  if (bp) bp.style.cssText = (t === 'playbook') ? on : off;
+  if (br) br.classList.toggle('on', t === 'radar');
+  if (bp) bp.classList.toggle('on', t === 'playbook');
   if (t === 'playbook') renderWiimCauses();
 }
+function _rrMsg(text, err) { return `<div class="rr-msg${err ? ' err' : ''}">${text}</div>`; }
+// The radar's answer, or an error that says what went wrong: a failure may come as {error} or as a page.
+async function _rrGet() {
+  const r = await fetch('/api/checkup/risk-radar');
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || d.error) throw new Error((d && d.error) || 'HTTP ' + r.status);
+  return d;
+}
+function _rrRetry(fn) { return ` <button class="zb" onclick="${fn}()"><i class="zi zi-refresh"></i>${zt('再试一次', 'Try again')}</button>`; }
 async function renderWiimCauses() {
   const el = document.getElementById('rrPanePlaybook'); if (!el) return;
   let ref = window._rrCauses;
   if (!ref || !ref.causes) {
-    el.innerHTML = '<div style="padding:30px;text-align:center;color:#8b949e">加载异动原因…</div>';
-    try { const r = await fetch('/api/checkup/risk-radar'); const d = await r.json();
-          ref = window._rrCauses = (d && d.wiim_causes) || {}; }
-    catch (e) { el.innerHTML = `<div style="padding:20px;color:#f85149">加载失败: ${e}</div>`; return; }
+    el.innerHTML = _rrMsg(zt('正在取异动原因…', 'Loading the causes of moves…'));
+    try { ref = window._rrCauses = (await _rrGet()).wiim_causes || {}; }
+    catch (e) { el.innerHTML = _rrMsg(zt(`没取到：${e.message}。`, `Could not load: ${e.message}.`) + _rrRetry('renderWiimCauses'), true); return; }
   }
-  if (!ref || !ref.causes) { el.innerHTML = '<div style="padding:20px;color:#8b949e">暂无数据</div>'; return; }
+  if (!ref || !ref.causes) {
+    el.innerHTML = _rrMsg(zt('这份统计要用 Benzinga 的「异动原因」文章，这台电脑上还没有。', 'These statistics come from Benzinga’s “Why it’s moving” stories, and this computer has none yet.'));
+    return;
+  }
   const m = ref.meta || {};
   const pct = x => (x == null ? '—' : Math.round(x * 100) + '%');
-  const card = (title, body, sub) => `<div style="background:#161b22;border:1px solid #30363d;border-radius:10px;padding:12px 14px;margin-bottom:12px">
-     <div style="font-size:13px;font-weight:700;color:#e6edf3;margin-bottom:${sub ? 2 : 8}px">${title}</div>
-     ${sub ? `<div style="font-size:11px;color:#6e7681;margin-bottom:8px">${sub}</div>` : ''}${body}</div>`;
-  const rules = (ref.key_rules || []).map(r => `<div style="padding:6px 0;border-top:1px solid #21262d;font-size:12px;color:#c9d1d9;line-height:1.6">${r}</div>`).join('');
+  const sec = (title, body, sub) => `<div class="rr-sec"><h3>${title}</h3>${sub ? `<div class="rr-note" style="margin-bottom:6px">${sub}</div>` : ''}${body}</div>`;
+  const rules = (ref.key_rules || []).map(r => `<div class="rr-line">${r}</div>`).join('');
   const row = c => {
     const us = (c.up_share == null) ? 0.5 : c.up_share;
-    const upcol = us >= 0.65 ? '#3fb950' : (us <= 0.35 ? '#f85149' : '#8b949e');
-    const bar = `<div style="display:flex;height:8px;width:84px;border-radius:3px;overflow:hidden;background:#21262d"><div style="width:${Math.round(us*100)}%;background:#3fb950"></div><div style="flex:1;background:#f85149"></div></div>`;
-    return `<tr style="border-top:1px solid #21262d">
-       <td style="padding:4px 6px;color:#e6edf3">${c.cause}${c.nonfund ? ' <span style="color:#ff9f0a;font-size:10px">⚠噪音</span>' : ''}</td>
-       <td style="padding:4px 6px;text-align:right;color:#e6edf3">${pct(c.share)}</td>
-       <td style="padding:4px 6px;text-align:right;color:#6e7681">${(c.n||0).toLocaleString()}</td>
-       <td style="padding:4px 6px"><div style="display:flex;align-items:center;gap:6px;justify-content:flex-end">${bar}<span style="color:${upcol};min-width:32px;text-align:right">${pct(c.up_share)}↑</span></div></td></tr>`;
+    const cls = us >= 0.65 ? 'zpos' : (us <= 0.35 ? 'zneg' : 'rr-dim');
+    return `<tr><td>${c.cause}${c.nonfund ? ' <span class="rr-warn" style="font-size:11px">噪音</span>' : ''}</td>
+       <td class="num">${pct(c.share)}</td><td class="num rr-dim">${(c.n||0).toLocaleString()}</td>
+       <td class="num"><span class="rr-split"><i style="width:${Math.round(us*100)}%"></i></span><span class="${cls}">${pct(c.up_share)}↑</span></td></tr>`;
   };
-  const tbl = `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
-     <thead><tr style="color:#6e7681;font-size:11px"><th style="text-align:left;padding:2px 6px">异动原因</th><th style="text-align:right;padding:2px 6px">占比</th><th style="text-align:right;padding:2px 6px">条数</th><th style="text-align:right;padding:2px 6px">涨↑/跌↓</th></tr></thead>
+  const tbl = `<div style="overflow-x:auto"><table class="rr-t">
+     <thead><tr><th>异动原因</th><th class="num">占比</th><th class="num">条数</th><th class="num">涨↑/跌↓</th></tr></thead>
      <tbody>${(ref.causes || []).map(row).join('')}</tbody></table></div>`;
-  const bl = (ref.bullish || []).map(r => `<div style="display:flex;gap:8px;padding:3px 0;border-top:1px solid #21262d;font-size:12px"><span style="flex:1;color:#e6edf3">${r.cause}</span><span style="color:#3fb950">${pct(r.up_share)}↑</span></div>`).join('');
-  const br = (ref.bearish || []).map(r => `<div style="display:flex;gap:8px;padding:3px 0;border-top:1px solid #21262d;font-size:12px"><span style="flex:1;color:#e6edf3">${r.cause}</span><span style="color:#f85149">${pct(r.down_share)}↓</span></div>`).join('');
-  const dirBody = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
-     <div><div style="font-size:11px;color:#3fb950;margin-bottom:2px">📈 看到≈偏多</div>${bl}</div>
-     <div><div style="font-size:11px;color:#f85149;margin-bottom:2px">📉 看到≈偏空</div>${br}</div></div>`;
+  const side = (rows, k, cls, arrow) => `<table class="rr-t">${(rows || []).map(r => `<tr><td>${r.cause}</td><td class="num ${cls}">${pct(r[k])}${arrow}</td></tr>`).join('')}</table>`;
+  const dirBody = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:24px">
+     <div><div class="rr-dim">${zt('看到多半偏多', 'Usually bullish')}</div>${side(ref.bullish, 'up_share', 'zpos', '↑')}</div>
+     <div><div class="rr-dim">${zt('看到多半偏空', 'Usually bearish')}</div>${side(ref.bearish, 'down_share', 'zneg', '↓')}</div></div>`;
   el.innerHTML =
-    `<div style="font-size:11px;color:#6e7681;margin-bottom:10px">${zt(`来源: ${m.source || 'WIIM'} · 共 ${(m.total||0).toLocaleString()} 条 · 方向(按文章措辞): <span style="color:#3fb950">涨 ${pct(m.up_share)}</span> / <span style="color:#f85149">跌 ${pct(1-(m.up_share||0))}</span> · 约 ${pct(m.nonfund_share)} 无公司催化`,
-      `Source: ${m.source || 'WIIM'} · ${(m.total||0).toLocaleString()} stories · direction (by the article's wording): <span style="color:#3fb950">up ${pct(m.up_share)}</span> / <span style="color:#f85149">down ${pct(1-(m.up_share||0))}</span> · about ${pct(m.nonfund_share)} with no company catalyst`)}</div>`
-    + card('📌 核心规律', rules)
-    + card('🎯 催化剂方向性 — 看到这类新闻偏多还是偏空', dirBody, '涨占比 = 该原因的 WIIM 里文章说 trading higher 的比例(样本≥200)')
-    + card('📊 全部异动原因分布', tbl, '占比 = 该原因占全部 WIIM 的比例; 条形 = 涨(绿)/跌(红)拆分');
+    `<div class="rr-sec rr-dim" style="font-size:12px">${zt(`来源: ${m.source || 'WIIM'}，共 ${(m.total||0).toLocaleString()} 条。方向按文章措辞: <span class="zpos">涨 ${pct(m.up_share)}</span>，<span class="zneg">跌 ${pct(1-(m.up_share||0))}</span>。约 ${pct(m.nonfund_share)} 没有公司消息。`,
+      `Source: ${m.source || 'WIIM'}, ${(m.total||0).toLocaleString()} stories. Direction by the article's wording: <span class="zpos">up ${pct(m.up_share)}</span>, <span class="zneg">down ${pct(1-(m.up_share||0))}</span>. About ${pct(m.nonfund_share)} have no company news.`)}</div>`
+    + sec('核心规律', rules)
+    + sec('催化剂方向性 — 看到这类新闻偏多还是偏空', dirBody, '涨占比 = 该原因的 WIIM 里文章说 trading higher 的比例(样本≥200)')
+    + sec('全部异动原因分布', tbl, '占比 = 该原因占全部 WIIM 的比例; 条形 = 涨(绿)/跌(红)拆分');
   el.dataset.rendered = '1';
 }
 
 function switchCheckupTab(t) {
   _ckState.tab = t;
-  document.getElementById('ckPre').style.display = (t === 'pre') ? '' : 'none';
-  document.getElementById('ckPos').style.display = (t === 'pos') ? '' : 'none';
-  const on = 'background:#1f6feb;color:#fff;border:1px solid #1f6feb;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer';
-  const off = 'background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer';
-  document.getElementById('ckTabPre').style.cssText = (t === 'pre') ? on : off;
-  document.getElementById('ckTabPos').style.cssText = (t === 'pos') ? on : off;
+  [['pre', 'ckPre', 'ckTabPre'], ['pos', 'ckPos', 'ckTabPos']].forEach(([k, pane, tab]) => {
+    document.getElementById(pane).style.display = t === k ? '' : 'none';
+    document.getElementById(tab).classList.toggle('on', t === k);
+  });
   if (t === 'pos') renderExitAdvisor();
 }
+let _rrTurn = 0;          // opened twice, the first answer may come last
 async function renderRiskRadar() {
   const el = document.getElementById('rrResult'); if (!el) return;
-  el.innerHTML = '<div style="padding:30px;text-align:center;color:#8b949e">加载风险雷达…</div>';
-  let d;
-  try { const r = await fetch('/api/checkup/risk-radar'); d = await r.json(); }
-  catch (e) { el.innerHTML = `<div style="padding:20px;color:#f85149">加载失败: ${e}</div>`; return; }
-  if (!d || d.error) { el.innerHTML = `<div style="padding:20px;color:#f85149">${(d && d.error) || '无数据'}</div>`; return; }
-  const sevC = {red:'#f85149', warn:'#ff9f0a', info:'#58a6ff'};
-  const dot = s => `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${sevC[s]||'#8b949e'};flex:none"></span>`;
-  const g = d.gauge || {};
-  const score = g.score || 0;
-  const col = score >= 60 ? '#f85149' : score >= 30 ? '#ff9f0a' : '#3fb950';
-  const lvl = g.level === 'high' ? '高危' : g.level === 'elevated' ? '偏高' : '平静';
+  const turn = ++_rrTurn;
+  el.innerHTML = _rrMsg(zt('正在算今天的风险…', 'Working out today’s risk…'));
+  let d, err;
+  try { d = await _rrGet(); } catch (e) { err = e.message; }
+  if (turn !== _rrTurn) return;
+  if (!d) {
+    el.innerHTML = _rrMsg(zt(`没算出来：${err}。`, `No result: ${err}.`) + _rrRetry('renderRiskRadar'), true);
+    return;
+  }
+  // 60 and up is high, 30 and up elevated: the same limits as gate 4 of the pre-trade checkup
+  const cls = sc => sc >= 60 ? 'rr-high' : sc >= 30 ? 'rr-warn' : '';
+  const word = lv => lv === 'high' ? zt('高危', 'high') : lv === 'elevated' ? zt('偏高', 'elevated') : zt('平静', 'calm');
+  const g = d.gauge || {}, f = d.forward || {};
+  const score = g.score || 0, fscore = f.score || 0;
   window._rrRef = d.reference || {};
   window._rrCauses = d.wiim_causes || {};
-  const rc = d.recent || {};
-  const _rd = (o,k) => (o && o[k] != null) ? o[k] : '—';
-  const rcLine = (rc.error || !rc.spy_m1) ? '' : `
-      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid #21262d;font-size:11px;color:#8b949e">
-        <span>${zt('近1月 SPY 跌≥1%', 'SPY days down ≥1%, last month')}: <b style="color:#e6edf3">${_rd(rc.spy_m1,'d1')}</b> · ≥2%: <b style="color:${(_rd(rc.spy_m1,'d2')||0)>0?'#f85149':'#e6edf3'}">${_rd(rc.spy_m1,'d2')}</b></span>
-        <span>${zt('近3月 ≥1%', 'last 3 months ≥1%')}: <b style="color:#e6edf3">${_rd(rc.spy_m3,'d1')}</b> · ≥2%: <b style="color:#e6edf3">${_rd(rc.spy_m3,'d2')}</b></span>
-        ${(rc.recent2pct||[]).length ? `<span>${zt('近期≥2%跌', 'recent ≥2% drops')}: <b style="color:#e6edf3">${rc.recent2pct.slice(0,4).map(x=>x.date.slice(5)).join(zt('、', ', '))}</b></span>` : ''}
-      </div>`;
-  let hot = (g.hot_topics || []).map(h => `
-    <div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px solid #21262d">
-      <span style="flex:1;color:#e6edf3;font-size:13px">${h.label}</span>
-      <span style="color:#8b949e;font-size:11px">${zt(`${h.count}条·占${Math.round((h.share||0)*100)}%`, `${h.count} stories · ${Math.round((h.share||0)*100)}% of today's news`)}</span>
-      <span style="color:${col};font-size:11px">${h.percentile}</span>
-      <span style="background:#21262d;color:#ff9f0a;border-radius:4px;padding:1px 6px;font-size:11px">lift ${h.lift}×</span>
-    </div>`).join('');
-  if (!hot) hot = '<div style="color:#3fb950;font-size:13px;padding:8px 0">今日无明显风险话题在烧 · 新闻面平静</div>';
-  const ctx = (g.context_topics || []).map(c => `<div style="color:#6e7681;font-size:11px;padding:2px 0">· ${zt(c.label + ' ' + c.count + '条', (c.label_en || c.label) + ': ' + c.count + ' stories')} — ${c.note||''}</div>`).join('');
-  const f = d.forward || {};
-  const fscore = f.score || 0;
-  const fcol = fscore >= 60 ? '#f85149' : fscore >= 30 ? '#ff9f0a' : '#3fb950';
-  const flvl = f.level === 'high' ? '高危' : f.level === 'elevated' ? '偏高' : '平静';
-  const miniGauge = (title, sc, c, lv, sub, idAttr) => `
-    <div style="flex:1;min-width:0;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:12px 14px">
-      <div style="display:flex;align-items:baseline;gap:8px">
-        <div style="font-size:30px;font-weight:800;color:${c};line-height:1">${sc}</div>
-        <div ${idAttr || ''} style="color:${c};font-weight:700;font-size:13px">${title} · ${lv}</div>
-      </div>
-      <div style="height:6px;background:#21262d;border-radius:4px;overflow:hidden;margin-top:7px"><div style="height:100%;width:${sc}%;background:${c}"></div></div>
-      <div style="color:#8b949e;font-size:11px;margin-top:7px;line-height:1.5">${sub}</div>
-    </div>`;
+  const day = iso => new Date(iso + 'T12:00:00').toLocaleDateString(window.zeusLang && zeusLang() === 'en' ? 'en-US' : 'zh-CN', {month:'short', day:'numeric', weekday:'short'});
+
+  const gauge = (title, sc, lv, sub) => `<div class="rr-g">
+      ${title}
+      <div class="v"><b class="${cls(sc)}">${sc}</b><span>/ 100</span><em class="${cls(sc)}">${word(lv)}</em></div>
+      <div class="rr-bar ${cls(sc)}"><i style="width:${sc}%"></i></div>
+      <div class="s">${sub}</div></div>`;
   const busy = (f.busiest_week_count >= 3)
-    ? zt(`⚠️ 最挤一周 ${f.busiest_week_count} 个事件扎堆`, `⚠️ ${f.busiest_week_count} events crowd into one week`)
+    ? zt(`最挤一周 ${f.busiest_week_count} 个事件扎堆`, `${f.busiest_week_count} events crowd into one week`)
     : zt(`${f.n_events||0} 个高 lift 事件`, `${f.n_events||0} high-lift events`);
-  const gauges = `<div style="display:flex;gap:10px;margin-bottom:12px">
-    ${miniGauge('今日新闻风险', score, col, lvl, g.top ? zt(`主导：${g.top.label}（这类日子跌≥1% ${g.top.lift}×）`, `Leading: ${g.top.label_en || g.top.label} (on days like this a ≥1% drop is ${g.top.lift}× as likely)`) : '今日新闻面平静', 'id="radarNewsTitle"')}
-    ${miniGauge('未来30天事件密度', fscore, fcol, flvl, busy + (fscore>=60 ? ' — 格外小心，别满仓撞上去' : ''), 'id="radarDensityTitle"')}
-  </div>`;
-  const hotCard = `
-    <div style="background:#161b22;border:1px solid #30363d;border-radius:10px;padding:12px 14px;margin-bottom:12px">
-      <div style="color:#e6edf3;font-weight:700;font-size:13px;margin-bottom:2px">今日在烧的风险话题</div>
-      ${hot}
-      ${ctx ? `<div style="margin-top:8px">${ctx}</div>` : ''}
-      <div style="color:#6e7681;font-size:10px;margin-top:8px">${zt(`今日 digest 累计 ${g.n_items||0} 条 · 基线截至 ${g.baseline_through||'—'} · 盘前偏低`, `${g.n_items||0} digest stories so far today · baseline through ${g.baseline_through||'—'} · reads low before the open`)}</div>
-      ${rcLine}
+  // the score counts stored headlines. Before the first ones of the day it stands on the last day that has
+  // some, and without any there is no score: "0, calm" would say the news is quiet when nobody looked.
+  const noNews = !g.n_items, oldNews = !noNews && d.news_is_today === false;
+  const newsDay = oldNews ? zt(`今天还没有新闻，用的是 ${day(d.news_day)} 的。`, `No headlines yet today; this is ${day(d.news_day)}. `) : '';
+  const gauges = '<div class="rr-two">'
+    + (noNews ? `<div class="rr-g"><div class="k" id="radarNewsTitle">今日新闻风险</div><div class="v"><b>—</b></div><div class="rr-bar"></div>
+      <div class="s">${zt('没有存下的新闻，算不出分。在「设置」里接上新闻源，或打开「新闻」页取一次。', 'No stored headlines, so no score. Connect a news source in Settings, or open the Digest tab to fetch some.')}</div></div>`
+    : gauge('<div class="k" id="radarNewsTitle">今日新闻风险</div>', score, g.level, newsDay + (g.top ? zt(`主导：${g.top.label}（新闻饱和的日子，跌≥1% 的概率是平时的 ${g.top.lift}×）`, `Leading: ${g.top.label_en || g.top.label} (when it saturates the news, a ≥1% drop is ${g.top.lift}× as likely)`) : '今日新闻面平静')))
+    + gauge('<div class="k" id="radarDensityTitle">未来30天事件密度</div>', fscore, f.level, busy + (fscore >= 60 ? zt('。格外小心，别满仓撞上去。', '. Be extra careful, don’t go all in.') : ''))
+    + '</div>';
+
+  // the 14 that weigh most, in the order they come
+  const kind = {red: '<span class="rr-held">你的持仓</span>', warn: '<span class="rr-note">计划内/龙头</span>', info: `<span class="rr-note">${zt('一般', 'other')}</span>`};
+  const marks = d.landmines || [], unknown = d.unknown_reports || [];
+  const inDays = n => n == null ? '' : n === 0 ? zt('今天', 'today') : n === 1 ? zt('明天', 'tomorrow') : zt(`${n} 天后`, `in ${n} days`);
+  const lm = marks.slice(0, 14).sort((x, y) => x.date < y.date ? -1 : x.date > y.date ? 1 : 0).map(e => `<tr>
+      <td class="nw">${day(e.date)}<div class="rr-note">${inDays(e.days_away)}${e.estimated ? zt('（日期预计）', ' (est. date)') : ''}</div></td>
+      <td><span class="rr-ev"><b>${zt(e.name_zh || e.name, e.name)}</b>${kind[e.severity] || ''}</span><div class="rr-note">${(e.note || '').replace(/^\S*\s*你的持仓 · /, '')}</div></td>
+      <td class="num${e.lift >= 1.5 ? ' rr-warn' : ''}">${e.lift ? e.lift + '×' : '—'}</td></tr>`).join('');
+  const lmMore = [marks.length > 14 ? zt(`还有 ${marks.length - 14} 个影响较小的没列出`, `${marks.length - 14} smaller ones are not listed`) : '',
+    unknown.length ? zt(`没查到财报日期：${unknown.join('、')}`, `No report date found for ${unknown.join(', ')}`) : ''].filter(Boolean).map(t => `<div class="rr-note">${t}</div>`).join('');
+  const lmCard = `<div class="rr-lm">
+      <div class="rr-h" id="radarLmTitle">未来 30 天 landmine 日历</div>
+      ${lm ? `<table class="rr-t"><thead><tr><th>日期</th><th>${zt('事件', 'Event')}</th><th class="num">lift</th></tr></thead><tbody>${lm}</tbody></table>${lmMore ? `<div style="padding:8px 0 0">${lmMore}</div>` : ''}`
+           : `<div class="rr-msg">${zt('未来 30 天没有重大事件', 'No major events in the next 30 days')}</div>`}
     </div>`;
-  const lm = (d.landmines || []).slice(0, 14).map(e => `
-    <div style="display:flex;align-items:center;gap:8px;padding:6px 0 1px;border-top:1px solid #21262d">
-      ${dot(e.severity)}
-      <span style="color:#8b949e;font-size:11px;width:88px;flex:none">${e.date}${e.days_away!=null?(' ·T+'+e.days_away):''}</span>
-      <span style="flex:1;color:#e6edf3;font-size:13px">${e.name}</span>
-      <span style="background:#21262d;color:#ff9f0a;border-radius:4px;padding:1px 6px;font-size:11px">${e.lift}×</span>
-    </div>
-    <div style="color:#6e7681;font-size:11px;padding:0 0 3px 16px">${e.note||''}</div>`).join('');
-  const lmCard = `
-    <div style="background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px 16px;margin-bottom:12px">
-      <div id="radarLmTitle" style="color:#e6edf3;font-weight:700;font-size:14px;margin-bottom:3px">📅 未来 30 天 landmine 日历</div>
-      <div style="color:#6e7681;font-size:11px;margin-bottom:2px;display:flex;align-items:center;gap:6px">${dot('red')} 你的持仓 ${dot('warn')} 计划内/龙头 ${dot('info')} ${zt('一般', 'other')}</div>
-      ${lm || '<div style="color:#8b949e;font-size:13px;padding:8px 0">未来 3 周无重大事件</div>'}
-    </div>`;
-  let nlv = liveNLV(), dep=0, big=0;
-  ((typeof RAW_DATA!=='undefined' && RAW_DATA.strategies) || []).forEach(s => { try { const a=analyzeStrategy(s); const ml=(a.maxLoss==null||a.maxLoss<=-1e9)?0:Math.abs(a.maxLoss); dep+=ml; if(ml>big)big=ml; } catch(e){} });
+
+  const hot = (g.hot_topics || []).map(h => `<tr><td>${h.label}<div class="rr-note">${zt(`${h.count} 条，占当天新闻的 ${Math.round((h.share||0)*100)}%`, `${h.count} stories, ${Math.round((h.share||0)*100)}% of that day's news`)}</div></td>
+      <td class="num ${cls(score)}">${h.percentile}</td><td class="num">lift ${h.lift}×</td></tr>`).join('');
+  const ctx = (g.context_topics || []).map(c => `<div class="rr-note">${zt(c.label + ' ' + c.count + '条', (c.label_en || c.label) + ': ' + c.count + ' stories')} — ${c.note||''}</div>`).join('');
+  const hotCard = noNews ? '' : `<div class="rr-sec"><h3>${oldNews ? zt(`${day(d.news_day)} 在烧的风险话题`, `Risk topics running hot on ${day(d.news_day)}`) : '今日在烧的风险话题'}</h3>
+      ${hot ? `<table class="rr-t">${hot}</table>` : '<div>今日无明显风险话题在烧 · 新闻面平静</div>'}
+      ${ctx ? `<div style="margin-top:6px">${ctx}</div>` : ''}
+      <div class="rr-note" style="margin-top:6px">${newsDay}${zt(`digest 累计 ${g.n_items||0} 条 · 基线截至 ${g.baseline_through||'—'} · 盘前偏低`, `${g.n_items||0} digest stories · baseline through ${g.baseline_through||'—'} · reads low before the open`)}</div></div>`;
+
+  const rc = d.recent || {}, _rd = (o, k) => (o && o[k] != null) ? o[k] : '—';
+  const chg = v => v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+  const drops = (rc.recent2pct || []).slice(0, 4);
+  const rcHead = `<div class="rr-sec"><h3>${zt('最近跌了几天', 'Down days lately')}${rc.as_of ? ` <span class="rr-note">${zt(`收盘价到 ${day(rc.as_of)}`, `closes through ${day(rc.as_of)}`)}</span>` : ''}</h3>`;
+  const rcCard = (rc.error || !rc.as_of) ? `${rcHead}<div>${zt('没取到 SPY 和 QQQ 的日线。关掉雷达再打开一次。', 'The daily prices of SPY and QQQ did not come. Close the radar and open it again.')}</div></div>` : `${rcHead}
+      <table class="rr-t"><thead><tr><th>SPY</th><th class="num">${zt('跌 1% 以上', 'down 1%+')}</th><th class="num">${zt('跌 2% 以上', 'down 2%+')}</th></tr></thead>
+      <tr><td>${zt('近 1 个月', 'Last month')}</td><td class="num">${_rd(rc.spy_m1,'d1')}</td><td class="num">${_rd(rc.spy_m1,'d2')}</td></tr>
+      <tr><td>${zt('近 3 个月', 'Last 3 months')}</td><td class="num">${_rd(rc.spy_m3,'d1')}</td><td class="num">${_rd(rc.spy_m3,'d2')}</td></tr></table>
+      ${drops.length ? `<table class="rr-t" style="margin-top:8px"><thead><tr><th>${zt('近期≥2%跌', 'recent ≥2% drops')}</th><th class="num">SPY</th><th class="num">QQQ</th></tr></thead>
+      ${drops.map(x => `<tr><td>${day(x.date)}</td><td class="num">${chg(x.spy)}</td><td class="num">${chg(x.qqq)}</td></tr>`).join('')}</table>` : ''}</div>`;
+
+  let nlv = liveNLV(), dep=0, big=0, open=0;      // the same count as the exit check on the Positions page
+  const mine = typeof RAW_DATA!=='undefined' ? RAW_DATA : {};
+  (mine.strategies || []).forEach(s => { try { const a=analyzeStrategy(s); const none=a.maxLoss==null||a.maxLoss<=-1e9; if(none)open++; const ml=none?0:Math.abs(a.maxLoss); dep+=ml; if(ml>big)big=ml; } catch(e){} });
+  const shares = (mine.equities || []).reduce((t, e) => t + Math.abs((e.quantity||0) * (e.current||e.entry||0)), 0);
+  const counted = [zt('按期权的最大亏损占 NLV 算', 'Option max loss as a share of NLV'),
+    nlv > 0 && shares ? zt(`股票另占 ${Math.round(shares/nlv*100)}%`, `shares are another ${Math.round(shares/nlv*100)}%`) : '',
+    open ? zt(`<b class="rr-high">${open} 笔亏损没有上限，没算进来</b>`, `<b class="rr-high">${open} with unlimited loss not counted</b>`) : ''].filter(Boolean).join(zt('；', '; '));
   const depPct = nlv>0?Math.round(dep/nlv*100):null, bigPct = nlv>0?Math.round(big/nlv*100):null;
-  const dCol = depPct==null?'#8b949e':depPct<=60?'#3fb950':depPct<=70?'#ff9f0a':'#f85149';
-  const bCol = bigPct==null?'#8b949e':bigPct<=5?'#3fb950':bigPct<=8?'#ff9f0a':'#f85149';
-  const tail = `
-    <div style="background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px 16px">
-      <div style="color:#e6edf3;font-weight:700;font-size:14px;margin-bottom:6px">🛡 尾部防御（研究铁律）</div>
-      <div style="color:#8b949e;font-size:12px;line-height:1.6;margin-bottom:8px">${zt('暴跌是<b style="color:#e6edf3">隔夜砸</b>的（≤-5% 日均开盘 gap −5.5%）——盘中来不及反应，<b style="color:#e6edf3">止损防不住、只有事前现金能防</b>。',
-        'Crashes <b style="color:#e6edf3">gap down overnight</b> (days of −5% or worse open with a −5.5% gap on average): there is no time to react during the session, so <b style="color:#e6edf3">a stop-loss cannot protect you; only cash held beforehand can</b>.')}</div>
-      <div style="display:flex;gap:18px;margin-bottom:8px;font-size:12px">
-        <div><span style="color:#6e7681">部署</span> <b style="color:${dCol}">${depPct==null?'—':depPct+'%'}</b> <span style="color:#6e7681;font-size:10px">${zt('≤60绿', 'green at ≤60')}</span></div>
-        <div><span style="color:#6e7681">单笔最大</span> <b style="color:${bCol}">${bigPct==null?'—':bigPct+'%'}</b> <span style="color:#6e7681;font-size:10px">${zt('≤5绿', 'green at ≤5')}</span></div>
+  const lim = (v, ok, max) => v == null || v <= ok ? '' : v <= max ? 'rr-warn' : 'rr-high';
+  const fig = (k, v, c, note) => `<div class="zfig"><span class="k">${k}</span><span class="v ${c}">${v == null ? '—' : v + '%'}</span><span class="s">${note}</span></div>`;
+  const tail = `<div class="rr-sec"><h3>尾部防御（研究铁律）</h3>
+      <p>${zt('暴跌是<b>隔夜砸</b>的（≤-5% 日均开盘 gap −5.5%）——盘中来不及反应，<b>止损防不住、只有事前现金能防</b>。',
+        'Crashes <b>gap down overnight</b> (days of −5% or worse open with a −5.5% gap on average): there is no time to react during the session, so <b>a stop-loss cannot protect you; only cash held beforehand can</b>.')}</p>
+      <div class="rr-figs">
+        ${fig('部署', depPct, lim(depPct, 60, 70), zt('60% 以内正常', '60% or less is fine'))}
+        ${fig('单笔最大', bigPct, lim(bigPct, 5, 8), zt('5% 以内正常', '5% or less is fine'))}
       </div>
-      <div style="color:#8b949e;font-size:12px">手动盯的慢变量：<span style="color:#c9d1d9">美债收益率曲线 · 信用利差 · 部署% · VIX</span> <span style="color:#6e7681">（"AI 泡沫"喊话 lift 0.85 = 非择时信号，别被带节奏）</span></div>
-    </div>`;
-  const statsBtn = `<button onclick="toggleRiskStats()" id="ckStatsBtn" style="width:100%;margin-top:10px;background:#161b22;color:#58a6ff;border:1px solid #30363d;border-radius:8px;padding:9px;font-size:13px;cursor:pointer">📊 风险数据 & 规律（点开看全部研究结论）</button>`;
-  el.innerHTML = gauges + hotCard + lmCard + tail + statsBtn + '<div id="ckRiskStats" style="display:none;margin-top:10px"></div>'
-    + '<div style="color:#6e7681;font-size:10px;text-align:center;margin-top:10px">雷达 = 高危窗口提示(lift 1.2–3.3)，非预测哪天跌 · 来自 research/drop_events 实证</div>';
+      <p class="rr-note">${counted}${zt('。', '.')}</p>
+      <p style="margin:0">手动盯的慢变量：<span>美债收益率曲线 · 信用利差 · 部署% · VIX</span> <span class="rr-note">（"AI 泡沫"喊话 lift 0.85 = 非择时信号，别被带节奏）</span></p></div>`;
+
+  el.innerHTML = gauges
+    + `<div class="rr-two wide">${lmCard}<div data-zside="events-radar" data-zside-name="话题、跌幅和防御|Topics, drops and defense" data-zside-w="423" data-zside-min="300" data-zside-max="560">${hotCard}${rcCard}${tail}</div></div>`
+    + `<div style="padding:12px 18px;display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px"><button onclick="toggleRiskStats()" id="ckStatsBtn" class="zb" aria-expanded="false"><i class="zi zi-down"></i><span>风险数据和规律</span></button>`
+    + '<span class="rr-note">雷达 = 高危窗口提示(lift 1.2–3.3)，非预测哪天跌 · 来自 research/drop_events 实证</span></div>'
+    + '<div id="ckRiskStats" style="display:none;border-top:1px solid var(--line)"></div>';
 }
 function toggleRiskStats() {
   const el = document.getElementById('ckRiskStats'); if (!el) return;
-  const open = el.style.display === 'none';
-  document.getElementById('ckStatsBtn').textContent = open ? '📊 风险数据 & 规律（收起）' : '📊 风险数据 & 规律（点开看全部研究结论）';
+  const open = el.style.display === 'none', btn = document.getElementById('ckStatsBtn');
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  btn.querySelector('.zi').className = 'zi ' + (open ? 'zi-up' : 'zi-down');
   el.style.display = open ? 'block' : 'none';
   if (open && !el.dataset.rendered) { renderRiskStats(window._rrRef || {}); el.dataset.rendered = '1'; }
+  if (open) el.scrollIntoView({block: 'start', behavior: 'smooth'});
 }
 function renderRiskStats(ref) {
   const el = document.getElementById('ckRiskStats'); if (!el) return;
-  const card = (t, body) => `<div style="background:#161b22;border:1px solid #30363d;border-radius:10px;padding:12px 14px;margin-bottom:10px">
-    <div style="color:#e6edf3;font-weight:700;font-size:13px;margin-bottom:6px">${t}</div>${body}</div>`;
-  const lim = v => v>=2.5?'#f85149':v>=1.5?'#ff9f0a':'#8b949e';
+  const card = (t, body) => `<div class="rr-sec"><h3>${t}</h3>${body}</div>`;
+  const lim = v => v>=2.5?'rr-high':v>=1.5?'rr-warn':'';
   // 剂量反应
-  const dr = (ref.dose_response||[]).map(r => `
-    <div style="display:flex;align-items:center;gap:8px;padding:3px 0;border-top:1px solid #21262d;font-size:12px">
-      <span style="flex:1;color:#e6edf3">${r.label}</span>
-      <span style="color:#6e7681;font-size:11px">${r.kind||''}</span>
-      <span style="color:#8b949e">${zt('普通 ' + r.p80 + '×', 'typical ' + r.p80 + '×')}</span><span style="color:${lim(r.p95)};font-weight:700">${zt('饱和 ' + r.p95 + '×', 'saturated ' + r.p95 + '×')}</span>
-    </div>`).join('');
+  const dr = (ref.dose_response||[]).map(r => `<tr><td>${r.label}<div class="rr-note">${r.kind||''}</div></td>
+      <td class="num rr-dim">${zt('普通 ' + r.p80 + '×', 'typical ' + r.p80 + '×')}</td><td class="num ${lim(r.p95)}">${zt('饱和 ' + r.p95 + '×', 'saturated ' + r.p95 + '×')}</td></tr>`).join('');
   // 事件→板块
-  const es = (ref.event_sectors||[]).map(r => `<div style="font-size:12px;padding:3px 0;border-top:1px solid #21262d"><b style="color:#58a6ff">${r.event}</b> <span style="color:#c9d1d9">→ ${r.sectors}</span></div>`).join('');
+  const es = (ref.event_sectors||[]).map(r => `<div class="rr-line"><b>${r.event}</b> <span class="rr-dim">→ ${r.sectors}</span></div>`).join('');
   // 板块主因
-  const sd = (ref.sector_drivers||[]).map(r => `<div style="font-size:12px;padding:3px 0;border-top:1px solid #21262d"><span style="color:#e6edf3">${r.etf}</span> <span style="color:#6e7681">${zt('(基础跌率 ' + r.base + ')', '(base drop rate ' + r.base + ')')}</span> <span style="color:#c9d1d9">${r.top}</span></div>`).join('');
+  const sd = (ref.sector_drivers||[]).map(r => `<div class="rr-line"><b>${r.etf}</b> <span class="rr-note">${zt('(基础跌率 ' + r.base + ')', '(base drop rate ' + r.base + ')')}</span> <span class="rr-dim">${r.top}</span></div>`).join('');
   // 财报溢出
   const e = ref.earnings_spillover || {};
-  const earn = `<div style="font-size:12px;color:#c9d1d9;line-height:1.7">${e.chip_bad||''}<br>${e.chip_hit||''}<br>${e.mega_bad||''}<br><span style="color:#8b949e">${e.note||''}</span></div>`;
+  const earn = [e.chip_bad, e.chip_hit, e.mega_bad, e.note].filter(Boolean).map(x => `<div class="rr-line">${x}</div>`).join('');
   // 未解释跌 taxonomy
   const u = ref.unknown_taxonomy || {};
-  const unk = `<div style="font-size:12px;color:#c9d1d9;line-height:1.6"><b style="color:#3fb950">${zt((u.explained_pct||'') + '% 后续1-2周可归因', (u.explained_pct||'') + '% explained within the next 1–2 weeks')}</b> — ${u.blurb||''}<br>${(u.types||[]).map(x=>'· '+x).join('<br>')}</div>`;
+  const unk = `<div class="rr-line"><b>${zt((u.explained_pct||'') + '% 后续1-2周可归因', (u.explained_pct||'') + '% explained within the next 1–2 weeks')}</b> — ${u.blurb||''}</div>${(u.types||[]).map(x => `<div class="rr-line rr-dim">${x}</div>`).join('')}`;
   // 铁律
-  const kr = (ref.key_rules||[]).map(r => `<div style="font-size:12px;color:#c9d1d9;padding:2px 0;line-height:1.5">${r}</div>`).join('');
-  el.innerHTML =
-    card('📈 事件剂量反应（新闻越饱和，当日跌≥1% lift 越高）', dr || '—')
-  + card('🎯 哪类事件砸哪个板块', es || '—')
-  + card('🏷 各板块 ETF 的头号下跌驱动', sd || '—')
-  + card('💥 龙头财报板块溢出（只 MAG7+芯片，普通财报无用）', earn)
-  + card('🔎 “找不到原因”的跌其实是什么', unk)
-  + card('📜 六条铁律', kr || '—');
+  const kr = (ref.key_rules||[]).map(r => `<div class="rr-line">${r}</div>`).join('');
+  el.innerHTML = '<div class="rr-stats">'
+  + card('事件剂量反应（新闻越饱和，当日跌≥1% lift 越高）', dr ? `<table class="rr-t">${dr}</table>` : '—')
+  + card('哪类事件砸哪个板块', es || '—')
+  + card('各板块 ETF 的头号下跌驱动', sd || '—')
+  + card('龙头财报板块溢出（只 MAG7+芯片，普通财报无用）', earn || '—')
+  + card('“找不到原因”的跌其实是什么', unk)
+  + card('六条铁律', kr || '—') + '</div>';
 }
 function toggleCkSpread() {
   _ckState.spreadOpen = !_ckState.spreadOpen;
   document.getElementById('ckSpreadBody').style.display = _ckState.spreadOpen ? 'block' : 'none';
-  document.getElementById('ckSpreadHdr').innerHTML =
-    (_ckState.spreadOpen ? '▾' : '▸') + ' 我要开的价差(选填,填了才做价格体检 + 方向/OTM/赔率检查)';
+  document.querySelector('#ckSpreadHdr .zi').className = 'zi s zi-' + (_ckState.spreadOpen ? 'down' : 'right');
   // 默认把第一个候选填进 ticker
   const st = document.getElementById('ckSpreadTicker');
   if (_ckState.spreadOpen && st && !st.value) {
@@ -6508,32 +6756,63 @@ async function ckLoadChain() {
   const tk = (document.getElementById('ckSpreadTicker').value || '').trim().toUpperCase();
   if (!tk) return;
   const exp = document.getElementById('ckExp');
-  exp.innerHTML = '<option>加载中…</option>';
+  const mine = ckTurn('chain');
+  exp.innerHTML = `<option value="">${zt('正在读', 'Loading')}</option>`;
+  ckNoStrikes();                          // the strikes on screen belong to the ticker before
   try {
-    const r = await fetch('/api/checkup/chain/' + encodeURIComponent(tk)).then(x => x.json());
+    const r = await askServer('/api/checkup/chain/' + encodeURIComponent(tk));
+    if (!mine()) return;
     const exps = (r.expirations || []).filter(e => e.dte >= 0).slice(0, 18);
-    exp.innerHTML = exps.map(e => `<option value="${e.date}">${e.date} (${e.dte}d)</option>`).join('')
-      || '<option value="">无到期</option>';
-    if (exps.length) ckLoadStrikes();
-  } catch (e) { exp.innerHTML = '<option value="">链加载失败</option>'; }
+    const near = exps.reduce((b, e) => !b || Math.abs(e.dte - 40) < Math.abs(b.dte - 40) ? e : b, null);
+    exp.innerHTML = exps.map(e => `<option value="${e.date}"${e === near ? ' selected' : ''}>${e.date} (${e.dte}d)</option>`).join('')
+      || `<option value="">${zt('没有到期日', 'No expirations')}</option>`;
+    if (exps.length) await ckLoadStrikes();
+    else ckNoChain();
+  } catch (e) {
+    if (!mine()) return;
+    exp.innerHTML = `<option value="">${zt('没读到期权链', 'No option chain')}</option>`;
+    ckNoChain();
+  }
+}
+// The quote source answers a wrong ticker and a busy minute alike: with no dates at all.
+const noChainText = () => zt('没读到期权：代码不对，或者报价源暂时没回应。过一分钟再试。', 'No options came back: the ticker is wrong, or the quote source did not answer. Try again in a minute.');
+function ckNoChain() { document.getElementById('ckSpot').textContent = noChainText(); }
+// Which strikes the form starts with: at the money, and the other one 10% further out (up for calls, -1 down for puts).
+// Only strikes with a quote, as long as there are two.
+function ckFirstStrikes(ks, price, up, quoted) {
+  const all = !quoted || quoted.filter(Boolean).length < 2;
+  const nearest = (to, not) => ks.reduce((b, k, i) => i === not || !(all || quoted[i]) ? b : b < 0 || Math.abs(k - to) < Math.abs(ks[b] - to) ? i : b, -1);
+  const long = nearest(price > 0 ? price : ks[Math.floor(ks.length / 2)], -1);
+  return [long, nearest(ks[long] * (1 + 0.1 * up), long)];
+}
+function ckNoStrikes(text) {
+  ['ckLong', 'ckShort'].forEach(id => { document.getElementById(id).innerHTML = text ? `<option value="">${text}</option>` : ''; });
+  document.getElementById('ckSpot').textContent = '';
 }
 async function ckLoadStrikes() {
   const tk = (document.getElementById('ckSpreadTicker').value || '').trim().toUpperCase();
   const exp = document.getElementById('ckExp').value;
   if (!tk || !exp) return;
   const side = document.getElementById('ckType').value === 'C' ? 'call' : 'put';
+  const mine = ckTurn('strikes');
+  ckNoStrikes(zt('正在读', 'Loading'));
   try {
-    const r = await fetch('/api/checkup/chain/' + encodeURIComponent(tk) + '?expiration=' + encodeURIComponent(exp)).then(x => x.json());
+    const r = await askServer('/api/checkup/chain/' + encodeURIComponent(tk) + '?expiration=' + encodeURIComponent(exp));
+    if (!mine()) return;
     const opts = (r.strikes || []).map(s => {
       const mid = (s[side] && s[side].mid) || 0;
-      return `<option value="${s.strike}">${s.strike}  (mid $${mid.toFixed(2)})</option>`;
+      return `<option value="${s.strike}">${s.strike}  (${mid > 0 ? 'mid $' + mid.toFixed(2) : zt('没有报价', 'no quote')})</option>`;
     }).join('');
+    if (!opts) { ckNoStrikes(zt('没有行权价', 'No strikes')); return; }
     document.getElementById('ckLong').innerHTML = opts;
     document.getElementById('ckShort').innerHTML = opts;
+    const ks = r.strikes.map(s => s.strike), [a, b] = ckFirstStrikes(ks, +r.price, side === 'call' ? 1 : -1, r.strikes.map(s => !!(s[side] && s[side].mid > 0)));
+    document.getElementById('ckLong').selectedIndex = a;
+    document.getElementById('ckShort').selectedIndex = b;
     document.getElementById('ckSpot').textContent = r.price
-      ? `现价 $${(+r.price).toFixed(2)} · IV ${((r.iv||0)*100).toFixed(0)}%` + (r.earnings_date ? ` · ⚠ 财报 ${r.earnings_date}` : '')
+      ? zt('现价 ', 'price ') + fmtUsd(+r.price, 2) + zt('，IV ', ', IV ') + fmtPct((r.iv || 0) * 100) + (r.earnings_date ? zt('，财报 ', ', earnings ') + fmtDay(r.earnings_date) : '')
       : '';
-  } catch (e) {}
+  } catch (e) { if (mine()) ckNoStrikes(zt('没读到，再选一次到期日', 'Could not load; pick the date again')); }
 }
 
 async function runCheckup() {
@@ -6546,29 +6825,46 @@ async function runCheckup() {
   const shortK = parseFloat(document.getElementById('ckShort').value || '');
   if (_ckState.spreadOpen && stk && exp && longK && shortK) {
     const type = document.getElementById('ckType').value;
-    const qty = parseInt(document.getElementById('ckQty').value || '1') || 1;
+    const qty = Math.max(1, parseInt(document.getElementById('ckQty').value) || 1);      // -3 turned the spread around
+    document.getElementById('ckQty').value = qty;
     const np = parseFloat(document.getElementById('ckNet').value || '');
     proposed = {ticker: stk, direction: (type === 'C' ? 'BULL' : 'BEAR'), expiration: exp,
       legs: [{type, strike: longK, qty}, {type, strike: shortK, qty: -qty}],
       net_price: isNaN(np) ? null : np};
   }
+  if (proposed && longK === shortK) { document.getElementById('ckPreResult').innerHTML =
+    `<div class="pm-wait">${zt('两个行权价一样，不是价差。换一个再检查', 'The two strikes are the same, so this is not a spread. Change one of them')}</div>`; return; }
   if (!tickers && !stk) { document.getElementById('ckPreResult').innerHTML =
-    '<div style="color:#8b949e;padding:20px;text-align:center">输入想买的 ticker(或别名 MAG7)</div>'; return; }
+    `<div class="pm-wait">${zt('先填想买的股票代码', 'Enter a ticker first')}</div>`; return; }
   document.getElementById('ckPreResult').innerHTML =
-    '<div style="padding:30px;text-align:center;color:#8b949e">体检中…(算相关性 + 调你的 journal)</div>';
+    `<div class="pm-wait">${zt('正在算相关性，翻你的交易日记', 'Working out correlations and reading your journal')}</div>`;
   document.getElementById('ckRecResult').innerHTML =
-    '<div style="padding:14px;text-align:center;color:#8b949e;font-size:12px">🎯 找最优 Bull Call 价差中…(拉链 + 比 5-8 单)</div>';
+    '';
+  const mine = ckTurn('checkup');
   try {
-    const res = await fetch('/api/checkup/pretrade', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({tickers: tickers || stk, proposed_spread: proposed})}).then(x => x.json());
+    const res = await askServer('/api/checkup/pretrade', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({tickers: tickers || stk, proposed_spread: proposed})});
+    if (!mine()) return;
     renderCheckupResult(res);
     const prim = (res && res.primary) || ((tickers || stk).split(/[\s,]+/)[0] || '').toUpperCase();
     loadRecommendations(prim);
   } catch (e) {
-    document.getElementById('ckPreResult').innerHTML = '<div style="color:#f85149;padding:16px">出错: ' + e + '</div>';
+    if (!mine()) return;
+    document.getElementById('ckPreResult').innerHTML = `<div class="pm-wait">${zt('体检没跑成：', 'The checkup failed: ') + escHtml(e.message)}</div>`;
     document.getElementById('ckRecResult').innerHTML = '';
   }
 }
+
+// The answer of a request, or an error that says why there is none. Without this a server error was drawn
+// like an empty answer: "nothing found" for a checkup that never ran.
+async function askServer(url, opts) {
+  const r = await fetch(url, opts), d = await r.json().catch(() => null);
+  const why = d && (d.error || d.detail);
+  if (r.ok && d && !why) return zeusSafe(d);          // its texts go into the page as they are
+  throw new Error(typeof why === 'string' ? why : 'HTTP ' + r.status);
+}
+const _ckTurn = {};           // only the newest request of each kind may draw its answer
+function ckTurn(kind) { const n = _ckTurn[kind] = (_ckTurn[kind] || 0) + 1; return () => n === _ckTurn[kind]; }
 
 let _ckRecs = [];
 let _ckRecTicker = '';
@@ -6578,10 +6874,12 @@ async function loadRecommendations(ticker) {
   if (!el) return;
   if (!ticker || /^(MAG7|FAANG|FANG|MAG|SEMIS|INDEX)$/i.test(ticker)) { el.innerHTML = ''; return; }
   _ckRecTicker = ticker.toUpperCase();
+  const mine = ckTurn('recs');
+  el.innerHTML = `<p class="pm-p">${zt('正在挑看涨价差', 'Looking for call spreads')}</p>`;
   try {
-    const res = await fetch('/api/checkup/recommend/' + encodeURIComponent(_ckRecTicker)).then(x => x.json());
-    renderRecommendations(res);
-  } catch (e) { el.innerHTML = ''; }
+    const res = await askServer('/api/checkup/recommend/' + encodeURIComponent(_ckRecTicker));
+    if (mine()) renderRecommendations(res);
+  } catch (e) { if (mine()) el.innerHTML = `<p class="pm-p">${zt('推荐的价差没读到：', 'The suggested spreads could not be loaded: ') + escHtml(e.message)}</p>`; }
 }
 
 function renderRecommendations(res) {
@@ -6589,38 +6887,20 @@ function renderRecommendations(res) {
   if (!el) return;
   const recs = (res && res.recommendations) || [];
   _ckRecs = recs;
-  if (!recs.length) {
-    el.innerHTML = (res && res.spot)
-      ? `<div style="padding:12px;text-align:center;color:#6e7681;font-size:12px">🎯 ${res.ticker}:35-45DTE 内没找到够流动的 Bull Call 候选</div>`
-      : '';
+  if (!recs.length && res && res.dtes && !res.dtes.length) {          // no chain is not "nothing trades well"
+    el.innerHTML = `<p class="pm-p">${zt('没有推荐的价差。', 'No suggested spreads. ') + noChainText()}</p>`;
     return;
   }
-  const spot = res.spot;
-  let h = `<div style="border:1px solid #1f6feb;border-radius:10px;overflow:hidden;margin-bottom:14px">
-    <div style="background:#161b22;padding:9px 12px;font-size:13px;font-weight:700;color:#e6edf3">🎯 自动推荐 Bull Call <span style="font-weight:400;color:#6e7681;font-size:11px">· ${res.ticker} $${spot?(+spot).toFixed(2):'-'} · 35-45DTE · regime 自适应行权价 · 排了 ${recs.length} 单</span></div>
-    ${(res.strike&&res.strike.label)?`<div style="margin:6px 8px;padding:8px 10px;border-radius:8px;background:${res.strike.mode==='otm'?'rgba(255,159,10,.08)':'rgba(63,185,80,.08)'};border:1px solid ${res.strike.mode==='otm'?'#ff9f0a':'#3fb950'}66">
-      <div style="font-size:12px;font-weight:700;color:${res.strike.mode==='otm'?'#ff9f0a':'#3fb950'}">📐 ${res.strike.label}${res.vix!=null?` <span style="color:#8b949e;font-weight:400">· VIX ${res.vix}</span>`:''}</div>
-      <div style="font-size:11px;color:#8b949e;margin-top:3px">${res.strike.detail||''}${res.strike.be_hint?(' · '+res.strike.be_hint):''}</div></div>`:''}
-    <div style="padding:4px 0">`;
-  recs.forEach((c, i) => {
-    const top = c.top;
-    const scoreCol = c.score >= 80 ? '#3fb950' : c.score >= 60 ? '#ff9f0a' : '#8b949e';
-    const execCol = c.scores.exec >= 80 ? '#3fb950' : c.scores.exec >= 50 ? '#ff9f0a' : '#f85149';
-    const oi = c.oi_min >= 1000 ? (c.oi_min / 1000).toFixed(1) + 'k' : c.oi_min;
-    const be = c.be_dist_pct == null ? '-' : (c.be_dist_pct > 0 ? '+' : '') + c.be_dist_pct + '%';
-    h += `<div onclick="ckUseRec(${i})" style="display:flex;align-items:center;gap:10px;padding:8px 12px;margin:3px 8px;border:1px solid ${top ? '#1f6feb' : '#30363d'};border-radius:8px;cursor:pointer;background:${top ? 'rgba(31,111,235,.08)' : '#0d1117'}">
-      <div style="font-size:17px;font-weight:800;color:${scoreCol};width:32px;text-align:center">${c.score}</div>
-      <div style="flex:1;min-width:0">
-        <div style="color:#e6edf3;font-size:13px;font-weight:600">${top ? '⭐ ' : ''}${c.long}/${c.short} C · ${c.dte}d${c.earnings_in_window ? ' <span style="color:#f85149">⚠️财报</span>' : ''}</div>
-        <div style="color:#8b949e;font-size:11px;margin-top:2px">${c.reason}</div>
-      </div>
-      <div style="text-align:right;font-size:11px;white-space:nowrap;color:#8b949e">
-        <div>付 <b style="color:#e6edf3">$${(+c.debit).toFixed(2)}</b> · RR <b style="color:${c.rr >= 1.3 ? '#3fb950' : '#e6edf3'}">${(+c.rr).toFixed(1)}</b></div>
-        <div>成交<span style="color:${execCol}">${c.scores.exec}</span> · OI ${oi} · B/E ${be}</div>
-      </div></div>`;
-  });
-  h += `</div><div style="padding:5px 12px 9px;color:#6e7681;font-size:10px">分=成交35%+流动30%+赔率20%+契合15% · 点一行回填下方做完整价格体检</div></div>`;
-  el.innerHTML = h;
+  if (!recs.length) {
+    el.innerHTML = (res && res.spot) ? `<p class="pm-p">${zt(res.ticker + ' 在 35 到 45 天里没有好成交的看涨价差', 'No call spread on ' + res.ticker + ' in 35 to 45 days trades easily enough')}</p>` : '';
+    return;
+  }
+  const st = res.strike || {}, say = k => zt(st[k], st[k + '_en'] || st[k]) || '';
+  el.innerHTML = `<div class="pm-sec"><div class="pm-t">${zt('推荐的看涨价差', 'Suggested call spreads')}<span>${res.ticker} ${fmtUsd(+res.spot, 2)}${res.vix != null ? ' · VIX ' + res.vix : ''}</span></div>
+    ${st.label ? `<p class="pm-p" style="margin:0 0 6px"><b>${say('label')}</b> ${say('detail')} ${say('be_hint')}</p>` : ''}
+    <table class="pm-table"><thead><tr><th>${zt('行权价', 'Strikes')}</th><th>${zt('天数', 'Days')}</th><th>${zt('总分', 'Score')}</th><th>${zt('付出', 'Debit')}</th><th>${zt('赚亏比', 'Reward / risk')}</th><th>${zt('好成交', 'Easy to fill')}</th><th>OI</th><th>${zt('离盈亏平衡', 'To breakeven')}</th></tr></thead><tbody>${recs.map((c, i) =>
+      `<tr onclick="ckUseRec(${i})" style="cursor:pointer" title="${zt(c.reason, c.reason_en || c.reason)}"><td><b>${c.long}/${c.short}</b>${c.top ? ' ' + zt('首选', 'first choice') : ''}${c.earnings_in_window ? ` <span class="warn">${zt('中间有财报', 'earnings inside')}</span>` : ''}</td><td>${c.dte}</td><td><b>${c.score}</b></td><td>${fmtUsd(+c.debit, 2)}</td><td>${(+c.rr).toFixed(1)}</td><td class="${c.scores.exec < 50 ? 'warn' : ''}">${c.scores.exec}</td><td>${Number(c.oi_min).toLocaleString('en-US')}</td><td>${c.be_dist_pct == null ? '-' : fmtPct(c.be_dist_pct, 1, true)}</td></tr>`).join('')}</tbody></table>
+    <p class="pm-p">${zt('总分 = 好成交 35%，流动性 30%，赚亏比 20%，合适程度 15%。点一行会填到上面，再做价格检查。', 'Score = easy to fill 35%, liquidity 30%, reward / risk 20%, fit 15%. Click a row to fill it in above and check its price.')}</p></div>`;
 }
 
 async function ckUseRec(i) {
@@ -6643,33 +6923,28 @@ async function ckUseRec(i) {
   if (hdr) hdr.scrollIntoView({behavior: 'smooth', block: 'nearest'});
 }
 
-function _ckCorrColor(p) { return p>=0.7?'#f85149':p>=0.5?'#ff9f0a':p>=0.3?'#d29922':'#3fb950'; }
+// Two stocks that move together are one bet: the more they do, the stronger the yellow.
+function _ckCorrColor(p) { return `rgba(210,153,34,${Math.max(0, Math.min(0.6, (p - 0.3) * 0.9)).toFixed(2)})`; }
 
 // ═══════════════ 流动性体检(全屏:逐行权价网格 + 跨周对比)═══════════════
 let _liqData = null, _liqSide = 'call';
 
 function _liqFmtStrike(s) { if (s == null) return '—'; return (+s).toFixed(2).replace(/\.?0+$/, ''); }
 
-function _liqTierStyle(t) {
-  if (t === 'good') return { bg: 'rgba(63,185,80,.16)', fg: '#3fb950', bd: 'rgba(63,185,80,.4)' };
-  if (t === 'warn') return { bg: 'rgba(210,153,34,.18)', fg: '#e3b341', bd: 'rgba(210,153,34,.45)' };
-  if (t === 'bad')  return { bg: 'rgba(248,81,73,.16)', fg: '#f85149', bd: 'rgba(248,81,73,.4)' };
-  return { bg: 'transparent', fg: '#6e7681', bd: '#30363d' };
-}
+function _liqTierCls(t) { return ['good', 'warn', 'bad'].includes(t) ? 'liq-' + t : ''; }
 
 function openLiquidity(tk) {
   if (!tk) {
     const raw = (document.getElementById('ckTickers') || {}).value || '';
     tk = (raw.trim().split(/\s+/)[0] || '').toUpperCase();
   }
-  if (!tk || /^(MAG7|FAANG|FANG|MAG|SEMIS|INDEX)$/i.test(tk)) {
-    tk = (prompt('输入单个 ticker 做流动性扫描:') || '').trim().toUpperCase();
-  }
-  if (!tk) return;
+  if (/^(MAG7|FAANG|FANG|MAG|SEMIS|INDEX)$/i.test(tk)) tk = '';
   const o = document.getElementById('liquidityOverlay'); if (o) o.style.display = 'block';
   const inp = document.getElementById('liqTicker'); if (inp) inp.value = tk;
   if (typeof appNavInto === 'function') appNavInto();
-  loadLiquidity(tk);
+  if (tk) { loadLiquidity(tk); return; }
+  document.getElementById('liqBody').innerHTML = `<div class="pm-wait">${zt('先填一只股票的代码', 'Enter one ticker first')}</div>`;
+  if (inp) inp.focus();
 }
 
 function closeLiquidity() { const o = document.getElementById('liquidityOverlay'); if (o) o.style.display = 'none'; }
@@ -6678,108 +6953,71 @@ async function loadLiquidity(tk) {
   tk = (tk || (document.getElementById('liqTicker') || {}).value || '').trim().toUpperCase();
   if (!tk) return;
   const body = document.getElementById('liqBody'); if (!body) return;
-  body.innerHTML = '<div style="padding:44px;text-align:center;color:#8b949e">扫描期权链 + 拉报价中…</div>';
+  const say = t => { body.innerHTML = `<div class="pm-wait">${t}</div>`; };
+  const mine = ckTurn('liquidity');
+  say(zt('正在读期权链和报价', 'Loading the option chain and quotes'));
   try {
-    const d = await fetch('/api/checkup/liquidity/' + encodeURIComponent(tk)).then(x => x.json());
-    if (d && d.error) { body.innerHTML = '<div style="padding:30px;color:#f85149;text-align:center">出错: ' + d.error + '</div>'; return; }
+    const d = await askServer('/api/checkup/liquidity/' + encodeURIComponent(tk));
+    if (!mine()) return;
     _liqData = d; _liqSide = 'call';
     _liqRender();
-  } catch (e) { body.innerHTML = '<div style="padding:30px;color:#f85149;text-align:center">请求失败: ' + e + '</div>'; }
+  } catch (e) { if (mine()) say(zt('没扫成：', 'The scan failed: ') + escHtml(e.message)); }
 }
 
 function liqSwitchSide(s) { _liqSide = s; _liqRender(); }
 
 function _liqSyncSideBtns() {
-  const on = 'background:#1f6feb;color:#fff;border:1px solid #1f6feb;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer';
-  const off = 'background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer';
-  const c = document.getElementById('liqSideCall'), p = document.getElementById('liqSidePut');
-  if (c) c.style.cssText = (_liqSide === 'call') ? on : off;
-  if (p) p.style.cssText = (_liqSide === 'put') ? on : off;
+  document.getElementById('liqSideCall').classList.toggle('on', _liqSide === 'call');
+  document.getElementById('liqSidePut').classList.toggle('on', _liqSide === 'put');
 }
 
 function _liqBanner(d) {
   const tv = d.ticker_verdict || {};
-  const m = { good: { c: '#3fb950', bg: 'rgba(63,185,80,.10)', ic: '🟢' },
-              warn: { c: '#e3b341', bg: 'rgba(210,153,34,.10)', ic: '🟡' },
-              bad:  { c: '#f85149', bg: 'rgba(248,81,73,.10)', ic: '🔴' },
-              unknown: { c: '#8b949e', bg: '#161b22', ic: '⚪' } }[tv.tier] || { c: '#8b949e', bg: '#161b22', ic: '⚪' };
-  const note = (d.market_hours === false)
-    ? '<div style="color:#d29922;font-size:11px;margin-top:5px">⚠️ 盘后报价常单边,部分 🔴 可能只是收盘后没双边报价,以开盘为准</div>' : '';
-  return '<div style="border:1px solid ' + m.c + '66;background:' + m.bg + ';border-radius:10px;padding:12px 14px;margin-bottom:12px">'
-    + '<div id="liqVerdictTitle" style="font-size:15px;font-weight:700;color:' + m.c + '">' + m.ic + ' ' + (zt(tv.label, tv.label_en || tv.label) || '—')
-    + (d.earnings_date ? ' <span style="color:#f85149;font-weight:400;font-size:12px">· 财报 ' + d.earnings_date + '</span>' : '') + '</div>'
-    + '<div style="font-size:12px;color:#8b949e;margin-top:3px">' + zt(tv.detail || '', tv.detail_en || tv.detail || '') + '</div>' + note + '</div>';
+  const dot = { good: 'hold', warn: 'near', bad: 'cut' }[tv.tier];
+  return `<div class="pm-sec"><div class="pm-t" id="liqVerdictTitle" style="font-size:15px"><i class="dot ${dot ? 'dot-' + dot : ''}"></i>${zt(tv.label, tv.label_en || tv.label) || '-'}${d.earnings_date ? `<span class="warn">${zt('财报 ', 'earnings ')}${fmtDay(d.earnings_date)}</span>` : ''}</div>
+    <p class="pm-p">${zt(tv.detail || '', tv.detail_en || tv.detail || '')}${d.market_hours === false ? ` <span class="warn">${zt('现在收盘了，报价常常只有一边，红色的格子要等开盘再看。', 'The market is closed and quotes are often one-sided, so look at the red cells again after the open.')}</span>` : ''}</p></div>`;
 }
 
 function _liqGrid(d) {
   const g = d[_liqSide === 'call' ? 'calls' : 'puts'];
   const cols = d.cols || [];
-  if (!g || !g.strikes || !g.strikes.length || !cols.length)
-    return '<div style="color:#6e7681;padding:24px;text-align:center">没有窗口内(ATM-10%~+15%、≤50天)的行权价数据</div>';
-  let h = '<div style="overflow-x:auto;padding-bottom:4px"><table style="border-collapse:separate;border-spacing:3px;font-size:12px">';
-  h += '<tr><th style="position:sticky;left:0;background:#0d1117;z-index:2;text-align:right;padding:4px 8px;color:#8b949e;font-weight:600">行权价</th>';
-  cols.forEach(c => {
-    const wk = c.type && /week/i.test(c.type);
-    h += '<th style="padding:3px 8px;text-align:center;color:#c9d1d9;font-weight:600;min-width:58px">' + c.date.slice(5)
-      + '<div style="font-size:10px;color:' + (wk ? '#d29922' : '#6e7681') + ';font-weight:400">' + c.dte + 'd' + (wk ? zt('·周', ' · weekly') : '') + '</div></th>';
-  });
-  h += '</tr>';
-  g.strikes.forEach((s, ri) => {
-    const atm = (s === d.atm_strike);
-    h += '<tr><td style="position:sticky;left:0;background:#0d1117;z-index:1;text-align:right;padding:4px 8px;white-space:nowrap;color:' + (atm ? '#58a6ff' : '#c9d1d9') + ';font-weight:' + (atm ? 700 : 400) + '">' + _liqFmtStrike(s) + (atm ? ' ◀' : '') + '</td>';
-    const cells = g.cells[ri] || [], best = g.best_col[ri];
-    cells.forEach((cell, ci) => {
-      if (!cell) { h += '<td style="text-align:center;color:#21262d">·</td>'; return; }
-      const st = _liqTierStyle(cell.tier);
-      const txt = (cell.spread_pct == null) ? '单边' : Math.round(cell.spread_pct) + '%';
-      const star = (ci === best) ? '★' : '';
-      const tipQ = 'bid ' + cell.bid + ' / ask ' + cell.ask + ' · mid ' + cell.mid + ' · vol ' + cell.vol + ' · OI ' + cell.oi;
-      const tip = (cell.reasons && cell.reasons.length)
-        ? ztt(tipQ + ' · ' + cell.reasons.join(' · '), tipQ + ' · ' + (cell.reasons_en || cell.reasons).join(' · ')) : tipQ;
-      h += '<td onclick="liqCell(' + ri + ',' + ci + ')" title="' + tip.replace(/"/g, '&quot;') + '" style="cursor:pointer;text-align:center;background:' + st.bg + ';color:' + st.fg + ';border:1px solid ' + st.bd + ';border-radius:5px;padding:4px 6px;min-width:50px;font-weight:' + (star ? 700 : 400) + '">' + star + txt + '</td>';
-    });
-    h += '</tr>';
-  });
-  h += '</table></div>';
-  return h;
+  if (!cols.length) return `<div class="pm-wait">${noChainText()}</div>`;
+  if (!g || !g.strikes || !g.strikes.length || !cols.length) return `<div class="pm-wait">${zt('50 天内、现价附近没有行权价数据', 'No strikes near the price within 50 days')}</div>`;
+  const cell = (c, ri, ci) => {
+    if (!c) return '<td></td>';
+    const quote = 'bid ' + c.bid + ' / ask ' + c.ask + ', mid ' + c.mid + ', vol ' + c.vol + ', OI ' + c.oi;
+    const why = (c.reasons && c.reasons.length) ? ' · ' + zt(c.reasons, c.reasons_en || c.reasons).join(' · ') : '';
+    const best = ci === g.best_col[ri];
+    return `<td class="${_liqTierCls(c.tier)}" onclick="liqCell(${ri},${ci})" title="${quote + why}">${c.spread_pct == null ? zt('单边', 'one side') : best ? `<b>${Math.round(c.spread_pct)}% ★</b>` : Math.round(c.spread_pct) + '%'}</td>`;
+  };
+  return `<div style="overflow-x:auto;padding-bottom:4px"><table class="liq-grid"><tr><th>${zt('行权价', 'Strike')}</th>${cols.map(c =>
+      `<th>${fmtDay(c.date)}<span>${zt(c.dte + ' 天', c.dte + 'd')}${c.type && /week/i.test(c.type) ? zt('，周', ', weekly') : ''}</span></th>`).join('')}</tr>${g.strikes.map((s, ri) =>
+      `<tr><td class="${s === d.atm_strike ? 'at' : ''}">${_liqFmtStrike(s)}</td>${(g.cells[ri] || []).map((c, ci) => cell(c, ri, ci)).join('')}</tr>`).join('')}</table></div>`;
 }
 
 function liqCell(ri, ci) {
   const d = _liqData; if (!d) return;
   const g = d[_liqSide === 'call' ? 'calls' : 'puts'];
-  const cell = (g.cells[ri] || [])[ci]; if (!cell) return;
-  const s = g.strikes[ri], col = (d.cols || [])[ci] || {}, st = _liqTierStyle(cell.tier);
+  const c = (g.cells[ri] || [])[ci]; if (!c) return;
+  const col = (d.cols || [])[ci] || {};
   const wrap = document.getElementById('liqDetailWrap'); if (!wrap) return;
-  let bar = '';
-  if (cell.bid > 0 && cell.ask > 0) {
-    bar = '<div style="margin-top:8px"><div style="display:flex;justify-content:space-between;font-size:11px;color:#8b949e"><span>bid $' + cell.bid + '</span><span>mid $' + cell.mid + '</span><span>ask $' + cell.ask + '</span></div>'
-      + '<div style="position:relative;height:8px;background:#21262d;border-radius:4px;margin-top:3px;overflow:hidden"><div style="position:absolute;inset:0;background:linear-gradient(90deg,#3fb950,#e3b341,#f85149);opacity:.3"></div><div style="position:absolute;left:50%;top:-3px;width:2px;height:14px;background:#58a6ff"></div></div>'
-      + '<div style="font-size:11px;color:#6e7681;margin-top:5px">💡 别直接挂 ask:从 mid $' + cell.mid + ' 往 bid $' + cell.bid + ' 方向试,常能成交在 mid 下方</div></div>';
-  }
-  wrap.innerHTML = '<div style="border:1px solid ' + st.bd + ';background:#161b22;border-radius:8px;padding:10px 12px;margin-bottom:10px">'
-    + '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span style="font-weight:700;color:' + st.fg + '">' + (_liqSide === 'call' ? 'Call' : 'Put') + ' ' + _liqFmtStrike(s) + ' · ' + (col.date || '') + (col.dte != null ? ' (' + col.dte + 'd)' : '') + '</span>'
-    + '<span style="font-size:11px;color:#8b949e">spread ' + (cell.spread_pct == null ? '单边报价' : Math.round(cell.spread_pct) + '% ($' + (cell.spread_abs != null ? cell.spread_abs.toFixed(2) : '-') + ')') + ' · vol ' + cell.vol + ' · OI ' + cell.oi + (cell.iv ? ' · IV ' + cell.iv + '%' : '') + '</span></div>'
-    + (cell.reasons && cell.reasons.length ? '<div style="font-size:11px;color:#e3b341;margin-top:4px">⚠️ ' + zt(cell.reasons, cell.reasons_en || cell.reasons).join(' · ') + '</div>' : '')
-    + bar + '</div>';
+  wrap.innerHTML = `<div class="pm-sec"><div class="pm-t">${_liqFmtStrike(g.strikes[ri])} ${_liqSide === 'call' ? 'Call' : 'Put'} ${fmtDay(col.date || '')}</div><div class="pm-figs">
+      ${rkFig('Bid', fmtUsd(c.bid, 2))}${rkFig(zt('中间价', 'Mid'), fmtUsd(c.mid, 2))}${rkFig('Ask', fmtUsd(c.ask, 2))}
+      ${rkFig(zt('买卖价差', 'Spread'), c.spread_pct == null ? zt('单边', 'one side') : fmtPct(c.spread_pct), '', c.spread_abs != null ? fmtUsd(c.spread_abs, 2) : '')}
+      ${rkFig(zt('今天成交', 'Volume'), Number(c.vol || 0).toLocaleString('en-US'))}${rkFig('OI', Number(c.oi || 0).toLocaleString('en-US'))}${c.iv ? rkFig('IV', c.iv + '%') : ''}</div>
+    ${c.reasons && c.reasons.length ? `<p class="pm-p warn">${zt(c.reasons, c.reasons_en || c.reasons).join(zt('，', ', '))}</p>` : ''}
+    ${c.bid > 0 && c.ask > 0 ? `<p class="pm-p">${zt(`别直接按 ask 买。从中间价 ${fmtUsd(c.mid, 2)} 开始挂，往 bid ${fmtUsd(c.bid, 2)} 那边试，常常能成交。`, `Do not pay the ask. Start at the mid ${fmtUsd(c.mid, 2)} and try toward the bid ${fmtUsd(c.bid, 2)}; it often fills.`)}</p>` : ''}</div>`;
   wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 function _liqCrossWeek(d) {
   const cw = d.cross_week;
   if (!cw || !cw.rows || !cw.rows.length) return '';
-  const cell = (v, color, b) => '<td style="text-align:center;padding:2px 6px;color:' + color + ';font-weight:' + (b ? 700 : 400) + '">' + v + (b ? ' ★' : '') + '</td>';
-  let h = '<div style="border:1px solid #30363d;border-radius:10px;margin-top:16px;overflow:hidden">'
-    + '<div id="liqCrossTitle" style="background:#161b22;padding:9px 12px;font-size:13px;font-weight:600;color:#e6edf3">📊 同一价差跨周对比 <span style="color:#6e7681;font-weight:400;font-size:11px">· ' + _liqFmtStrike(cw.long) + '/+' + cw.width_pct + '% Call Spread · 越低越对、net 越紧越好挂,★=最便宜的周</span></div>'
-    + '<div style="overflow-x:auto;padding:10px 12px"><table style="border-collapse:collapse;font-size:12px"><tr><td style="color:#8b949e;padding:2px 6px">到期</td>';
-  cw.rows.forEach(r => { h += '<td style="text-align:center;padding:2px 6px;color:#c9d1d9">' + r.date.slice(5) + '<div style="font-size:10px;color:#6e7681">' + r.dte + 'd</div></td>'; });
-  h += '</tr><tr><td style="color:#8b949e;padding:2px 6px">腿</td>';
-  cw.rows.forEach(r => { h += '<td style="text-align:center;padding:2px 6px;color:#8b949e;font-size:11px">' + (r.long && r.short ? _liqFmtStrike(r.long) + '/' + _liqFmtStrike(r.short) : '—') + '</td>'; });
-  h += '</tr><tr><td style="color:#8b949e;padding:2px 6px">净付 debit</td>';
-  cw.rows.forEach(r => { h += cell(r.debit == null ? '—' : '$' + r.debit.toFixed(2), r.debit == null ? '#6e7681' : (r.best ? '#3fb950' : '#e6edf3'), r.best); });
-  h += '</tr><tr><td style="color:#8b949e;padding:2px 6px">net 买卖差</td>';
-  cw.rows.forEach(r => { h += '<td style="text-align:center;padding:2px 6px;color:#8b949e">' + (r.net_width == null ? '—' : '$' + r.net_width.toFixed(2)) + '</td>'; });
-  h += '</tr></table></div></div>';
-  return h;
+  const line = (label, f) => `<tr><td>${label}</td>${cw.rows.map(r => `<td class="${r.best ? '' : 'dim'}">${f(r)}</td>`).join('')}</tr>`;
+  return `<div style="margin-top:18px"><div class="pm-t" id="liqCrossTitle">${zt('同一个价差放到不同到期日', 'The same spread at each expiration')}<span>${zt(_liqFmtStrike(cw.long) + ' 起，宽 ' + cw.width_pct + '% 的看涨价差，★ 是最便宜的', 'call spread from ' + _liqFmtStrike(cw.long) + ', ' + cw.width_pct + '% wide; ★ is the cheapest')}</span></div>
+    <div style="overflow-x:auto"><table class="pm-table"><thead><tr><th>${zt('到期', 'Expires')}</th>${cw.rows.map(r => `<th>${fmtDay(r.date)}</th>`).join('')}</tr></thead><tbody>
+    ${line(zt('天数', 'Days'), r => r.dte)}${line(zt('行权价', 'Strikes'), r => r.long && r.short ? _liqFmtStrike(r.long) + '/' + _liqFmtStrike(r.short) : '-')}
+    ${line(zt('付出', 'Debit'), r => r.debit == null ? '-' : r.best ? `<b>${fmtUsd(r.debit, 2)} ★</b>` : fmtUsd(r.debit, 2))}${line(zt('买卖价差', 'Spread'), r => r.net_width == null ? '-' : fmtUsd(r.net_width, 2))}</tbody></table></div></div>`;
 }
 
 function _liqRender() {
@@ -6787,159 +7025,92 @@ function _liqRender() {
   if (!d || !body) return;
   _liqSyncSideBtns();
   const sp = document.getElementById('liqSpot');
-  if (sp) sp.textContent = (d.ticker || '') + (d.spot ? ' $' + d.spot : '') + (d.atm_strike ? '  ATM ' + _liqFmtStrike(d.atm_strike) : '');
+  if (sp) sp.textContent = (d.ticker || '') + (d.spot ? ' ' + fmtUsd(+d.spot, 2) : '');
   body.innerHTML = _liqBanner(d)
-    + '<div style="font-size:11px;color:#6e7681;margin-bottom:8px">🟢 好成交 · 🟡 偏(宽/OI薄/低量) · 🔴 差(单边/极宽,mid难成交) · ★ 该行最佳成交周 · 点格子看真实 bid/ask 区间</div>'
-    + '<div id="liqDetailWrap"></div>'
-    + _liqGrid(d)
-    + _liqCrossWeek(d);
+    + `<p class="pm-p" style="margin:0 0 8px">${zt('每格是买卖价差占中间价的百分比，越小越好成交。', 'Each cell is the bid-ask spread as a share of the mid; smaller fills more easily.')}
+      <i class="liq-key liq-good"></i>${zt('好成交', 'easy')}<i class="liq-key liq-warn"></i>${zt('偏宽或量少', 'wide or thin')}<i class="liq-key liq-bad"></i>${zt('难成交', 'hard')} &nbsp; ★ ${zt('这一行最好的到期日', 'best expiration in the row')}</p>`
+    + '<div id="liqDetailWrap"></div>' + _liqGrid(d) + _liqCrossWeek(d);
 }
 
 function renderCheckupResult(res) {
   const el = document.getElementById('ckPreResult');
-  if (!res || res.error) { el.innerHTML = `<div style="color:#f85149;padding:16px">出错: ${(res && res.error) || '未知'}</div>`; return; }
+  if (!res || res.error) { el.innerHTML = `<div class="pm-wait">${zt('体检没跑成：', 'The checkup failed: ') + escHtml((res && res.error) || zt('没有返回结果', 'no result'))}</div>`; return; }
+  const warnIcon = cls => `<i class="zi s zi-warning ${cls}"></i>`;
+  const text = (f, k) => zt(f[k], f[k + '_en'] || f[k]) || '';
+  const flag = (f, cls) => `<div class="pm-row">${cls ? warnIcon(cls) : ''}<div class="m">${text(f, 'label')}<div>${text(f, 'detail')}${f.hist ? zt('（', ' (') + text(f, 'hist') + zt('）', ')') : ''}</div></div></div>`;
   let h = '';
   const hv = res.hard_violations || [];
-  if (hv.length) {
-    h += `<div style="background:rgba(248,81,73,.1);border:1px solid #f85149;border-radius:8px;padding:11px 13px;margin-bottom:12px">
-      <div style="color:#f85149;font-weight:700;font-size:13px;margin-bottom:5px">🚨 硬违规 ${hv.length} 条 — 强烈建议别开</div>` +
-      hv.map(f => `<div style="font-size:12px;color:#e6edf3;margin-top:3px">${f.icon} <b>${f.label}</b> — ${f.detail}</div>`).join('') + `</div>`;
-  }
-  const c = res.concentration || {};
-  if (c.headline) {
-    const lc = c.level === 'red' ? '#f85149' : c.level === 'warn' ? '#ff9f0a' : '#3fb950';
-    h += `<div style="background:#161b22;border:1px solid #30363d;border-left:3px solid ${lc};border-radius:8px;padding:11px 13px;margin-bottom:12px">
-      <div style="color:${lc};font-weight:700;font-size:13px">集中度 · ${c.headline}</div>
-      <div style="color:#8b949e;font-size:11px;margin-top:4px">加权相关 ${c.weighted_pearson!=null?c.weighted_pearson:'-'} · 候选对SPY beta ${c.candidate_beta!=null?c.candidate_beta:'-'}${c.candidate_internal!=null?(' · 候选彼此相关 '+c.candidate_internal+'(买全套=同一注)'):''}</div></div>`;
-  }
-  const cm = res.comovement || {}; const book = cm.book || []; const rows = cm.rows || [];
-  h += `<div style="margin-bottom:6px;color:#58a6ff;font-weight:600;font-size:13px">① 联动度(候选 × 你的持仓,Pearson;悬停看下尾相关)</div>`;
-  if (rows.length && book.length) {
-    h += `<div style="overflow-x:auto;margin-bottom:12px"><table style="border-collapse:collapse;font-size:11px;width:100%">
-      <thead><tr><th style="text-align:left;padding:4px 8px;color:#8b949e">候选↓ 持仓→</th>` +
-      book.map(b => `<th style="padding:4px 6px;color:#8b949e">${b}</th>`).join('') +
-      `<th style="padding:4px 6px;color:#8b949e">βSPY</th></tr></thead><tbody>`;
-    rows.forEach(r => {
-      if (!r.available) { h += `<tr><td style="padding:4px 8px;color:#8b949e">${r.candidate}</td><td colspan="${book.length+1}" style="color:#6e7681;padding:4px 8px">无历史数据</td></tr>`; return; }
-      const byT = {}; (r.vs_book || []).forEach(v => byT[v.ticker] = v);
-      h += `<tr><td style="padding:4px 8px;color:#e6edf3;font-weight:600">${r.candidate}</td>` +
-        book.map(b => { const v = byT[b];
-          if (!v || v.pearson == null) return `<td style="padding:4px 6px;text-align:center;color:#6e7681">-</td>`;
-          return `<td style="padding:4px 6px;text-align:center;color:${_ckCorrColor(v.pearson)};font-weight:600;cursor:help" data-tip="下尾相关(一起暴跌概率) ${v.tail!=null?v.tail:'-'}">${v.pearson.toFixed(2)}</td>`;
-        }).join('') +
-        `<td style="padding:4px 6px;text-align:center;color:#8b949e">${r.beta!=null?r.beta:'-'}</td></tr>`;
-    });
-    h += `</tbody></table></div>`;
-  } else {
-    h += `<div style="color:#8b949e;font-size:12px;margin-bottom:12px">${book.length?'候选无历史数据':'你当前没有持仓可对比(只看候选自身 beta / 彼此相关)'}</div>`;
-  }
+  if (hv.length) h += `<div class="pm-sec"><div class="pm-t zneg">${zt('违反了 ' + hv.length + ' 条硬规则，别开', hv.length + (hv.length === 1 ? ' hard rule broken' : ' hard rules broken') + ': do not open this')}</div>${hv.map(f => flag(f, 'zneg')).join('')}</div>`;
+
   const p = res.price;
+  if (p && !p.ok) h += `<div class="pm-sec"><div class="pm-t">${zt('价格', 'Price')}</div><p class="pm-p warn">${zt('至少一张合约没有报价，价格没法检查。开盘后再试，或者自己填打算付的价。', 'At least one of the contracts has no quote, so the price could not be checked. Try again after the open, or fill in what you plan to pay.')}</p></div>`;
   if (p && p.ok) {
-    const sc = p.slippage_pct>=10?'#f85149':p.slippage_pct>=5?'#ff9f0a':'#3fb950';
-    const rc = (p.rr!=null && p.rr<1.5)?'#ff9f0a':'#3fb950';
-    const card = (x) => `<div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:8px 12px">${x}</div>`;
-    h += `<div style="margin-bottom:6px;color:#58a6ff;font-weight:600;font-size:13px">③ 价格合理性</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;font-size:12px;color:#c9d1d9">` +
-      card(`理论中间价 <b style="color:#e6edf3">$${p.theo_mid!=null?p.theo_mid:'-'}</b>`) +
-      card(`你付 <b style="color:#e6edf3">$${p.net_price}</b> · 滑点 <b style="color:${sc}">${p.slippage_pct!=null?(p.slippage_pct>=0?'+':'')+p.slippage_pct+'%':'-'}</b>`) +
-      card(`赔率 R:R <b style="color:${rc}">${p.rr!=null?p.rr:'-'}</b>`) +
-      card(`max盈 <b style="color:#3fb950">$${p.max_profit}</b> / max亏 <b style="color:#f85149">$${p.max_loss}</b>`) +
-      card(`BE离现价 ${p.dist_be_pct!=null?p.dist_be_pct+'%':'-'} (${p.otm_sigma!=null?p.otm_sigma+'σ':'-'})`) +
-      `</div>`;
+    h += `<div class="pm-sec"><div class="pm-t">${zt('价格', 'Price')}</div><div class="pm-figs">
+      ${rkFig(zt('理论中间价', 'Theoretical mid'), p.theo_mid != null ? fmtUsd(+p.theo_mid, 2) : '-')}
+      ${rkFig(zt('你付', 'You pay'), fmtUsd(+p.net_price, 2), p.slippage_pct >= 5 ? 'warn' : '', p.slippage_pct != null ? zt('比中间价 ', 'against the mid ') + fmtPct(p.slippage_pct, 1, true) : '')}
+      ${rkFig(zt('赚亏比', 'Reward / risk'), p.rr != null ? p.rr : '-', p.rr != null && p.rr < 1.5 ? 'warn' : '')}
+      ${rkFig(zt('最大盈利', 'Max profit'), fmtUsd(+p.max_profit))}${rkFig(zt('最大亏损', 'Max loss'), fmtUsd(-Math.abs(+p.max_loss)))}
+      ${rkFig(zt('离盈亏平衡', 'To breakeven'), p.dist_be_pct != null ? fmtPct(+p.dist_be_pct, 1, true) : '-', '', p.otm_sigma != null ? p.otm_sigma + 'σ' : '')}</div></div>`;
   }
+
   const flags = res.mirror || [];
-  const auto = flags.filter(f => f.severity !== 'selfcheck');
-  const self = flags.filter(f => f.severity === 'selfcheck');
-  h += `<div style="margin-bottom:6px;color:#58a6ff;font-weight:600;font-size:13px">② 错误镜子</div>`;
-  if (auto.length) {
-    h += auto.map(f => { const col = f.severity === 'red' ? '#f85149' : '#ff9f0a';
-      return `<div style="display:flex;gap:8px;padding:8px 10px;border:1px solid #30363d;border-left:3px solid ${col};border-radius:6px;margin-bottom:5px;background:#161b22">
-        <span>${f.icon}</span><div style="flex:1"><span style="color:${col};font-weight:600;font-size:12px">${f.label}</span>
-        <div style="color:#c9d1d9;font-size:11px;margin-top:1px">${f.detail}</div>${f.hist?`<div style="color:#8b949e;font-size:10px;margin-top:2px">〔${f.hist}〕</div>`:''}</div></div>`;
-    }).join('');
-  } else {
-    h += `<div style="color:#3fb950;font-size:12px;padding:4px 0 8px">✅ 自动检查没发现硬伤</div>`;
-  }
-  if (self.length) {
-    h += `<div style="margin:10px 0 6px;color:#8b949e;font-weight:600;font-size:12px">开单前自检(把你的历史代价怼出来)</div>`;
-    h += self.map(f => `<div style="display:flex;gap:8px;padding:5px 10px;font-size:11px;color:#8b949e">
-      <span>${f.icon}</span><div style="flex:1"><b style="color:#c9d1d9">${f.label}</b> ${f.detail}${f.hist?`<span style="color:#f85149"> 〔${f.hist}〕</span>`:''}</div></div>`).join('');
-  }
+  // a broken hard rule is listed above already
+  const auto = flags.filter(f => f.severity !== 'selfcheck' && !hv.some(v => v.label === f.label)), self = flags.filter(f => f.severity === 'selfcheck');
+  h += `<div class="pm-sec"><div class="pm-t">${zt('和你以前的错比', 'Against your past mistakes')}</div>${auto.length ? auto.map(f => flag(f, f.severity === 'red' ? 'zneg' : 'warn')).join('') : `<p class="pm-p">${hv.length ? zt('没有别的问题', 'Nothing else found') : zt('没有发现问题', 'Nothing found')}</p>`}</div>`;
+
+  const c = res.concentration || {}, cm = res.comovement || {}, book = cm.book || [], rows = cm.rows || [];
+  h += `<div class="pm-sec"><div class="pm-t">${zt('和现有持仓一起涨跌的程度', 'How closely it moves with what you hold')}<span>${zt('1 是完全一样，黄色越深越像', '1 is identical; deeper yellow is closer')}</span></div>`;
+  if (c.headline) h += `<p class="pm-p" style="margin:0 0 8px">${c.level === 'red' || c.level === 'warn' ? warnIcon('warn') + ' ' : ''}<b>${text(c, 'headline')}</b> ${zt('平均相关 ', 'average correlation ')}${c.weighted_pearson != null ? c.weighted_pearson : '-'}，beta ${c.candidate_beta != null ? c.candidate_beta : '-'}${c.candidate_internal != null ? zt('，候选之间 ' + c.candidate_internal, ', between the candidates ' + c.candidate_internal) : ''}</p>`.replace('，beta', zt('，对 SPY 的 beta', ', beta to SPY'));
+  if (rows.length && book.length) {
+    h += `<div style="overflow-x:auto"><table class="pm-table"><thead><tr><th></th>${book.map(b => `<th>${b}</th>`).join('')}<th>${zt('对 SPY 的 beta', 'Beta to SPY')}</th></tr></thead><tbody>${rows.map(r => {
+      if (!r.available) return `<tr><td>${r.candidate}</td><td colspan="${book.length + 1}" class="dim">${zt('没有历史数据', 'no history')}</td></tr>`;
+      const byT = {}; (r.vs_book || []).forEach(v => byT[v.ticker] = v);
+      return `<tr><td><b>${r.candidate}</b></td>${book.map(b => { const v = byT[b];
+        return !v || v.pearson == null ? '<td class="dim">-</td>' : `<td style="background:${_ckCorrColor(v.pearson)}" data-tip="${zt('一起暴跌的程度 ', 'falling together in a crash ')}${v.tail != null ? v.tail : '-'}">${v.pearson.toFixed(2)}</td>`;
+      }).join('')}<td>${r.beta != null ? r.beta : '-'}</td></tr>`;
+    }).join('')}</tbody></table></div>`;
+  } else h += `<p class="pm-p">${book.length ? zt('候选没有历史数据', 'No history for this candidate') : zt('现在没有持仓可以比', 'You hold nothing to compare it with')}</p>`;
+  h += '</div>';
+  if (self.length) h += `<div class="pm-sec"><div class="pm-t">${zt('开仓前问自己', 'Ask yourself before opening')}</div>${self.map(f => flag(f)).join('')}</div>`;
   el.innerHTML = h;
 }
 
 function renderExitAdvisor() {
   const el = document.getElementById('ckPosResult'); if (!el) return;
   const strats = (typeof RAW_DATA !== 'undefined' && RAW_DATA.strategies) || [];
-  if (!strats.length) { el.innerHTML = '<div style="padding:30px;text-align:center;color:#8b949e">暂无持仓</div>'; return; }
+  if (!strats.length) { el.innerHTML = `<div class="pm-wait">${zt('还没有持仓', 'No positions yet')}</div>`; return; }
   const rows = strats.map((s, i) => {
     const a = analyzeStrategy(s);
-    const be = a.breakevens || []; let bePct = null;
-    if (be.length && s.current_price > 0) {
-      let c = be[0]; be.forEach(b => { if (Math.abs(b - s.current_price) < Math.abs(c - s.current_price)) c = b; });
-      bePct = (c - s.current_price) / s.current_price * 100;
-    }
-    const ev = ckExitVerdict(a.unrealizedPnl, a.maxProfit, s.dte, a.unrealizedPct);
-    const strikes = s.legs.map(l => l.strike).sort((x, y) => x - y).join('/');
-    const risk = (a.maxLoss == null || a.maxLoss <= -1e9) ? 0 : Math.abs(a.maxLoss);
+    const ev = ckExitVerdict(a.unrealizedPnl, a.maxProfit, daysLeft(s.expiration), a.unrealizedPct);
     // 进度 = 盈利占【最大利润】% / 亏损占【最大亏损】%(与 ckExitVerdict 止盈判定、主表 Progress 列同口径)。
     // 止盈看这个,不是 total return(浮盈/净权利金)—— 后者会高估离封顶的距离、容易提前喊止盈。
     const pg = _dashProg({pnl: a.unrealizedPnl, maxProfit: a.maxProfit, maxLoss: a.maxLoss});
-    return {i, ev, risk, name: `${s.underlying} ${strikes} ${s.name}`, pct: a.unrealizedPct,
-            progPct: pg.avail ? pg.pct : null, dte: s.dte, cop: a.cop, bePct};
+    return {i, ev, group: exitGroup(ev.code), risk: a.maxLoss <= -1e9 ? null : Math.abs(a.maxLoss || 0),
+            ticker: s.underlying, rest: nameAndCode(s) + ' ' + s.legs.map(l => l.strike).sort((x, y) => x - y).join('/'),
+            pct: a.unrealizedPct, prog: pg.avail ? pg.pct : null, dte: daysLeft(s.expiration), cop: a.cop};
   });
-  const order = {cut:0, near:1, hold:2, tp:3};
-  rows.sort((x, y) => (order[x.ev.code] - order[y.ev.code]) || ((x.cop||999) - (y.cop||999)));
-  const cnt = {cut:0, near:0, tp:0, hold:0}; rows.forEach(r => cnt[r.ev.code]++);
-  const sevColor = {bad:'#f85149', warn:'#ff9f0a', good:'#3fb950', ok:'#8b949e'};
-  // ── 交易规律卡 + 当前账户体检(纯展示,无 alert;口径=30万票×3年开法回测 + 组合 MC 仓位实验)──
-  const _NLV = liveNLV();
-  const _deployed = rows.reduce((s, r) => s + r.risk, 0);
-  const _largest = rows.reduce((m, r) => Math.max(m, r.risk), 0);
-  const _depPct = _NLV > 0 ? _deployed / _NLV * 100 : null;
-  const _bigPct = _NLV > 0 ? _largest / _NLV * 100 : null;
-  const _col = (v, g, y) => v == null ? '#8b949e' : (v <= g ? '#3fb950' : (v <= y ? '#ff9f0a' : '#f85149'));
-  const _pj = v => v == null ? '—' : v.toFixed(0) + '%';
-  const _perLo = _NLV > 0 ? '$' + Math.round(_NLV * 0.03).toLocaleString() : '—';
-  const _perHi = _NLV > 0 ? '$' + Math.round(_NLV * 0.05).toLocaleString() : '';
-  let h = `<div style="border:1px solid #30363d;border-radius:10px;overflow:hidden;margin-bottom:14px">
-      <div style="background:#161b22;padding:8px 12px;font-size:12px;font-weight:700;color:#e6edf3">📋 交易规律 <span style="font-weight:400;color:#6e7681;font-size:11px">· 30万票×3年开法 + 组合 MC 仓位回测验证</span></div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;font-size:11.5px">
-        <div style="padding:10px 12px;border-right:1px solid #21262d;line-height:1.8">
-          <div><b style="color:#58a6ff">开法</b> ATM · 35-45 DTE · 10%宽<br><span style="color:#6e7681">避深 ITM(资金低效)/远 OTM(彩票单)</span></div>
-          <div style="margin-top:7px"><b style="color:#58a6ff">出场</b> 90%最大利润止盈 · <b style="color:#3fb950">不止损</b> · 否则持到期</div>
-        </div>
-        <div style="padding:10px 12px;line-height:1.8">
-          <div><b style="color:#58a6ff">每单</b> ${zt(`3-5% NLV (${_perLo}–${_perHi}) · 同时 ≤10-12 仓`, `3–5% of NLV (${_perLo}–${_perHi}) · ≤10–12 positions at once`)}</div>
-          <div style="margin-top:7px"><b style="color:#58a6ff">现金</b> 部署 ≤60%(顶 70%)、留 40%+ 现金<br><span style="color:#6e7681">现金即对冲,别买 put(回测:常年放血、不降回撤)</span></div>
-        </div>
-      </div>
-      <div style="display:flex;border-top:1px solid #21262d;background:#0d1117;font-size:11px">
-        <div style="flex:1;padding:8px 12px;text-align:center;border-right:1px solid #21262d">
-          <div style="color:#6e7681">当前部署</div><div style="font-size:17px;font-weight:700;color:${_col(_depPct,60,70)}">${_pj(_depPct)}</div><div style="color:#6e7681;font-size:10px">目标 ≤60%</div></div>
-        <div style="flex:1;padding:8px 12px;text-align:center;border-right:1px solid #21262d">
-          <div style="color:#6e7681">单笔最大</div><div style="font-size:17px;font-weight:700;color:${_col(_bigPct,5,8)}">${_pj(_bigPct)}</div><div style="color:#6e7681;font-size:10px">目标 ≤5%</div></div>
-        <div style="flex:1;padding:8px 12px;text-align:center">
-          <div style="color:#6e7681">持仓数</div><div style="font-size:17px;font-weight:700;color:#e6edf3">${rows.length}</div><div style="color:#6e7681;font-size:10px">目标 10-12</div></div>
-      </div>
-    </div>`;
-  h += `<div style="display:flex;gap:14px;margin-bottom:12px;font-size:12px;font-weight:600">
-    <span style="color:#f85149">🔴 深亏 ${cnt.cut}</span><span style="color:#3fb950">🔵 止盈 ${cnt.tp}</span>
-    <span style="color:#ff9f0a">🟡 接近 ${cnt.near}</span><span style="color:#8b949e">🟢 持有 ${cnt.hold}</span></div>`;
-  h += rows.map(r => {
-    const col = sevColor[r.ev.sev];
-    return `<div onclick="closeCheckup();enterDetail(${r.i})" style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid #30363d;border-left:3px solid ${col};border-radius:8px;margin-bottom:6px;cursor:pointer;background:#161b22">
-      <span style="font-size:18px">${r.ev.emoji}</span>
-      <div style="flex:1;min-width:0">
-        <div style="color:#e6edf3;font-size:13px;font-weight:600">${r.name}</div>
-        <div style="color:#8b949e;font-size:11px;margin-top:2px">${r.ev.reason}</div>
-      </div>
-      <div style="text-align:right;font-size:11px;color:#8b949e;white-space:nowrap">
-        <div title="盈利占【最大利润】% · 亏损占【最大亏损】%(与下方止盈判定同口径,不是 total return)" style="color:${(r.progPct!=null&&r.progPct<0)?'#f85149':'#3fb950'};font-weight:700">${r.progPct!=null ? ((r.progPct>=0?'+':'') + r.progPct.toFixed(0) + '% <span style="font-weight:400;color:#6e7681;font-size:10px">' + (r.progPct>=0?'最大利润':'最大亏损') + '</span>') : '<span style="color:#6e7681">最大利润 —</span>'}</div>
-        <div>总收益 ${r.pct>=0?'+':''}${r.pct.toFixed(0)}% · COP ${r.cop!=null?r.cop.toFixed(0):'-'}% · ${Math.round(r.dte)}d</div>
-      </div></div>`;
-  }).join('');
-  el.innerHTML = h;
+  const order = {cut: 0, near: 1, hold: 2, tp: 3};
+  rows.sort((x, y) => (order[x.group] - order[y.group]) || ((x.cop||999) - (y.cop||999)));
+  // ── 交易规律 + 当前账户(纯展示,无 alert;口径=30万票×3年开法回测 + 组合 MC 仓位实验)──
+  const NLV = liveNLV();
+  const share = v => NLV > 0 ? v / NLV * 100 : null;
+  const open = rows.filter(r => r.risk == null).map(r => r.ticker).join(' ');
+  const used = open ? Infinity : share(rows.reduce((s, r) => s + r.risk, 0)), biggest = open ? Infinity : share(rows.reduce((m, r) => Math.max(m, r.risk), 0));
+  const part = v => v === Infinity ? '∞' : fmtPct(v), goal = t => open ? zt(open + ' 的亏损没有上限', 'no limit to the loss on ' + open) : t;
+  const size = NLV > 0 ? zt('，就是 ', ', ') + '<span class="mine">' + fmtUsd(NLV * 0.03) + zt(' 到 ', ' to ') + fmtUsd(NLV * 0.05) + '</span>' : '';
+  const rule = (k, v) => `<div class="pm-row"><b style="width:56px">${k}</b><div class="m"><div>${v}</div></div></div>`;
+  el.innerHTML = `<div class="pm-sec">${rows.map(r => `<div class="pm-row go" onclick="closeCheckup();enterDetail(${r.i})"><i class="dot dot-${r.group}"></i>
+      <div class="m"><b>${r.ticker}</b> ${r.rest}<div>${zt(r.ev.label, r.ev.label_en)}${zt('：', ': ')}${r.ev.reason}</div></div>
+      <div class="r"><b class="${gainCls(r.prog)}">${r.prog == null ? '-' : fmtPct(r.prog, 0, true)}</b> ${r.prog == null ? '' : r.prog >= 0 ? zt('占最大盈利', 'of max profit') : zt('占最大亏损', 'of max loss')}<br>${zt('收益 ', 'return ')}${fmtPct(r.pct, 0, true)}${zt('，盈利概率 ', ', chance ')}${fmtPct(r.cop)}${zt('，剩 ' + Math.round(r.dte) + ' 天', ', ' + Math.round(r.dte) + ' days left')}</div></div>`).join('')}</div>
+    <div class="pm-sec"><div class="pm-t">${zt('账户现在', 'The account now')}</div><div class="pm-figs">
+      ${rkFig(zt('最多会亏掉净值的', 'Share of NLV at risk'), part(used), used > 60 ? 'warn' : '', goal(zt('目标 60% 以内', 'target 60% or less')))}
+      ${rkFig(zt('最大的一笔', 'Largest position'), part(biggest), biggest > 5 ? 'warn' : '', goal(zt('目标 5% 以内', 'target 5% or less')))}
+      ${rkFig(zt('持仓数', 'Positions'), rows.length, '', zt('目标 10 到 12 个', 'target 10 to 12'))}</div></div>
+    <div class="pm-sec"><div class="pm-t">${zt('开仓和出场的规矩', 'Rules for opening and closing')}<span>${zt('来自 3 年、30 万个价差的回测', 'from a backtest of 300,000 spreads over 3 years')}</span></div>
+      ${rule(zt('开仓', 'Open'), zt('平值附近，35 到 45 天，宽 10%。不买太深的实值，也不买太远的虚值。', 'At the money, 35 to 45 days, 10% wide. Not deep in the money, not far out of it.'))}
+      ${rule(zt('出场', 'Close'), zt('赚到最大盈利的 90% 就收，不止损，否则拿到到期。', 'Take 90% of the max profit, no stop-loss, otherwise hold to expiration.'))}
+      ${rule(zt('每单', 'Size'), zt('净值的 3% 到 5%' + size + '，同时不超过 10 到 12 个。', '3% to 5% of NLV' + size + '; no more than 10 to 12 at once.'))}
+      ${rule(zt('现金', 'Cash'), zt('留 40% 以上。急跌时靠现金，不靠买 put。', 'Keep 40% or more. Cash is the protection in a crash, not bought puts.'))}</div>`;
 }
 
 function openAlertPanel() {
@@ -6961,9 +7132,9 @@ function openAlertPanel() {
   // Update permission status
   const ps = document.getElementById('alertPermStatus');
   if ('Notification' in window) {
-    ps.textContent = 'Permission: ' + Notification.permission;
+    ps.textContent = _permText(Notification.permission);
   } else {
-    ps.textContent = 'Notifications not supported';
+    ps.textContent = zt('这个浏览器不支持通知', 'This browser cannot show notifications');
   }
   document.getElementById('alertOverlay').style.display = 'block';
 }
@@ -6975,23 +7146,34 @@ function closeAlertPanel() {
 // (toggleCustomAlert removed — per-position SL/TP overrides retired with the
 //  consolidation to the single regime take-profit guard.)
 
+function _permText(p) {
+  return p === 'granted' ? zt('浏览器通知已允许', 'Browser notifications are on')
+    : p === 'denied' ? zt('浏览器通知被拒绝了，要去浏览器设置里打开', 'Browser notifications are blocked: turn them on in the browser settings')
+    : zt('还没允许浏览器通知', 'Browser notifications are not on yet');
+}
 function requestNotifyPermission() {
   if ('Notification' in window) {
     Notification.requestPermission().then(p => {
-      document.getElementById('alertPermStatus').textContent = 'Permission: ' + p;
+      document.getElementById('alertPermStatus').textContent = _permText(p);
     });
   }
 }
 
+// A toast stays for 15 seconds and comes once a day, so it waits for the session and for someone to look:
+// one that came at midnight, or in a hidden window, was gone for that day. The server pushes on its own.
+function alertsMayShow(now) {
+  if (!_alertCfg || !_alertCfg.enabled || _alertCfg.muted || document.hidden) return false;
+  now = now || Date.now();
+  const iso = nyDay(now), close = nyClose(iso).getTime();
+  return isTradingDay(iso) && now >= close - 6.5 * 3600000 && now <= close;
+}
+
 function checkAlerts(strategies) {
-  if (!_alertCfg.enabled) return;
-  // Trading days only — no weekend alerts (markets closed, nothing actionable).
-  const _d = new Date();
-  if (_d.getDay() < 1 || _d.getDay() > 5) return;  // Sat/Sun → fully silent
+  if (!alertsMayShow()) return;
   // At most ONE alert per ticker per type per calendar day (SL / TP / exit all
   // share this). `fired` resets each new day, so a position sitting past a
   // threshold pings once a day, not every few minutes.
-  const today = _d.getFullYear() + '-' + (_d.getMonth() + 1) + '-' + _d.getDate();
+  const today = nyDay(Date.now());
   if (!_alertCfg.fired || _alertCfg.fired._day !== today) _alertCfg.fired = { _day: today };
   const once = (key, fn) => {
     if (_alertCfg.fired[key]) return;
@@ -7020,9 +7202,9 @@ function checkAlerts(strategies) {
     }
     // 唯一止盈:regime 自适应(牛 70 / 震荡 50 软档),进软档就提醒;无成本止损,借方价差不止损。
     const exCfg = _alertCfg.exit;
-    const _mp = (a.maxProfit > 0 && a.maxProfit < 1e9) ? (a.unrealizedPnl / a.maxProfit) : null;
+    const _mp = (a.unrealizedPnl != null && a.maxProfit > 0 && a.maxProfit < 1e9) ? (a.unrealizedPnl / a.maxProfit) : null;
     if (exCfg && exCfg.enabled !== false && _mp != null && _mp >= _ckBand().soft) {
-      gate(tk + '_exit', () => fireExitAlert(tk, _mp, a.dte));
+      gate(tk + '_exit', () => fireExitAlert(tk, _mp, daysLeft(s.expiration)));   // whole days, as in the list and the server's push
     }
   });
 }
@@ -7044,30 +7226,27 @@ function _alertBeep() {
     o.start(); o.stop(ctx.currentTime + 0.36);
   } catch (e) {}
 }
+function posToast(kind, title, body) {
+  const box = document.getElementById('alertToasts');
+  if (!box) return;
+  const t = document.createElement('div');
+  t.className = 'pm-toast ' + kind;
+  t.innerHTML = '<b>' + title + '</b>' + body;
+  box.appendChild(t);
+  setTimeout(() => t.remove(), 15000);
+}
 function fireExitAlert(ticker, prog, dte) {
   const b = _ckBand(); const forcedPct = Math.round(b.forced * 100);
   const shortT = (dte != null && dte < (b.dte_gate || 20));
   const forced = (prog >= (shortT ? b.soft : b.forced));
-  const act = forced ? '强制止盈' : '止盈';
-  const title = (forced ? '🔴 ' : '🔵 ') + ticker + ' ' + act;
-  const tail = forced ? (shortT ? zt('剩' + Math.round(dte) + '天时间不多 — 现在就平', 'only ' + Math.round(dte) + ' days left — close now') : zt('现在就平、别再等', "close now, don't wait"))
-                      : zt('建议落袋;到 ' + forcedPct + '% 强制', 'bank it; forced at ' + forcedPct + '%');
-  const bodyTxt = zt('已吃到 ' + (prog * 100).toFixed(0) + '% 最大利润 · 还 ' + Math.round(dte) + ' 天 · ' + b.label + b.zone + '区 — ' + tail,
-                     (prog * 100).toFixed(0) + '% of max profit captured · ' + Math.round(dte) + ' days left · ' + b.label_en + ' ' + b.zone + ' zone — ' + tail);
+  const tail = forced ? (shortT ? zt('时间不多，现在就平', 'little time left, close now') : zt('现在就平', 'close now'))
+                      : zt('可以收了，到 ' + forcedPct + '% 强制平', 'bank it; forced at ' + forcedPct + '%');
   // 系统级 macOS 通知现在【只】由后端 exit_alert_loop 发(osascript),无论 PWA
   // 前台 / 后台 / 完全关闭都会响 —— 后台标签的 JS 定时器被浏览器节流/挂起,客户端
   // 推送本就不可靠。这里只在你正盯着页面时弹个即时 in-page toast(前台便利),
-  // 不再发原生通知,免得和后端那条重复。title/bodyTxt 仍用于下面的 toast。
-  // In-page toast — large, red, glowing.
-  const toasts = document.getElementById('alertToasts');
-  if (toasts) {
-    const toast = document.createElement('div');
-    toast.style.cssText = 'padding:14px 18px;border-radius:10px;background:rgba(45,10,10,0.97);border:2px solid #ff3b30;backdrop-filter:blur(8px);box-shadow:0 0 24px rgba(255,59,48,0.55);animation:slideIn 0.3s ease;min-width:300px';
-    toast.innerHTML = '<div style="font-weight:800;color:' + (forced ? '#ff3b30' : '#3fb950') + ';font-size:15px;letter-spacing:0.3px">' + title + '</div>' +
-                      '<div style="color:#fff;font-size:13px;margin-top:4px;font-weight:600">' + bodyTxt + '</div>';
-    toasts.appendChild(toast);
-    setTimeout(() => toast.remove(), 15000);
-  }
+  // 不再发原生通知,免得和后端那条重复。
+  posToast('', ticker + ' ' + (forced ? zt('强制止盈', 'forced take-profit') : zt('到止盈线', 'at the take-profit line')),
+    zt('赚到最大盈利的 ' + (prog * 100).toFixed(0) + '%，还有 ' + Math.round(dte) + ' 天：', (prog * 100).toFixed(0) + '% of max profit, ' + Math.round(dte) + ' days left: ') + tail);
   // (sound intentionally removed — silent notifications)
 }
 
@@ -7093,20 +7272,12 @@ document.addEventListener('mouseout', function (e) {
 // 概率止损告警 — COP 太低、数学上难翻盘(与亏损%无关)。红色,区别于止盈警戒。
 // 客户端 once/天/票;PWA 开着时提醒(服务端关着也推是后续,需服务端 COP)。
 function fireCutAlert(ticker, cop, dte, reason) {
-  const title = '🔴 ' + ticker + ' 止损信号';
-  const bodyTxt = reason || ('COP ' + (cop != null ? cop.toFixed(0) : '-') + '%,概率太小');
+  const title = ticker + zt(' 止损信号', ' stop-loss signal');
+  const bodyTxt = reason || zt('盈利概率只有 ', 'chance of profit is only ') + (cop != null ? cop.toFixed(0) : '-') + '%';
   if ('Notification' in window && Notification.permission === 'granted') {
     try { new Notification(title, { body: bodyTxt, icon: '/icon.svg', tag: ticker + '_CUT', requireInteraction: true }); } catch (e) {}
   }
-  const toasts = document.getElementById('alertToasts');
-  if (toasts) {
-    const toast = document.createElement('div');
-    toast.style.cssText = 'padding:14px 18px;border-radius:10px;background:rgba(45,10,10,0.97);border:2px solid #f85149;backdrop-filter:blur(8px);box-shadow:0 0 24px rgba(248,81,73,0.5);animation:slideIn 0.3s ease;min-width:300px';
-    toast.innerHTML = '<div style="font-weight:800;color:#f85149;font-size:15px">🔴 ' + ticker + ' 止损信号</div>' +
-                      '<div style="color:#fff;font-size:13px;margin-top:4px;font-weight:600">' + bodyTxt + '</div>';
-    toasts.appendChild(toast);
-    setTimeout(() => toast.remove(), 15000);
-  }
+  posToast('bad', title, bodyTxt);
 }
 
 // ── Credit-spread direction-mistake helpers ──
@@ -7129,36 +7300,27 @@ function isCreditVertical(strat) {
 
 // Toggle the red "opened as a credit spread" banner above the legs detail for
 // the currently-selected strategy. Called from renderStrategy + renderPositionsLive.
+// Toggle the "opened as a credit spread" line above the header for the
+// currently-selected strategy. Called from renderStrategy + renderPositionsLive.
 function updateCreditSpreadBanner(strat) {
   const el = document.getElementById('creditSpreadBanner');
   if (!el) return;
-  if (strat && isCreditVertical(strat)) {
-    let credit = 0;
-    strat.legs.forEach(l => { credit += (+l.entry || 0) * (+l.qty || 0) * (+l.mult || 100); });
-    credit = Math.abs(credit);
-    el.style.cssText = 'margin-bottom:10px;padding:10px 14px;border-radius:8px;background:rgba(255,159,10,0.10);border:1px solid #ff9f0a;color:#ffd60a;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px';
-    el.innerHTML = '⚠️ <span>这是一个 <b>Credit Spread</b>（净收 +$' + credit.toFixed(2) +
-      '）— 如果你本想开 <b>Debit</b>，方向开反了，请检查！</span>';
-    el.style.display = 'flex';
-  } else {
-    el.style.display = 'none';
-  }
+  if (!strat || !isCreditVertical(strat)) { el.style.display = 'none'; return; }
+  let credit = 0;
+  strat.legs.forEach(l => { credit += (+l.entry || 0) * (+l.qty || 0) * (+l.mult || 100); });
+  const took = `<span class="mine">${fmtUsd(Math.abs(credit), 2)}</span>`;
+  const html = `<i class="zi s zi-warning"></i><span>${zt(`这个价差开仓时收了 ${took}。如果你本来想付钱买价差，方向就开反了。`, `This spread took in ${took} when it was opened. If you meant to pay for a spread, the direction is wrong.`)}</span>`;
+  if (el._html !== html) { el._html = html; el.innerHTML = html; }
+  el.style.display = 'flex';
 }
 
 // In-page warning toast when a credit vertical is detected while the PWA is open
 // (the server fires the OS-level push). Toast-only here to avoid a double OS
 // notification. Mirrors fireExitAlert styling, amber instead of red.
+// In-page toast when a credit vertical is detected while the PWA is open
+// (the server fires the OS-level push), so there is no second OS notification.
 function fireCreditSpreadAlert(ticker, name) {
-  const bodyTxt = (name || '') + ' — 收了净权利金，方向可能开反了，去检查仓位';
-  const toasts = document.getElementById('alertToasts');
-  if (toasts) {
-    const toast = document.createElement('div');
-    toast.style.cssText = 'padding:14px 18px;border-radius:10px;background:rgba(50,35,5,0.97);border:2px solid #ff9f0a;backdrop-filter:blur(8px);box-shadow:0 0 24px rgba(255,159,10,0.5);animation:slideIn 0.3s ease;min-width:300px';
-    toast.innerHTML = '<div style="font-weight:800;color:#ff9f0a;font-size:15px">⚠️ ' + ticker + ' 开成 Credit Spread?</div>' +
-                      '<div style="color:#fff;font-size:13px;margin-top:4px;font-weight:600">' + bodyTxt + '</div>';
-    toasts.appendChild(toast);
-    setTimeout(() => toast.remove(), 15000);
-  }
+  posToast('warn', ticker + zt(' 开成了收钱的价差', ' opened as a credit spread'), (name || '') + zt('：开仓时收了钱，方向可能反了', ': it took in money when opened, so the direction may be wrong'));
 }
 
 // Load config on startup
@@ -7166,167 +7328,125 @@ loadAlertConfig();
 
 // ── Color helpers ──
 function pnlColor(val, maxAbs) {
-  if (maxAbs === 0) return 'rgba(30,35,42,0.6)';
-  // Heat-map gradient — fades to dark grey near zero, saturated bright
-  // green/red at the extremes (matches Strategy Builder's table). √ratio
-  // gives perceptual easing so the middle range still gets visible color.
-  const ratio = Math.min(1, Math.abs(val) / maxAbs);
-  const e = Math.sqrt(ratio);
-  if (val > 0) {
-    const r = Math.round(20 + (63 - 20) * e);
-    const g = Math.round(40 + (185 - 40) * e);
-    const b = Math.round(30 + (80 - 30) * e);
-    const a = (0.10 + 0.85 * e).toFixed(3);
-    return `rgba(${r},${g},${b},${a})`;
-  } else if (val < 0) {
-    const r = Math.round(40 + (248 - 40) * e);
-    const g = Math.round(20 + (81 - 20) * e);
-    const b = Math.round(20 + (73 - 20) * e);
-    const a = (0.10 + 0.85 * e).toFixed(3);
-    return `rgba(${r},${g},${b},${a})`;
-  }
-  return 'rgba(30,35,42,0.6)';
+  if (!maxAbs || !val) return 'rgba(24,28,64,0.6)';
+  // Fades to the page near zero. √ratio gives the middle of the range visible color. The base colors are
+  // --gain and --loss, dark enough for the white numbers on them (4.5:1 and more).
+  const e = Math.sqrt(Math.min(1, Math.abs(val) / maxAbs));
+  const a = (0.12 + 0.88 * e).toFixed(3);
+  return val > 0 ? `rgba(0,136,42,${a})` : `rgba(190,0,42,${(a * 0.8).toFixed(3)})`;
 }
 
 // ── Table rendering ──
-function renderTable(strat, analysis, iv) {
-  document.getElementById('tableView').style.display = '';
-  document.getElementById('graphView').style.display = 'none';
-  document.getElementById('dateSliderWrap').style.display = 'none';
-
-  const matrix = computePLMatrix(strat, state.rangePct, iv);
-  const table = document.getElementById('plTable');
-  const netDebit = Math.abs(analysis.netDebit);
-
-  // Find max absolute value for coloring
-  let maxAbs = 0;
-  matrix.values.forEach(row => row.forEach(v => { if (Math.abs(v) > maxAbs) maxAbs = Math.abs(v); }));
-
-  // Group dates by month
-  let html = '<thead>';
-
-  // Month header row
-  html += '<tr><th class="price-col" rowspan="2" style="vertical-align:bottom">Price</th><th class="pct-col" rowspan="2" style="vertical-align:bottom">%</th>';
-  let prevMonth = '';
-  let monthSpans = [];
-  let currentSpan = {month: '', count: 0};
-  matrix.monthLabels.forEach((m, i) => {
-    if (m !== currentSpan.month) {
-      if (currentSpan.count > 0) monthSpans.push({...currentSpan});
-      currentSpan = {month: m, count: 1};
-    } else {
-      currentSpan.count++;
-    }
+// Column headings of the P/L table: the day, or the time of day when one day has several columns.
+// A column has no room for AM and PM, and from 9:30 to 4:00 no hour comes twice.
+// Returns {groups: [{label, count}], labels: [[day, weekday], ...]}; the last column is always the expiration.
+function plColumns(plan) {
+  const loc = zt('zh-CN', 'en-US'), on = p => new Date(p.iso + 'T12:00:00');
+  const weekday = p => on(p).toLocaleDateString(loc, { weekday: 'short' }), monthDay = { month: 'short', day: 'numeric' };
+  const groups = [], labels = [];
+  plan.forEach(p => {
+    const group = p.kind === 'exp' ? zt('到期', 'Expiry') : p.kind === 'now' ? zt('现在', 'Now')
+      : p.kind === 'time' ? on(p).toLocaleDateString(loc, monthDay) + ' ' + weekday(p) : on(p).toLocaleDateString(loc, { month: 'short' });
+    labels.push(p.kind === 'exp' ? [fmtDay(p.iso), ''] : p.kind === 'time' ? [fmtClock(p.at).replace(/\s*[AP]M$/, ''), ''] : [String(on(p).getDate()), weekday(p)]);
+    const g = groups[groups.length - 1];
+    if (g && g.label === group) g.count++; else groups.push({ label: group, count: 1, day: p.kind === 'time' ? fmtDay(p.iso) : '' });
   });
-  if (currentSpan.count > 0) monthSpans.push(currentSpan);
-  monthSpans.forEach(ms => {
-    html += `<th class="month-header" colspan="${ms.count}">${ms.month}</th>`;
-  });
-  html += '</tr>';
+  groups.forEach(g => { if (g.count === 1 && g.day) g.label = g.day; });      // one column has no room for the weekday
+  return { groups, labels };
+}
 
-  // Date header row
-  html += '<tr>';
-  matrix.dateLabels.forEach((dl, i) => {
-    const isEarnings = i === matrix.earningsColIdx;
-    html += `<th${isEarnings ? ' style="color:var(--yellow)"' : ''}>${dl}${isEarnings ? ' &#128227;' : ''}</th>`;
-  });
-  html += '</tr></thead><tbody>';
+// One P/L in the unit the switch above the table asks for.
+function plValue(v, analysis) {
+  if (state.valueMode === 'pnlpct') return analysis.netDebit ? v / Math.abs(analysis.netDebit) * 100 : NaN;
+  if (state.valueMode === 'value') return v + analysis.netDebit;   // signed: a sold spread is worth less than zero
+  if (state.valueMode === 'maxrisk') return analysis.maxLoss > -1e9 && analysis.maxLoss ? v / Math.abs(analysis.maxLoss) * 100 : NaN;
+  return v;
+}
+function plInDollars() { return state.valueMode !== 'pnlpct' && state.valueMode !== 'maxrisk'; }
+function plFmt(v) {          // the graph is one picture, so privacy mode cannot blur its figures: they are left out
+  return !plInDollars() ? fmtPct(v) : document.body.classList.contains('privacy-on') ? '•••' : fmtUsd(v);
+}
 
-  // Data rows
+// A see-through color as it looks on the page's background (--bg), for a cell that others scroll under.
+function onPage(rgba) {
+  const c = (rgba.match(/[\d.]+/g) || [0, 0, 0, 0]).map(Number), bg = [8, 10, 30];
+  return 'rgb(' + bg.map((b, i) => Math.round(c[i] * c[3] + b * (1 - c[3]))).join(',') + ')';
+}
+
+// The smallest round price step that is at least `raw`.
+function tableStep(raw) {
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  return [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map(m => +(m * mag).toPrecision(4)).find(v => v >= raw * 0.999 && (v < 1 || v % 1 === 0));
+}
+// Prices from hi down to lo in the smallest round step that needs no more than `rows` rows, and the
+// stock's own price S in place of the nearest.
+function tablePrices(lo, hi, S, rows) {
+  const out = [];
+  let step = tableStep((hi - lo) / rows);
+  while (Math.floor(hi / step + 1e-6) - Math.ceil(lo / step - 1e-6) + 1 > rows) step = tableStep(step * 1.01);
+  for (let k = Math.floor(hi / step + 1e-6); k * step >= lo - 1e-6 && k > 0; k--) out.push(+(k * step).toFixed(4));
+  if (!out.length) return { step, prices: [S] };
+  let near = 0;
+  out.forEach((p, i) => { if (Math.abs(p - S) < Math.abs(out[near] - S)) near = i; });
+  out[near] = S;
+  return { step, prices: out };
+}
+
+// Profit and loss by price and date. The prices are as many as fit the height at 20 px a row, over the
+// range of `matrix`; the dates are the matrix's own.
+// Which of `count` columns to show when only `n` fit: evenly spread, always with the first, the last and `keep`.
+function fitColumns(count, n, keep) {
+  n = Math.max(3, n);
+  if (n >= count) return Array.from({ length: count }, (_, i) => i);
+  const at = Array.from({ length: n }, (_, k) => Math.round(k * (count - 1) / (n - 1)));
+  if (keep > 0 && keep < count - 1 && !at.includes(keep)) {
+    let near = 1;
+    for (let k = 1; k < n - 1; k++) if (Math.abs(at[k] - keep) < Math.abs(at[near] - keep)) near = k;
+    at[near] = keep;
+  }
+  return at;
+}
+
+function renderTable(strat, analysis, iv, matrix) {
   const S = strat.current_price;
-  const expDate = nyClose(strat.expiration);
-  const totalDTE_exact2 = Math.max(0.01, (expDate - new Date()) / 86400000);
-  const totalDTE = Math.max(1, Math.round(totalDTE_exact2));
+  const pct = state.valueMode === 'pnlpct' || state.valueMode === 'maxrisk';
+  const sel = state.graphDateIdx, last = matrix.dates.length - 1;
+  const box = document.getElementById('tableView');
+  const { step, prices } = tablePrices(Math.min(...matrix.prices), Math.max(...matrix.prices), S, Math.max(13, Math.min(45, Math.floor((box.clientHeight - 40) / 20))));
+  const pnl = makePnlPricer(strat, iv), values = prices.map(p => matrix.dates.map(d => pnl(p, d)));
+  const scale = zeusHeatScale([].concat(...values));
+  const cell = v => {
+    const shown = plValue(v, analysis), text = isNaN(shown) ? '-' : pct ? fmtPct(shown) : Math.round(shown).toLocaleString('en-US');
+    return text === '-0' ? '0' : text;
+  };
+  const chars = Math.max(6, ...values.map(r => Math.max(...r.map(v => cell(v).length))));      // 6: "12 Fri"
+  const show = fitColumns(last + 1, Math.floor((box.clientWidth - (S >= 1000 ? 126 : 108)) / (chars * 7.4 + 5)), sel);
+  const cols = plColumns(show.map(i => matrix.plan[i]));
+  const colCls = i => (i === sel ? ' sel' : '') + (i === last ? ' exp' : '') + (i === matrix.earningsColIdx ? ' earn' : '');
 
-  // Build custom price row values if user entered a price
-  let customRow = null;
+  const changed = changedContract(strat.legs), timed = show.some(i => matrix.plan[i].kind === 'time');
+  let html = `<thead><tr><th class="price${S >= 1000 ? ' wide' : ''}" rowspan="2">${changed ? `${changed.code}<small>${changed.size}</small>` : ''}${timed ? `<small>${zt('美东时间', 'New York time')}</small>` : ''}</th>`
+    + cols.groups.map((g, i) => `<th class="${i === cols.groups.length - 1 ? 'exp' : ''}" colspan="${g.count}">${g.label}</th>`).join('') + '</tr><tr>'
+    + cols.labels.map(([day, small], k) => [day, small, show[k]]).map(([day, small, i]) => `<th class="${colCls(i).trim()}" onclick="setGraphDate(${i})"${i === matrix.earningsColIdx ? ` title="${zt('财报', 'Earnings')} ${strat.earnings_date}"` : ''}>${day}${small ? `<small>${small}</small>` : ''}</th>`).join('')
+    + '</tr></thead><tbody>';
+
+  const px = p => '$' + p.toLocaleString('en-US', { minimumFractionDigits: step % 1 || p % 1 ? 2 : 0, maximumFractionDigits: 2 });
+  const row = (price, vals, attrs) => `<tr${attrs || ''}><th>${px(price)}<small>${Math.abs(price - S) < 1e-9 ? zt('现价', 'now') : fmtPct((price - S) / S * 100, 1, true)}</small></th>`
+    + show.map(i => {
+      const heat = zeusHeat(vals[i], scale);
+      return `<td${i === last ? ` class="exp" style="background:${onPage(heat)}"` : ` style="background:${heat}"`}>${cell(vals[i])}</td>`;
+    }).join('') + '</tr>';
+
+  // The price typed in the Price box gets a row of its own, in its place among the others.
   const cp = state.customPrice;
-  if (cp && cp > 0) {
-    const T_t = totalDTE_exact2 / 365;
-    const legAdj2 = strat.legs.map(l => {
-      const bsmT = bsmPrice(S, l.strike, T_t, strat.risk_free_rate, iv, l.type);
-      return (l.mid || l.current || bsmT) - bsmT;
-    });
-    const customVals = [];
-    for (const dt of matrix.dates) {
-      const dte2 = Math.max(0, (expDate - dt) / 86400000);
-      const T2 = dte2 / 365;
-      const decay2 = totalDTE_exact2 > 0 ? Math.min(1, dte2 / totalDTE_exact2) : 0;
-      let pnl2 = 0;
-      strat.legs.forEach((l, li) => {
-        const tp = bsmPrice(cp, l.strike, T2, strat.risk_free_rate, iv, l.type);
-        pnl2 += (tp + legAdj2[li] * decay2 - l.entry) * l.qty * l.mult;
-      });
-      customVals.push(Math.round((pnl2 - (matrix.tableFees || 0)) * 100) / 100);
-    }
-    customRow = {price: cp, vals: customVals};
-  }
-
-  let customInserted = false;
-
-  // Strike-style price formatter: integer when whole, else trim trailing 0s.
-  function _fmtPx(p) {
-    if (Math.abs(p - Math.round(p)) < 1e-9) return String(Math.round(p));
-    return (+p).toFixed(2).replace(/\.?0+$/, '');
-  }
-
-  function renderRow(price, vals, isCurrent, isCustom) {
-    const pctVal = (price - S) / S * 100;
-    const pct = (pctVal >= 0 ? '+' : '') + pctVal.toFixed(1);
-    const cls = isCustom ? 'custom-price-row' : (isCurrent ? 'current-price-row' : '');
-    let rh = `<tr${cls ? ` class="${cls}"` : ''}${isCustom ? ' id="customPriceRow"' : ''}>`;
-    rh += `<td class="price-col" style="${isCustom?'color:#f0a500;font-weight:700':''}">`;
-    rh += `${isCurrent ? '&#9654; ' : ''}$${_fmtPx(price)}</td>`;
-    rh += `<td class="pct-col" style="${isCustom?'color:#f0a500':''}">${pct}%</td>`;
-    vals.forEach((val, di) => {
-      let dv;
-      if (state.valueMode === 'pnl') dv = Math.round(val).toLocaleString();
-      else if (state.valueMode === 'pnlpct') dv = netDebit > 0 ? (val/netDebit*100).toFixed(0)+'%' : 'N/A';
-      else if (state.valueMode === 'value') dv = (val+netDebit).toFixed(0);
-      else { const ml = Math.abs(analysis.maxLoss); dv = ml > 0 ? (val/ml*100).toFixed(0)+'%' : 'N/A'; }
-      const isE = di === matrix.earningsColIdx;
-      rh += `<td style="background:${pnlColor(val,maxAbs)};color:${Math.abs(val)<maxAbs*0.05?'var(--text2)':'#fff'}${isCustom?';font-weight:700':''}"${isE?' class="earnings-col"':''}>${dv}</td>`;
-    });
-    rh += '</tr>';
-    return rh;
-  }
-
-  // Thin white horizontal indicator at the EXACT current spot price —
-  // matches Strategy Builder's table. Slips between the two grid rows
-  // that bracket the spot.
-  const colCount = 2 + matrix.dates.length;
-  const spotLine = `<tr class="sb-spot-line"><td colspan="${colCount}"></td></tr>`;
-  let spotInserted = false;
-
-  matrix.prices.forEach((price, pi) => {
-    // Insert custom row in correct position (prices are descending)
-    if (customRow && !customInserted && customRow.price > price) {
-      html += renderRow(customRow.price, customRow.vals, false, true);
-      customInserted = true;
-    }
-    if (!spotInserted && S > 0 && S > price) {
-      html += spotLine;
-      spotInserted = true;
-    }
-
-    const isCurrent = pi === matrix.currentIdx;
-    html += renderRow(price, matrix.values[pi], isCurrent, false);
-
-    // Also handle if custom price equals a grid price
-    if (customRow && !customInserted && pi === matrix.prices.length - 1) {
-      html += renderRow(customRow.price, customRow.vals, false, true);
-      customInserted = true;
-    }
-    if (!spotInserted && pi === matrix.prices.length - 1) {
-      html += spotLine;
-      spotInserted = true;
-    }
+  let own = cp > 0 ? row(cp, matrix.dates.map(d => pnl(cp, d)), ' class="own" id="customPriceRow"') : '';
+  prices.forEach((price, i) => {
+    if (own && cp > price) { html += own; own = ''; }
+    html += row(price, values[i], price === S ? ' class="spot"' : '');
   });
-
-  // Skip the old per-cell rendering — it's now in renderRow
-  html += '</tbody>';
-  table.innerHTML = html;
-
+  const table = document.getElementById('plTable');
+  html += own + '</tbody>';
+  if (table._html !== html) { table._html = html; table.innerHTML = html; }
 }
 
 // ── Graph rendering ──
@@ -7341,380 +7461,228 @@ function lognormCDF(x, mu, sigma) {
   return normCDF((Math.log(x) - mu) / sigma);
 }
 
-function renderGraph(strat, analysis, iv) {
-  document.getElementById('tableView').style.display = 'none';
-  document.getElementById('graphView').style.display = '';
-  document.getElementById('dateSliderWrap').style.display = '';
-
-  const matrix = computePLMatrix(strat, state.rangePct, iv);
+// The payoff graph. What expiration pays: green above zero and red below, filled the more the further
+// from zero. Blue: the day picked with the date slider. The band under it splits the price axis into the
+// ranges that lose and make money at expiration, each with its probability; the gray hill is the
+// probability of each price.
+function renderGraph(strat, analysis, iv, matrix) {
   const canvas = document.getElementById('plChart');
-  const ctx = canvas.getContext('2d');
-  const netDebit = Math.abs(analysis.netDebit);
-  const maxLossAbs = Math.abs(analysis.maxLoss);
-  const S = strat.current_price;
-  const r = strat.risk_free_rate;
-  const expDate = nyClose(strat.expiration);
-
-  // Setup date slider
-  const slider = document.getElementById('dateSlider');
-  slider.max = matrix.dates.length - 1;
-  if (state.graphDateIdx >= matrix.dates.length) state.graphDateIdx = 0;
-  slider.value = state.graphDateIdx;
-  const dt = matrix.dates[state.graphDateIdx];
-  const daysRem = Math.max(0, (expDate - dt) / 86400000);
-  document.getElementById('dateVal').textContent = dt.toLocaleDateString('en-US', {weekday:'short', month:'short', day:'numeric'})
-    + ' (' + (daysRem < 1 ? daysRem.toFixed(1) : Math.round(daysRem)) + 'd remaining)';
-
-  // Resize canvas with HiDPI support
+  const wrap = canvas.parentElement;
+  const W = wrap.clientWidth, H = wrap.clientHeight;
+  if (W < 80 || H < 120) return;                       // not laid out yet, or a hidden page
   const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.parentElement.getBoundingClientRect();
-  canvas.width = rect.width * dpr; canvas.height = rect.height * dpr;
-  canvas.style.width = rect.width + 'px'; canvas.style.height = rect.height + 'px';
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const W = rect.width, H = rect.height;
-  const pad = {top: 30, right: 30, bottom: 40, left: 70};
-  const gW = W - pad.left - pad.right;
-  const gH = H - pad.top - pad.bottom;
-
-  const dateIdx = state.graphDateIdx;
-  const prices = matrix.prices.slice().reverse();
-  const rawPnls = matrix.values.map(row => row[dateIdx]).reverse();
-  const expIdx = matrix.values[0].length - 1;
-  const rawExpPnls = matrix.values.map(row => row[expIdx]).reverse();
-  const midIdx = Math.min(expIdx, Math.max(dateIdx, Math.round((dateIdx + expIdx) / 2)));
-  const rawMidPnls = (midIdx !== dateIdx && midIdx !== expIdx) ? matrix.values.map(row => row[midIdx]).reverse() : null;
-
-  // Value mode transform
-  function txVal(v) {
-    if (state.valueMode === 'pnlpct') return netDebit > 0 ? (v / netDebit * 100) : 0;
-    if (state.valueMode === 'value') return v + netDebit;
-    if (state.valueMode === 'maxrisk') return maxLossAbs > 0 ? (v / maxLossAbs * 100) : 0;
-    return v;
-  }
-  function fmtVal(v) {
-    if (state.valueMode === 'pnlpct' || state.valueMode === 'maxrisk') return v.toFixed(0) + '%';
-    return '$' + v.toFixed(0);
-  }
-  const pnls = rawPnls.map(txVal);
-  const expPnls = rawExpPnls.map(txVal);
-  const midPnls = rawMidPnls ? rawMidPnls.map(txVal) : null;
-  const zeroVal = txVal(0);
-
-  const minPrice = Math.min(...prices); const maxPrice = Math.max(...prices);
-  const allV = [...pnls, ...expPnls, ...(midPnls||[])];
-  const minPnl = Math.min(...allV); const maxPnl = Math.max(...allV);
-  const pnlPad = (maxPnl - minPnl) * 0.12 || 100;
-
-  const scaleX = p => pad.left + (p - minPrice) / (maxPrice - minPrice) * gW;
-  const scaleY = v => pad.top + gH - (v - (minPnl - pnlPad)) / ((maxPnl + pnlPad) - (minPnl - pnlPad)) * gH;
-  const zeroY = scaleY(zeroVal);
-
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
-
-  // Probability distribution
-  const T_sel = Math.max(0.001, daysRem / 365);
-  const mu = Math.log(S) + (r - 0.5*iv*iv)*T_sel;
-  const sigma = iv * Math.sqrt(T_sel);
-  let maxPdf = 0;
-  const pdfVals = prices.map(p => { const v = lognormPDF(p, mu, sigma); if (v > maxPdf) maxPdf = v; return v; });
-  if (maxPdf > 0) {
-    const pdfSc = gH * 0.4 / maxPdf;
-    ctx.beginPath(); ctx.moveTo(scaleX(prices[0]), H - pad.bottom);
-    for (let i = 0; i < prices.length; i++) ctx.lineTo(scaleX(prices[i]), H - pad.bottom - pdfVals[i]*pdfSc);
-    ctx.lineTo(scaleX(prices[prices.length-1]), H - pad.bottom); ctx.closePath();
-    const pg = ctx.createLinearGradient(0, H-pad.bottom-gH*0.4, 0, H-pad.bottom);
-    pg.addColorStop(0, 'rgba(31,111,235,0.22)'); pg.addColorStop(1, 'rgba(31,111,235,0.02)');
-    ctx.fillStyle = pg; ctx.fill();
-    ctx.beginPath();
-    for (let i = 0; i < prices.length; i++) { const x = scaleX(prices[i]); i===0?ctx.moveTo(x,H-pad.bottom-pdfVals[i]*pdfSc):ctx.lineTo(x,H-pad.bottom-pdfVals[i]*pdfSc); }
-    ctx.strokeStyle = 'rgba(88,166,255,0.3)'; ctx.lineWidth = 1; ctx.stroke();
-  }
-
-  // Grid
-  ctx.strokeStyle = 'rgba(48,54,61,0.6)'; ctx.lineWidth = 1;
-  const pnlStepG = niceStep(maxPnl-minPnl, 5);
-  for (let v = Math.ceil((minPnl-pnlPad)/pnlStepG)*pnlStepG; v <= maxPnl+pnlPad; v += pnlStepG) {
-    const y = scaleY(v); if (y<pad.top||y>H-pad.bottom) continue;
-    ctx.beginPath(); ctx.moveTo(pad.left,y); ctx.lineTo(W-pad.right,y); ctx.stroke();
-    ctx.fillStyle='#8b949e'; ctx.font='11px monospace'; ctx.textAlign='right';
-    ctx.fillText(fmtVal(v), pad.left-6, y+4);
-  }
-  const prStepG = niceStep(maxPrice-minPrice, 6);
-  for (let p = Math.ceil(minPrice/prStepG)*prStepG; p <= maxPrice; p += prStepG) {
-    const x = scaleX(p);
-    ctx.beginPath(); ctx.moveTo(x,pad.top); ctx.lineTo(x,H-pad.bottom); ctx.stroke();
-    ctx.fillStyle='#8b949e'; ctx.font='11px monospace'; ctx.textAlign='center';
-    ctx.fillText('$'+p.toFixed(0), x, H-pad.bottom+16);
-  }
-
-  // Zero line
-  ctx.strokeStyle='rgba(255,255,255,0.3)'; ctx.lineWidth=1; ctx.setLineDash([4,4]);
-  ctx.beginPath(); ctx.moveTo(pad.left,zeroY); ctx.lineTo(W-pad.right,zeroY); ctx.stroke(); ctx.setLineDash([]);
-
-  // Fill profit/loss areas
-  function fillAr(vals, alpha) {
-    ctx.beginPath(); let inP=false;
-    for (let i=0;i<prices.length;i++){const x=scaleX(prices[i]),y=scaleY(vals[i]);
-      if(vals[i]>=zeroVal){if(!inP){if(i>0&&vals[i-1]<zeroVal){const r2=Math.abs(vals[i-1]-zeroVal)/(Math.abs(vals[i-1]-zeroVal)+Math.abs(vals[i]-zeroVal));ctx.moveTo(scaleX(prices[i-1]+r2*(prices[i]-prices[i-1])),zeroY)}else ctx.moveTo(x,zeroY);inP=true}ctx.lineTo(x,y)}
-      else if(inP){const r2=Math.abs(vals[i-1]-zeroVal)/(Math.abs(vals[i-1]-zeroVal)+Math.abs(vals[i]-zeroVal));ctx.lineTo(scaleX(prices[i-1]+r2*(prices[i]-prices[i-1])),zeroY);ctx.closePath();inP=false}}
-    if(inP){ctx.lineTo(scaleX(prices[prices.length-1]),zeroY);ctx.closePath()}
-    ctx.fillStyle=`rgba(63,185,80,${alpha})`;ctx.fill();
-    ctx.beginPath();let inL=false;
-    for(let i=0;i<prices.length;i++){const x=scaleX(prices[i]),y=scaleY(vals[i]);
-      if(vals[i]<zeroVal){if(!inL){if(i>0&&vals[i-1]>=zeroVal){const r2=Math.abs(vals[i-1]-zeroVal)/(Math.abs(vals[i-1]-zeroVal)+Math.abs(vals[i]-zeroVal));ctx.moveTo(scaleX(prices[i-1]+r2*(prices[i]-prices[i-1])),zeroY)}else ctx.moveTo(x,zeroY);inL=true}ctx.lineTo(x,y)}
-      else if(inL){const r2=Math.abs(vals[i-1]-zeroVal)/(Math.abs(vals[i-1]-zeroVal)+Math.abs(vals[i]-zeroVal));ctx.lineTo(scaleX(prices[i-1]+r2*(prices[i]-prices[i-1])),zeroY);ctx.closePath();inL=false}}
-    if(inL){ctx.lineTo(scaleX(prices[prices.length-1]),zeroY);ctx.closePath()}
-    ctx.fillStyle=`rgba(248,81,73,${alpha})`;ctx.fill();
-  }
-  fillAr(pnls, 0.15);
-
-  // Expiration line (dashed red)
-  if(dateIdx!==expIdx){ctx.strokeStyle='rgba(248,81,73,0.6)';ctx.lineWidth=2;ctx.setLineDash([6,4]);ctx.beginPath();
-    for(let i=0;i<prices.length;i++){const x=scaleX(prices[i]),y=scaleY(expPnls[i]);i===0?ctx.moveTo(x,y):ctx.lineTo(x,y)}ctx.stroke();ctx.setLineDash([])}
-  // Mid-date line (dashed green)
-  if(midPnls){ctx.strokeStyle='rgba(63,185,80,0.4)';ctx.lineWidth=1.5;ctx.setLineDash([4,4]);ctx.beginPath();
-    for(let i=0;i<prices.length;i++){const x=scaleX(prices[i]),y=scaleY(midPnls[i]);i===0?ctx.moveTo(x,y):ctx.lineTo(x,y)}ctx.stroke();ctx.setLineDash([])}
-  // Selected date line — color transitions: red → orange → yellow → green based on P/L
-  ctx.lineWidth=3;
-  for(let i=1;i<prices.length;i++){
-    const x0=scaleX(prices[i-1]),y0=scaleY(pnls[i-1]);
-    const x1=scaleX(prices[i]),y1=scaleY(pnls[i]);
-    const avgVal=(pnls[i-1]+pnls[i])/2;
-    // Color: deep red → orange → yellow → green
-    let r2,g2,b2;
-    const ratio=Math.min(1,Math.max(-1,(avgVal-zeroVal)/(Math.max(Math.abs(maxPnl-zeroVal),Math.abs(minPnl-zeroVal))||1)));
-    if(ratio<-0.1){r2=220;g2=50;b2=50}        // red
-    else if(ratio<0.05){r2=220;g2=160;b2=30}  // orange/yellow
-    else{r2=63;g2=185;b2=80}                   // green
-    ctx.strokeStyle=`rgb(${r2},${g2},${b2})`;
-    ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.stroke();
-  }
-
-  // Dynamic P/L value labels at curve max/min peaks
-  {
-    let maxIdx = 0, minIdx = 0;
-    pnls.forEach((v, i) => { if (v > pnls[maxIdx]) maxIdx = i; if (v < pnls[minIdx]) minIdx = i; });
-    ctx.font = 'bold 11px monospace';
-    [maxIdx, minIdx].forEach(ci => {
-      const lx = scaleX(prices[ci]), ly = scaleY(pnls[ci]);
-      const rawV = rawPnls[ci];
-      const label = fmtVal(pnls[ci]);
-      const tw = ctx.measureText(label).width + 8;
-      const above = ci === maxIdx ? (ly > pad.top + 20) : false;
-      const labelY = above ? ly - 10 : ly + 16;
-      ctx.fillStyle = 'rgba(22,27,34,0.85)';
-      ctx.fillRect(lx - tw / 2, labelY - 10, tw, 16);
-      ctx.fillStyle = rawV >= 0 ? '#3fb950' : '#f85149';
-      ctx.textAlign = 'center';
-      ctx.fillText(label, lx, labelY);
-    });
-  }
-
-  // Custom price vertical dashed line with P/L annotation
-  if (state.customPrice && state.customPrice > 0 && state.customPrice >= minPrice && state.customPrice <= maxPrice) {
-    const cpx = scaleX(state.customPrice);
-    // Interpolate P/L at custom price
-    let cpPnl = pnls[0];
-    for (let i = 1; i < prices.length; i++) {
-      if ((prices[i-1] <= state.customPrice && prices[i] >= state.customPrice) ||
-          (prices[i-1] >= state.customPrice && prices[i] <= state.customPrice)) {
-        const t = (state.customPrice - prices[i-1]) / (prices[i] - prices[i-1]);
-        cpPnl = pnls[i-1] + t * (pnls[i] - pnls[i-1]);
-        break;
-      }
-    }
-    const cpRaw = state.valueMode === 'pnl' ? cpPnl : cpPnl; // raw for color
-    const cpy = scaleY(cpPnl);
-    // Vertical dashed line
-    ctx.strokeStyle = '#f0a500'; ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(cpx, pad.top); ctx.lineTo(cpx, H - pad.bottom); ctx.stroke(); ctx.setLineDash([]);
-    // Dot on curve
-    ctx.beginPath(); ctx.arc(cpx, cpy, 5, 0, Math.PI * 2);
-    ctx.fillStyle = '#f0a500'; ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
-    // Price label (x) at bottom
-    ctx.fillStyle = '#f0a500'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center';
-    ctx.fillText('$' + state.customPrice.toFixed(2), cpx, H - pad.bottom + 30);
-    // P/L label (y) next to dot
-    const cpLabel = fmtVal(cpPnl);
-    const cptw = ctx.measureText(cpLabel).width + 8;
-    ctx.fillStyle = 'rgba(22,27,34,0.9)';
-    ctx.fillRect(cpx + 10, cpy - 8, cptw, 16);
-    ctx.fillStyle = '#f0a500'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'left';
-    ctx.fillText(cpLabel, cpx + 14, cpy + 4);
-  }
-
-  // Breakeven vertical lines with price + % from current
-  analysis.breakevens.forEach(be=>{if(be>=minPrice&&be<=maxPrice){const bx=scaleX(be);
-    ctx.strokeStyle='rgba(255,255,255,0.6)';ctx.lineWidth=1.5;ctx.setLineDash([]);
-    ctx.beginPath();ctx.moveTo(bx,pad.top+20);ctx.lineTo(bx,H-pad.bottom);ctx.stroke();
-    const bePct=((be-S)/S*100);const bePctStr=(bePct>=0?'+':'')+bePct.toFixed(1)+'%';
-    ctx.fillStyle='#3fb950';ctx.font='bold 12px monospace';ctx.textAlign='center';
-    ctx.fillText('$'+be.toFixed(2)+' ('+bePctStr+')',bx,pad.top+16);
-  }});
-
-  // Probability arrows at breakeven: ◄56%  44%►
-  if(maxPdf>0){
-    analysis.breakevens.forEach(be=>{if(be>=minPrice&&be<=maxPrice){
-      const bx=scaleX(be);
-      const pB=lognormCDF(be,mu,sigma);const pA=1-pB;
-      const hiPnl=rawExpPnls[rawExpPnls.length-1];
-      const profSide=hiPnl>0?'above':'below';
-      const profProb=profSide==='above'?pA:pB;const lossProb=1-profProb;
-      const arrY=zeroY+18;
-      ctx.font='bold 12px monospace';
-      // Left arrow (loss side for bull spread)
-      ctx.textAlign='right';ctx.fillStyle='#f85149';
-      ctx.fillText('\u25C4'+Math.round(profSide==='above'?pB*100:pA*100)+'%',bx-8,arrY);
-      // Right arrow (profit side for bull spread)
-      ctx.textAlign='left';ctx.fillStyle='#3fb950';
-      ctx.fillText(Math.round(profSide==='above'?pA*100:pB*100)+'%\u25BA',bx+8,arrY);
-    }});
-  }
-
-  // Current price line (dotted, subtle)
-  const curX=scaleX(S);ctx.strokeStyle='rgba(255,255,255,0.3)';ctx.lineWidth=1;ctx.setLineDash([2,4]);
-  ctx.beginPath();ctx.moveTo(curX,pad.top+20);ctx.lineTo(curX,H-pad.bottom);ctx.stroke();ctx.setLineDash([]);
-  // Label at bottom to avoid overlap with breakeven
-  ctx.fillStyle='#8b949e';ctx.font='11px monospace';ctx.textAlign='center';
-  ctx.fillText('$'+S.toFixed(2),curX,H-pad.bottom+30);
-
-  // Current P/L dot on curve — shows value in current display mode
-  let cIdx=0,cD=Infinity;prices.forEach((p,i)=>{const d=Math.abs(p-S);if(d<cD){cD=d;cIdx=i}});
-  const cPY=scaleY(pnls[cIdx]);
-  // Dot
-  ctx.beginPath();ctx.arc(curX,cPY,7,0,Math.PI*2);
-  ctx.fillStyle=pnls[cIdx]>=zeroVal?'#3fb950':'#f85149';ctx.fill();
-  ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();
-  // Value label next to dot (matches current value mode)
-  const dotLabel=fmtVal(pnls[cIdx]);
-  ctx.fillStyle='#fff';ctx.font='bold 14px monospace';ctx.textAlign='left';
-  ctx.fillText(dotLabel,curX+12,cPY+5);
-
-  // Legend
-  const lx=W-pad.right-200,ly=pad.top+10;ctx.font='11px monospace';ctx.textAlign='left';
-  ctx.strokeStyle='#3fb950';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(lx+20,ly);ctx.stroke();
-  ctx.fillStyle='#8b949e';ctx.fillText('Current',lx+26,ly+4);
-  if(dateIdx!==expIdx){ctx.strokeStyle='rgba(248,81,73,0.6)';ctx.lineWidth=2;ctx.setLineDash([6,4]);ctx.beginPath();ctx.moveTo(lx,ly+18);ctx.lineTo(lx+20,ly+18);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#8b949e';ctx.fillText('Expiration',lx+26,ly+22)}
-  if(midPnls){ctx.strokeStyle='rgba(63,185,80,0.4)';ctx.lineWidth=1.5;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(lx,ly+36);ctx.lineTo(lx+20,ly+36);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#8b949e';ctx.fillText('Mid-term',lx+26,ly+40)}
-  ctx.fillStyle='rgba(31,111,235,0.3)';ctx.fillRect(lx,ly+50,20,10);ctx.fillStyle='#8b949e';ctx.fillText('Probability',lx+26,ly+58);
-
-  // Interactive crosshair overlay (HiDPI)
   const overlay = document.getElementById('plChartOverlay');
-  overlay.width = rect.width * dpr; overlay.height = rect.height * dpr;
-  overlay.style.width = rect.width + 'px'; overlay.style.height = rect.height + 'px';
-  canvas._gd = {prices, pnls, rawPnls, expPnls, scaleX, scaleY, pad, W, H,
-    minPrice, maxPrice, zeroY, zeroVal, S, netDebit, mu, sigma, iv, rawExpPnls,
-    maxPdf, pdfVals: maxPdf > 0 ? pdfVals : null, pdfSc: maxPdf > 0 ? gH*0.4/maxPdf : 0,
-    valueMode: state.valueMode, maxLossAbs};
+  [canvas, overlay].forEach(c => {
+    if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  });
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
 
-  if (!canvas._hasHover) {
-    canvas._hasHover = true;
-    // Listen on the wrapper div (parent of both canvases)
-    const wrapper = canvas.parentElement;
+  const S = strat.current_price, r = strat.risk_free_rate;
+  const lo = Math.min(...matrix.prices), hi = Math.max(...matrix.prices);
+  const sel = state.graphDateIdx, last = matrix.dates.length - 1;
+  const date = matrix.dates[sel], exp = matrix.dates[last];
+  const midIdx = Math.round((sel + last) / 2), mid = midIdx > sel && midIdx < last ? matrix.dates[midIdx] : null;
+  const regions = profitRegions(strat, iv), edges = regionEdges(regions);
 
-    wrapper.addEventListener('mousemove', function(e) {
-      const d = canvas._gd; if (!d) return;
-      const ov = document.getElementById('plChartOverlay');
-      const octx = ov.getContext('2d');
-      const dpr = window.devicePixelRatio || 1;
-      const cr = canvas.getBoundingClientRect();
-      const mx = e.clientX - cr.left;  // in CSS pixels
+  // Every few pixels one price, plus the exact prices where the lines turn.
+  const n = Math.max(60, Math.round(W / 5));
+  const xs = [S, ...strat.legs.map(l => l.strike), ...edges].filter(p => p > lo && p < hi);
+  for (let i = 0; i <= n; i++) xs.push(lo + (hi - lo) * i / n);
+  xs.sort((a, b) => a - b);
+  const pnl = makePnlPricer(strat, iv);
+  const line = d => xs.map(p => plValue(pnl(p, d), analysis));
+  const now = line(date), end = line(exp), half = mid ? line(mid) : null;
+  const zero = plValue(0, analysis);
+  if (isNaN(zero)) return;                             // % of an unlimited risk, or of a trade that cost nothing
 
-      // Clear with DPR
-      octx.setTransform(1, 0, 0, 1, 0, 0);
-      octx.clearRect(0, 0, ov.width, ov.height);
-      octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const all = [...now, ...end, zero];
+  let vMin = Math.min(...all), vMax = Math.max(...all);
+  const room = (vMax - vMin) * 0.08 || 1;
+  vMin -= room; vMax += room;
+  const css = getComputedStyle(document.documentElement), c = v => css.getPropertyValue(v).trim();
+  const ink = c('--text'), dim = c('--text2'), blue = c('--blue'), hair = c('--line');
+  const font = (px, w) => (w ? w + ' ' : '') + px + 'px ' + getComputedStyle(document.body).fontFamily;
+  ctx.font = font(11);
+  const step = niceStep(vMax - vMin, Math.max(3, Math.round(H / 75)));
+  const ticks = [];
+  for (let v = Math.ceil(vMin / step) * step; v <= vMax; v += step) ticks.push(Math.abs(v) < step / 1e6 ? 0 : v);
+  const pad = { top: 44, right: 14, bottom: 46, left: Math.ceil(Math.max(...ticks.map(v => ctx.measureText(plFmt(v)).width))) + 18 };
+  const x0 = pad.left, x1 = W - pad.right, y0 = pad.top, y1 = H - pad.bottom;
+  const X = p => x0 + (p - lo) / (hi - lo) * (x1 - x0);
+  const Y = v => y1 - (v - vMin) / (vMax - vMin) * (y1 - y0);
+  const path = vals => { ctx.beginPath(); xs.forEach((p, i) => i ? ctx.lineTo(X(p), Y(vals[i])) : ctx.moveTo(X(p), Y(vals[i]))); };
 
-      if (mx < d.pad.left || mx > d.W - d.pad.right) return;
+  // grid and the P/L axis
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'right'; ctx.lineWidth = 1;
+  ticks.forEach(v => {
+    ctx.strokeStyle = hair; ctx.beginPath(); ctx.moveTo(x0, Y(v)); ctx.lineTo(x1, Y(v)); ctx.stroke();
+    ctx.fillStyle = dim; ctx.fillText(plFmt(v), x0 - 8, Y(v));
+  });
 
-      // Map to continuous price (not snapping to grid points)
-      const hoverPrice = d.minPrice + (mx - d.pad.left) / (d.W - d.pad.left - d.pad.right) * (d.maxPrice - d.minPrice);
-      const hx = d.scaleX(hoverPrice);
+  const ps = niceStep(hi - lo, Math.max(2, Math.round((x1 - x0) / 90)));
+  for (let p = Math.ceil(lo / ps) * ps; p <= hi; p += ps) { ctx.strokeStyle = hair; ctx.beginPath(); ctx.moveTo(X(p), y0); ctx.lineTo(X(p), y1); ctx.stroke(); }
 
-      // Interpolate P/L between nearest price points (prices are ascending after reverse)
-      let i0 = 0, i1 = d.prices.length - 1;
-      for (let i = 0; i < d.prices.length - 1; i++) {
-        if (d.prices[i] <= hoverPrice && d.prices[i+1] >= hoverPrice) { i0 = i; i1 = i+1; break; }
-      }
-      const p0 = d.prices[i0], p1 = d.prices[i1];
-      const t = (p0 !== p1) ? (hoverPrice - p1) / (p0 - p1) : 0;
-      const rawPnl = d.rawPnls[i0] * t + d.rawPnls[i1] * (1 - t);
-      const val = d.pnls[i0] * t + d.pnls[i1] * (1 - t);
-      const expV = d.expPnls[i0] * t + d.expPnls[i1] * (1 - t);
-      const pnlPct = d.netDebit > 0 ? (rawPnl / d.netDebit * 100) : 0;
-      const pricePct = ((hoverPrice - d.S) / d.S * 100);
-      const hy = d.scaleY(val);
-      const ehy = d.scaleY(expV);
-
-      // Vertical crosshair line (full height)
-      octx.strokeStyle = 'rgba(255,255,255,0.35)'; octx.lineWidth = 1;
-      octx.setLineDash([4, 3]);
-      octx.beginPath(); octx.moveTo(hx, d.pad.top); octx.lineTo(hx, d.H - d.pad.bottom); octx.stroke();
-      octx.setLineDash([]);
-
-      // Dot on current date curve
-      octx.beginPath(); octx.arc(hx, hy, 5, 0, Math.PI * 2);
-      octx.fillStyle = val >= d.zeroVal ? '#3fb950' : '#f85149'; octx.fill();
-      octx.strokeStyle = '#fff'; octx.lineWidth = 1.5; octx.stroke();
-
-      // Y-value label above/below the dot on curve
-      {
-        let yLabel;
-        if (d.valueMode === 'pnlpct' || d.valueMode === 'maxrisk') yLabel = val.toFixed(0) + '%';
-        else yLabel = '$' + val.toFixed(0);
-        octx.font = 'bold 11px monospace';
-        const ytw = octx.measureText(yLabel).width + 8;
-        const yLabelY = hy > d.pad.top + 25 ? hy - 12 : hy + 18;
-        octx.fillStyle = 'rgba(22,27,34,0.9)';
-        octx.fillRect(hx - ytw / 2, yLabelY - 10, ytw, 15);
-        octx.fillStyle = val >= d.zeroVal ? '#3fb950' : '#f85149';
-        octx.textAlign = 'center';
-        octx.fillText(yLabel, hx, yLabelY);
-      }
-
-      // Dot on expiration curve
-      octx.beginPath(); octx.arc(hx, ehy, 3.5, 0, Math.PI * 2);
-      octx.fillStyle = 'rgba(248,81,73,0.6)'; octx.fill();
-
-      // === All info in bottom bar (below X axis) — no overlap with curves ===
-      const barY = d.H - d.pad.bottom + 4;
-      octx.font = 'bold 11px monospace'; octx.textAlign = 'center';
-
-      // Background bar
-      octx.fillStyle = 'rgba(22,27,34,0.95)';
-      octx.fillRect(d.pad.left, barY, d.W - d.pad.left - d.pad.right, 34);
-
-      // Price + %
-      const pctStr = (pricePct >= 0 ? '+' : '') + pricePct.toFixed(1) + '%';
-      octx.fillStyle = '#e6edf3';
-      octx.fillText('$' + hoverPrice.toFixed(2) + '  (' + pctStr + ')', hx, barY + 13);
-
-      // P/L
-      const sign = rawPnl >= 0 ? '+' : '';
-      const pctSign = pnlPct >= 0 ? '+' : '';
-      octx.fillStyle = rawPnl >= 0 ? '#3fb950' : '#f85149';
-      octx.fillText('P/L: ' + sign + '$' + rawPnl.toFixed(0) + '  (' + pctSign + pnlPct.toFixed(1) + '%)', hx, barY + 28);
-
-      // Probability left/right of crosshair
-      if (d.sigma > 0) {
-        const pBelow = lognormCDF(hoverPrice, d.mu, d.sigma);
-        const pAbove = 1 - pBelow;
-        octx.font = 'bold 11px monospace';
-        octx.textAlign = 'left'; octx.fillStyle = '#f85149';
-        octx.fillText('\u25C4 ' + Math.round(pBelow * 100) + '%', d.pad.left + 8, barY + 13);
-        octx.textAlign = 'right'; octx.fillStyle = '#3fb950';
-        octx.fillText(Math.round(pAbove * 100) + '% \u25BA', d.W - d.pad.right - 8, barY + 13);
-      }
-    });
-
-    wrapper.addEventListener('mouseleave', function() {
-      const ov = document.getElementById('plChartOverlay');
-      const octx = ov.getContext('2d');
-      octx.setTransform(1, 0, 0, 1, 0, 0);
-      octx.clearRect(0, 0, ov.width, ov.height);
-    });
+  // probability of each price at the first expiration (lognormal, the same as Chance of profit)
+  const firstExp = Math.min(...strat.legs.map(l => nyClose(l.exp || strat.expiration).getTime()));
+  const T = Math.max(1e-5, (firstExp - Date.now()) / (365 * 86400000));
+  const ivEff = iv > 0.001 ? iv : 0.30;
+  const mu = Math.log(S) + (r - 0.5 * ivEff * ivEff) * T, sigma = ivEff * Math.sqrt(T);
+  const pdf = xs.map(p => lognormPDF(p, mu, sigma)), pdfMax = Math.max(...pdf);
+  if (pdfMax > 0) {
+    ctx.beginPath(); ctx.moveTo(x0, y1);
+    xs.forEach((p, i) => ctx.lineTo(X(p), y1 - pdf[i] / pdfMax * (y1 - y0) * 0.3));
+    ctx.lineTo(x1, y1); ctx.closePath();
+    ctx.fillStyle = 'rgba(166,172,196,0.13)'; ctx.fill();
   }
+
+  // what expiration pays: the area fades to nothing at zero
+  const Z = Y(zero);
+  ctx.lineJoin = 'round';
+  [[1, '0,136,42', c('--green'), y0], [-1, '190,0,42', c('--red'), y1]].forEach(([side, rgb, color, edge]) => {
+    const far = side > 0 ? Math.max(zero, ...end) : Math.min(zero, ...end);
+    if (far === zero) return;
+    const fade = ctx.createLinearGradient(0, Z, 0, Y(far));
+    fade.addColorStop(0, `rgba(${rgb},0)`); fade.addColorStop(1, `rgba(${rgb},0.8)`);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x0, Math.min(Z, edge), x1 - x0, Math.abs(edge - Z)); ctx.clip();
+    path(end); ctx.lineTo(x1, Z); ctx.lineTo(x0, Z); ctx.closePath(); ctx.fillStyle = fade; ctx.fill();
+    path(end); ctx.strokeStyle = color; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.restore();
+  });
+  ctx.strokeStyle = ink; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x0, Z); ctx.lineTo(x1, Z); ctx.stroke();
+  if (half) { path(half); ctx.strokeStyle = 'rgba(77,181,245,0.5)'; ctx.lineWidth = 1; ctx.setLineDash([2, 3]); ctx.stroke(); ctx.setLineDash([]); }
+  if (sel !== last) { path(now); ctx.strokeStyle = blue; ctx.lineWidth = 2; ctx.stroke(); }
+
+  // legend, top left
+  const key = [[c('--green'), [], 2.5, zt('到期', 'At expiry')]];
+  if (sel !== last) key.push([blue, [], 2, planName(matrix.plan[sel])]);
+  if (half) key.push(['rgba(77,181,245,0.5)', [2, 3], 1, planName(matrix.plan[midIdx])]);
+  let kx = x0;
+  ctx.textAlign = 'left';
+  key.forEach(([color, dash, w, label]) => {
+    ctx.strokeStyle = color; ctx.lineWidth = w; ctx.setLineDash(dash);
+    ctx.beginPath(); ctx.moveTo(kx, 10); ctx.lineTo(kx + 18, 10); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = dim; ctx.fillText(label, kx + 24, 10);
+    kx += 24 + ctx.measureText(label).width + 16;
+  });
+  const hill = zt('各价格的概率', 'Chance of each price');
+  if (kx + 28 + ctx.measureText(hill).width < x1) {
+    ctx.fillStyle = 'rgba(166,172,196,0.3)'; ctx.fillRect(kx, 5, 18, 10);
+    ctx.fillStyle = dim; ctx.fillText(hill, kx + 24, 10);
+  }
+
+  // breakevens: a hairline and the price above it, pushed apart when two are close
+  const marks = edges.filter(p => p >= lo && p <= hi).map(p => ({ p, x: X(p), t: fmtUsd(p, 2) + ' (' + fmtPct((p - S) / S * 100, 1, true) + ')' }));
+  let minX = x0;
+  marks.forEach((m, i) => {
+    const w = ctx.measureText(m.t).width;
+    const rest = marks.slice(i + 1).reduce((t, o) => t + ctx.measureText(o.t).width + 10, 0);
+    const left = Math.max(minX, Math.min(m.x - w / 2, x1 - w - rest));
+    ctx.strokeStyle = c('--accent'); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(m.x, y0 - 4); ctx.lineTo(m.x, y1); ctx.stroke();
+    ctx.fillStyle = blue; ctx.fillText(m.t, left, y0 - 13);
+    minX = left + w + 10;
+  });
+
+  // the band: which price ranges lose and which make money, and how likely each is
+  const cut = [0, ...edges, Infinity];
+  const gains = (a, b) => regions.some(([f, t]) => a >= f - 1e-9 && b <= t + 1e-9);
+  const cdf = p => p === 0 ? 0 : p === Infinity ? 1 : lognormCDF(p, mu, sigma);
+  const share = cut.slice(1).map((p, i) => (cdf(p) - cdf(cut[i])) * 100);
+  ctx.textAlign = 'center';
+  for (let i = 0; i < cut.length - 1; i++) {
+    const a = Math.max(x0, cut[i] === 0 ? x0 : X(cut[i])), b = Math.min(x1, cut[i + 1] === Infinity ? x1 : X(cut[i + 1]));
+    if (b - a < 2) continue;
+    const win = gains(cut[i], cut[i + 1]), pct = fmtPct(share[i]);
+    ctx.fillStyle = win ? 'rgba(0,136,42,0.45)' : 'rgba(190,0,42,0.45)';
+    ctx.fillRect(a + 1, y1 + 3, b - a - 2, 17);
+    const full = (win ? zt('赚 ', 'Profit ') : zt('亏 ', 'Loss ')) + pct;
+    const t = ctx.measureText(full).width < b - a - 10 ? full : ctx.measureText(pct).width < b - a - 6 ? pct : '';
+    ctx.fillStyle = ink; ctx.fillText(t, (a + b) / 2, y1 + 12);
+  }
+
+  // price axis; the stock's price now has its own label, and ticks under it are left out
+  const nowText = zt('现价 ', 'Now ') + fmtUsd(S, 2), nowW = ctx.measureText(nowText).width;
+  const nowX = Math.max(x0 + nowW / 2, Math.min(x1 - nowW / 2, X(S)));
+  for (let p = Math.ceil(lo / ps) * ps; p <= hi; p += ps) {
+    const t = fmtUsd(p, ps < 1 ? 2 : 0), w = ctx.measureText(t).width;
+    if (Math.abs(X(p) - nowX) < (w + nowW) / 2 + 8 || X(p) + w / 2 > W) continue;
+    ctx.fillStyle = dim; ctx.fillText(t, X(p), y1 + 33);
+  }
+  ctx.fillStyle = ink; ctx.fillText(nowText, nowX, y1 + 33);
+  ctx.strokeStyle = ink; ctx.lineWidth = 1; ctx.setLineDash([2, 3]);
+  ctx.beginPath(); ctx.moveTo(X(S), y0); ctx.lineTo(X(S), y1); ctx.stroke(); ctx.setLineDash([]);
+
+  // a dot with its value: where the position is now, and at the price typed in the Price box
+  const dot = (p, text) => {
+    const v = plValue(pnl(p, date), analysis);
+    ctx.beginPath(); ctx.arc(X(p), Y(v), 5, 0, Math.PI * 2);
+    ctx.fillStyle = blue; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = c('--bg'); ctx.stroke();
+    const t = text + plFmt(v);
+    ctx.font = font(12, 600);
+    const w = ctx.measureText(t).width, right = X(p) + 12 + w < x1;
+    const ty = Math.max(y0 + 8, Y(v) - 14);
+    ctx.fillStyle = 'rgba(8,10,30,0.8)'; ctx.fillRect(right ? X(p) + 8 : X(p) - w - 14, ty - 9, w + 6, 18);
+    ctx.textAlign = 'left'; ctx.fillStyle = ink; ctx.fillText(t, right ? X(p) + 11 : X(p) - w - 11, ty);
+    ctx.font = font(11); ctx.textAlign = 'center';
+  };
+  if (S >= lo && S <= hi) dot(S, '');
+  const cp = state.customPrice;
+  if (cp >= lo && cp <= hi) {
+    ctx.strokeStyle = ink; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(X(cp), y0); ctx.lineTo(X(cp), y1); ctx.stroke(); ctx.setLineDash([]);
+    dot(cp, fmtUsd(cp, 2) + ': ');
+  }
+
+  canvas._gd = { lo, hi, x0, x1, y0, y1, X, Y, S, pnl, date, when: planName(matrix.plan[sel]), exp, atExp: sel === last, cdf, netDebit: Math.abs(analysis.netDebit), value: v => plValue(v, analysis) };
+  setupGraphHover(canvas);
+  drawGraphHover(canvas);                              // a redraw under a resting mouse keeps its crosshair
+}
+
+// The time of a planned moment in New York, where its day is counted too: in Shanghai the clock is a day ahead.
+function fmtClock(d) {
+  const loc = zt('zh-CN', 'en-US'), F = fmtClock._f || (fmtClock._f = {});
+  return (F[loc] || (F[loc] = new Intl.DateTimeFormat(loc, { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit', hour12: loc === 'en-US' }))).format(d);
+}
+// One of the planned moments in words: "Now", "Jan 14", "Jan 14 10:30 AM ET", "Feb 19"
+function planName(p) { return p.kind === 'now' ? zt('现在', 'Now') : fmtDay(p.iso) + (p.kind === 'time' ? ' ' + fmtClock(p.at) + zt(' 美东', ' ET') : ''); }
+
+function setupGraphHover(canvas) {
+  if (canvas._hasHover) return;
+  canvas._hasHover = true;
+  const wrap = canvas.parentElement;
+  const move = e => { canvas._hover = { x: e.clientX, y: e.clientY }; drawGraphHover(canvas); };
+  wrap.addEventListener('pointermove', move);
+  wrap.addEventListener('pointerdown', move);
+  wrap.addEventListener('pointerleave', () => { canvas._hover = null; drawGraphHover(canvas); });
+}
+
+function drawGraphHover(canvas) {
+  const g = canvas._gd, h = canvas._hover;
+  const tip = document.getElementById('graphTooltip');
+  tip.classList.remove('book');
+  const overlay = document.getElementById('plChartOverlay'), ctx = overlay.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, overlay.width, overlay.height); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const box = canvas.getBoundingClientRect(), x = h ? h.x - box.left : -1;
+  if (!g || !h || x < g.x0 || x > g.x1) { tip.style.display = 'none'; return; }
+  const p = g.lo + (x - g.x0) / (g.x1 - g.x0) * (g.hi - g.lo);
+  const now = g.pnl(p, g.date), end = g.pnl(p, g.exp);
+  ctx.strokeStyle = 'rgba(236,238,240,0.5)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(x, g.y0); ctx.lineTo(x, g.y1); ctx.stroke();
+  [[end, end < 0 ? '#f85149' : '#3fb950'], ...(g.atExp ? [] : [[now, '#4db5f5']])].forEach(([v, color]) => {
+    ctx.beginPath(); ctx.arc(x, g.Y(g.value(v)), 4, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+  });
+  const line = (k, v) => `<div class="tt-row"><span>${k}</span><b class="${gainCls(v)}">${fmtUsd(v, 0, true)}${g.netDebit ? ' (' + fmtPct(v / g.netDebit * 100, 0, true) + ')' : ''}</b></div>`;
+  const below = g.cdf(p) * 100;
+  tip.innerHTML = `<div class="tt-price">${fmtUsd(p, 2)} <span>${fmtPct((p - g.S) / g.S * 100, 1, true)}</span></div>`
+    + (g.atExp ? '' : line(g.when, now)) + line(zt('到期', 'At expiry'), end)
+    + `<div class="tt-row"><span>${zt('到期低于 / 高于这个价', 'Below / above at expiry')}</span><b>${fmtPct(below)} / ${fmtPct(100 - below)}</b></div>`;
+  tip.style.display = 'block';
+  tip.style.left = Math.max(4, h.x + 16 + tip.offsetWidth > window.innerWidth ? h.x - tip.offsetWidth - 16 : h.x + 16) + 'px';
+  tip.style.top = Math.min(h.y + 16, window.innerHeight - tip.offsetHeight - 8) + 'px';
 }
 
 function niceStep(range, targetTicks) {
@@ -7731,20 +7699,15 @@ function niceStep(range, targetTicks) {
 
 // ── Tab & Control Setup ──
 function setupTabs() {
-  document.querySelectorAll('#viewTabs .tab').forEach(tab => {
-    tab.onclick = () => {
-      state.view = tab.dataset.view;
-      document.querySelectorAll('#viewTabs .tab').forEach(t => t.classList.toggle('active', t === tab));
-      renderStrategy();
-    };
+  const pick = (box, item) => document.querySelectorAll('#' + box + ' > *').forEach(t => {
+    t.classList.toggle('active', t === item);
+    t.setAttribute('aria-pressed', t === item);
   });
-
-  document.querySelectorAll('#valueTabs .vtab').forEach(vtab => {
-    vtab.onclick = () => {
-      state.valueMode = vtab.dataset.mode;
-      document.querySelectorAll('#valueTabs .vtab').forEach(v => v.classList.toggle('active', v === vtab));
-      renderStrategy();
-    };
+  document.querySelectorAll('#viewTabs button').forEach(tab => {
+    tab.onclick = () => { state.view = tab.dataset.view; pick('viewTabs', tab); renderStrategy(); };
+  });
+  document.querySelectorAll('#valueTabs button').forEach(tab => {
+    tab.onclick = () => { state.valueMode = tab.dataset.mode; pick('valueTabs', tab); renderStrategy(); };
   });
 }
 
@@ -7764,20 +7727,12 @@ function setupControls() {
     document.getElementById('ivVal').textContent = state.ivPct + '%';
     // Show reset button if IV changed from strategy default
     const strat = RAW_DATA.strategies[state.selectedIdx];
-    const stratIV = Math.round(strat.iv * 100);
-    document.getElementById('ivResetBtn').style.display = state.ivPct !== stratIV ? '' : 'none';
-    // Update expected move with new IV
-    const overrideStrat = {...strat, iv: state.ivPct / 100};
-    const em = calcExpectedMove(overrideStrat);
-    document.getElementById('expectedMoveLabel').textContent =
-      'EM: \u00B1$' + em.dollar.toFixed(2) + ' (' + em.pct.toFixed(1) + '%)';
+    document.getElementById('ivResetBtn').style.display = state.ivPct !== _ivWhole(strat) ? '' : 'none';
+    showExpectedMove({ ...strat, iv: state.ivPct / 100 });
     renderStrategy();
   };
 
-  dateSlider.oninput = () => {
-    state.graphDateIdx = parseInt(dateSlider.value);
-    renderStrategy();
-  };
+  dateSlider.oninput = () => setGraphDate(parseInt(dateSlider.value));
 }
 
 function goToPrice() {
@@ -7795,30 +7750,57 @@ function clearPrice() {
   renderStrategy();
 }
 
-// ⚠️ IV 滑杆的 max 在 HTML 里写死 150, 但真实持仓的 IV 会超过它
-//    158% 而 slider.value 其实是 "150" —— 只要一碰滑杆, oninput 把这个 150 读回
-//    state.ivPct, IV 就被静默砍掉 8 个点, 而 COP / 平衡点 / P&L 表 / 图全吃这个值。
-//    这偏偏是「IV 压力测试」控件, 对最波动的票反而失效。按当前 IV 抬高上限, 并留
-//    出向上压测的余量; 常规 IV(≤100%) 时上限仍是 150, 手感不变。
+// The slider ends at three times the position's own IV, with a mark at x1, x2 and x3. A fixed end
+// (150 once) is below the IV of the wildest stocks: touching the slider then cut their IV to 150, and
+// with it the chance of profit, the breakevens and every cell of the table.
 function _ivSliderFit(pct) {
-  const el = document.getElementById('ivSlider');
-  if (!el) return;
-  el.max = Math.max(150, Math.ceil((pct * 1.5) / 10) * 10);
+  const el = document.getElementById('ivSlider'), strat = RAW_DATA.strategies[state.selectedIdx];
+  if (!el || !strat) return;
+  const own = _ivWhole(strat);
+  el.max = Math.max(own * 3, pct);
   el.value = pct;
+  document.getElementById('ivMarks').innerHTML = [1, 2, 3].map(k => `<span style="left:${((own * k - el.min) / (el.max - el.min) * 100).toFixed(1)}%">×${k}</span>`).join('');
 }
+
+function _ivWhole(strat) { return Math.max(5, Math.round((strat.iv || 0.30) * 100)); }
 
 function resetIV() {
   const strat = RAW_DATA.strategies[state.selectedIdx];
-  state.ivPct = Math.round(strat.iv * 100);
+  state.ivPct = _ivWhole(strat);
   _ivSliderFit(state.ivPct);
   document.getElementById('ivVal').textContent = state.ivPct + '%';
   document.getElementById('ivResetBtn').style.display = 'none';
+  showExpectedMove(strat);
   renderStrategy();
 }
 
 // ── Init ──
+// The first width of a side panel is a share of the window; once it is dragged, the user's width counts.
+document.querySelectorAll('[data-zside-share]').forEach(el => el.setAttribute('data-zside-w', Math.round(window.innerWidth * el.dataset.zsideShare)));
 window.addEventListener('DOMContentLoaded', init);
-window.addEventListener('resize', () => { if (state.view === 'graph') renderStrategy(); });
+// A new window size changes what fits side by side and how big the charts are.
+(function () {
+  const box = document.getElementById('dashCharts');
+  if (box && window.ResizeObserver) new ResizeObserver(() => { if (box.offsetParent) renderDashCharts(); }).observe(box);
+})();
+let _resizeTimer = null;
+window.addEventListener('resize', () => {
+  const detail = document.getElementById('detailView');
+  if (detail && detail.offsetParent) { renderStrategy(); return; }      // the graph follows the divider while it is dragged
+  clearTimeout(_resizeTimer);
+  _resizeTimer = setTimeout(renderOpenPosView, 60);
+});
+// Privacy mode switched on or off: the graph's figures are drawn, so it is drawn again.
+(function () {
+  const on = () => document.body.classList.contains('privacy-on');
+  let was = on();
+  new MutationObserver(() => {
+    if (on() === was) return;
+    was = on();
+    const detail = document.getElementById('detailView');
+    if (detail && detail.offsetParent) renderStrategy();
+  }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+})();
 </script>
 <!-- __TAB_END__ -->
 </body>

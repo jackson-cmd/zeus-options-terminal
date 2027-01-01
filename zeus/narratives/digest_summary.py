@@ -13,7 +13,7 @@ CLI 调用细节同 narratives/haiku.py:
 - 清掉继承的 CLAUDE_CODE_* / CLAUDE_EFFORT 污染(否则 Haiku 狂想 / 触发嵌套会话)
 """
 from __future__ import annotations
-import json, os, re, shutil, subprocess, tempfile
+import json, os, re, shutil, subprocess, tempfile, threading
 from pathlib import Path
 
 # server(launchd 精简 PATH) 调用也要找得到: CLAUDE_BIN > PATH > ~/.local/bin > /usr/local/bin
@@ -252,9 +252,18 @@ def _strip_lead(text):
     return "\n".join(lines[start:]).strip()
 
 
+_answered = threading.local()          # 这次实际作答的模型(新闻 AI 或主 AI), 供页面标注
+
+
+def _model():
+    return getattr(_answered, "model", None) or MODEL
+
+
 def _invoke(user_text, system):
     """跑一次 claude -p(给定 system) → (result_text, err_or_None)。"""
+    _answered.model = None
     env = dict(os.environ)
+    env["ZEUS_AI_TASK"] = "news"                    # 设置里配了新闻专用 AI 就先用它(见 zeus_ai.py)
     env["MAX_THINKING_TOKENS"] = "0"
     env.pop("ANTHROPIC_API_KEY", None)              # 走订阅, 别走付费 API
     for _k in list(env):                            # 清掉会话/PWA 继承的污染
@@ -287,6 +296,7 @@ def _invoke(user_text, system):
         env_json = json.loads(p.stdout)
     except Exception as e:
         return None, f"解析失败: {e}"
+    _answered.model = env_json.get("model")
     return _strip_lead((env_json.get("result") or "").strip()), None
 
 
@@ -307,7 +317,7 @@ def summarize(items, premarket_text=""):
         return "", MODEL, n, err
     # Haiku 输出后 regex 补价 —— 兜底 model 漏掉 `$TK` 只写裸 ticker 的情况
     out = _backfill_prices(out, _prices_from_items(items))
-    return out, MODEL, n, None
+    return out, _model(), n, None
 
 
 def summarize_incremental(old_summary, new_items):
@@ -322,7 +332,7 @@ def summarize_incremental(old_summary, new_items):
     if err:
         return (old_summary or ""), MODEL, n_new, err
     out = _backfill_prices(out, _prices_from_items(new_items))
-    return out, MODEL, n_new, None
+    return out, _model(), n_new, None
 
 
 def _build_movers_user(movers):
@@ -382,7 +392,7 @@ def summarize_movers(movers):
     if err:
         return "", MODEL, len(ms), err
     out = _backfill_prices(out, _prices_from_movers(ms))
-    return out, MODEL, len(ms), None
+    return out, _model(), len(ms), None
 
 
 def summarize_dip_picks(movers):
@@ -402,7 +412,7 @@ def summarize_dip_picks(movers):
     if soft:
         return "", MODEL, len(downs), soft
     out = _backfill_prices(out, _prices_from_movers(downs))
-    return out, MODEL, len(downs), None
+    return out, _model(), len(downs), None
 
 
 def summarize_momentum_up(movers):
@@ -422,7 +432,7 @@ def summarize_momentum_up(movers):
     if soft:
         return "", MODEL, len(ups), soft
     out = _backfill_prices(out, _prices_from_movers(ups))
-    return out, MODEL, len(ups), None
+    return out, _model(), len(ups), None
 
 
 # ── 📈 大盘图「关节点」转折归因 ──────────────────────────────────────────────
@@ -467,4 +477,4 @@ def summarize_pivot(symbol, date, kind, move_pct, day_summaries):
         return "", MODEL, len(days), err
     # 去掉 Haiku 偶发的开头分隔线 ---(_strip_lead 把 - 当结构行留下了)
     out = re.sub(r"^\s*-{3,}\s*\n", "", out or "")
-    return out, MODEL, len(days), None
+    return out, _model(), len(days), None

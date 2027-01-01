@@ -11,3 +11,12 @@ CODE = ROOT / "zeus"                      # all the code lives here
 sys.path.insert(0, str(CODE))
 sys.path.insert(0, str(CODE / "benzinga_digest" / "src"))
 os.environ["ZEUS_HOME"] = tempfile.mkdtemp(prefix="zeus-test-")
+
+import pytest                             # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_splits_from_yahoo(monkeypatch):
+    """Replaying trades asks Yahoo for splits in the background; the tests of splits put it back."""
+    import local_broker
+    monkeypatch.setattr(local_broker, "_splits_for", lambda spans: ({}, set()))

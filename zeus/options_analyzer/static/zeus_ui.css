@@ -1,0 +1,222 @@
+/* ZEUS shared look: colors, type sizes, icons, buttons, inputs, tabs, panels, empty states.
+   Every page loads this file in its <head>; a page's own CSS only adds its layout.
+
+   The model is OptionStrat's strategy builder: deep navy, white numbers, one bright blue for what is
+   selected, and green and red that carry the P/L. Dense, flat, no boxes around boxes.
+
+   Rules of the look
+   - Color carries meaning. Green and red are profit and loss, yellow is a warning, blue is what is
+     selected or the one main action of a page. Nothing else is colored.
+   - Icons are <i class="zi zi-NAME"></i>. They take the text color. No emoji in buttons, tabs or titles.
+   - A page has at most one .zb.primary. Every other button is a plain .zb.
+   - Numbers are right-aligned in tables and use fixed-width digits and thousands separators. */
+:root {
+  --bg: #080a1e;        /* page */
+  --bg2: #0f1230;       /* panel, table header */
+  --bg3: #181c40;       /* hover, selected row */
+  --line: #1b1f40;      /* hairline between rows */
+  --border: #343a63;    /* edge of a control or a panel */
+  --text: #f2f4fa;
+  --text1: #f2f4fa;
+  --text2: #a6acc4;     /* labels */
+  --text3: #8088a6;     /* notes; still 4.5:1 on --bg */
+  --green: #3fb950;
+  --red: #f85149;
+  --blue: #4db5f5;
+  --yellow: #d29922;
+  --accent: #1478be;
+  --sel: rgba(77, 181, 245, 0.16);
+  --gain: 0, 136, 42;   /* fills: P/L cells, payoff areas, call tags. Text uses --green and --red */
+  --loss: 190, 0, 42;
+  --r: 6px;             /* corner of a control */
+  --r2: 8px;            /* corner of a panel */
+  --h: 28px;            /* height of every control in a toolbar */
+  --fs-note: 11px; --fs: 13px; --fs-title: 15px; --fs-num: 20px; --fs-hero: 30px;
+}
+
+/* ---------- icons: one color, drawn on a 24 x 24 grid ---------- */
+.zi { display: inline-block; flex: none; width: 16px; height: 16px; background: currentColor; vertical-align: -3px;
+  -webkit-mask: var(--zi) center / contain no-repeat; mask: var(--zi) center / contain no-repeat; }
+.zi.s { width: 14px; height: 14px; vertical-align: -2px; }
+.zi.l { width: 28px; height: 28px; }
+.zi-bell { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9.5a6 6 0 0 1 12 0c0 5.5 2.5 7 2.5 7h-17S6 15 6 9.5M10 20a2.2 2.2 0 0 0 4 0'/%3E%3C/svg%3E"); }
+.zi-bell-off { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 5.1A6 6 0 0 1 18 9.5c0 2.1.4 3.7.9 4.8M16.5 16.5h-13S6 15 6 9.5c0-.6.1-1.2.3-1.8M10 20a2.2 2.2 0 0 0 4 0M3.5 3.5l17 17'/%3E%3C/svg%3E"); }
+.zi-eye { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E"); }
+.zi-eye-off { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 5.7a9 9 0 0 1 2-.2c6 0 9.5 6.5 9.5 6.5a17 17 0 0 1-2.8 3.5M6.3 7.2A16 16 0 0 0 2.5 12S6 18.5 12 18.5a9.3 9.3 0 0 0 4.5-1.2M3.5 3.5l17 17'/%3E%3C/svg%3E"); }
+.zi-globe { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='8.5'/%3E%3Cpath d='M3.5 12h17M12 3.5c2.4 2.5 3.6 5.3 3.6 8.5s-1.2 6-3.6 8.5c-2.4-2.5-3.6-5.3-3.6-8.5s1.2-6 3.6-8.5z'/%3E%3C/svg%3E"); }
+.zi-sliders { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7.5h9.5M18.5 7.5H20M4 16.5h1.5M10.5 16.5H20'/%3E%3Ccircle cx='16' cy='7.5' r='2.5'/%3E%3Ccircle cx='8' cy='16.5' r='2.5'/%3E%3C/svg%3E"); }
+.zi-refresh { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 11a8 8 0 0 0-14.3-4.3L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 14.3 4.3L20 15.5M20 20v-4.5h-4.5'/%3E%3C/svg%3E"); }
+.zi-warning { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4.5L3 19.5h18zM12 10.5v4M12 17v.1'/%3E%3C/svg%3E"); }
+.zi-checklist { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 6.5h10M10 12h10M10 17.5h10M3.5 6.5L5 8l2.5-3M3.5 12L5 13.5l2.5-3M3.5 17.5L5 19l2.5-3'/%3E%3C/svg%3E"); }
+.zi-grid { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='4' width='7' height='7' rx='1.5'/%3E%3Crect x='13' y='4' width='7' height='7' rx='1.5'/%3E%3Crect x='4' y='13' width='7' height='7' rx='1.5'/%3E%3Crect x='13' y='13' width='7' height='7' rx='1.5'/%3E%3C/svg%3E"); }
+.zi-bars { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5.5 20v-9M12 20V4M18.5 20v-6'/%3E%3C/svg%3E"); }
+.zi-candles { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7.5 3.5V7M7.5 15v5.5M16.5 3.5V9M16.5 17v3.5'/%3E%3Crect x='5' y='7' width='5' height='8' rx='1'/%3E%3Crect x='14' y='9' width='5' height='8' rx='1'/%3E%3C/svg%3E"); }
+.zi-line { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 17.5l5-6 4 3.5 7-9'/%3E%3C/svg%3E"); }
+.zi-table { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='5' width='16' height='14' rx='1.5'/%3E%3Cpath d='M4 9.7h16M4 14.3h16M10 9.7V19'/%3E%3C/svg%3E"); }
+.zi-list { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6.5h16M4 12h16M4 17.5h16'/%3E%3C/svg%3E"); }
+.zi-search { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='6.5'/%3E%3Cpath d='M16 16l4.5 4.5'/%3E%3C/svg%3E"); }
+.zi-calendar { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='5.5' width='16' height='14.5' rx='1.5'/%3E%3Cpath d='M4 10h16M8 3.5v4M16 3.5v4'/%3E%3C/svg%3E"); }
+.zi-star { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3.8l2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8z'/%3E%3C/svg%3E"); }
+.zi-bookmark { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.5 4h11v16L12 16l-5.5 4z'/%3E%3C/svg%3E"); }
+.zi-heart { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20S3.5 15 3.5 9.2A4.6 4.6 0 0 1 12 6.8a4.6 4.6 0 0 1 8.5 2.4C20.5 15 12 20 12 20z'/%3E%3C/svg%3E"); }
+.zi-filter { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 5h16l-6.2 7.3V19l-3.6-2v-4.7z'/%3E%3C/svg%3E"); }
+.zi-plus { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E"); }
+.zi-close { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 6l12 12M18 6L6 18'/%3E%3C/svg%3E"); }
+.zi-check { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7'/%3E%3C/svg%3E"); }
+.zi-down { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.5 9.5L12 15l5.5-5.5'/%3E%3C/svg%3E"); }
+.zi-up { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.5 14.5L12 9l5.5 5.5'/%3E%3C/svg%3E"); }
+.zi-left { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14.5 6.5L9 12l5.5 5.5'/%3E%3C/svg%3E"); }
+.zi-right { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.5 6.5L15 12l-5.5 5.5'/%3E%3C/svg%3E"); }
+.zi-back { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 12H4.5M10.5 5.5L4 12l6.5 6.5'/%3E%3C/svg%3E"); }
+.zi-unfold { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 9l4-4 4 4M8 15l4 4 4-4'/%3E%3C/svg%3E"); }
+.zi-fold { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 4.5l4 4 4-4M8 19.5l4-4 4 4'/%3E%3C/svg%3E"); }
+.zi-download { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4v11.5M7 11l5 5 5-5M4.5 20h15'/%3E%3C/svg%3E"); }
+.zi-upload { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 16V4.5M7 9l5-5 5 5M4.5 20h15'/%3E%3C/svg%3E"); }
+.zi-external { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 4h6v6M20 4l-9 9M18 14v6H4V6h6'/%3E%3C/svg%3E"); }
+.zi-news { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='5' width='16' height='14' rx='1.5'/%3E%3Cpath d='M8 9h8M8 12h8M8 15h5'/%3E%3C/svg%3E"); }
+.zi-target { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='8.5'/%3E%3Ccircle cx='12' cy='12' r='4.5'/%3E%3Ccircle cx='12' cy='12' r='0.6'/%3E%3C/svg%3E"); }
+.zi-clock { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='8.5'/%3E%3Cpath d='M12 7.5V12l3 2'/%3E%3C/svg%3E"); }
+.zi-history { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 8.5A8.3 8.3 0 1 1 3.7 13M4 4v4.5h4.5M12 8v4.5l3 1.8'/%3E%3C/svg%3E"); }
+.zi-bolt { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13 3.5L5.5 13.5H11l-1 7 8-10.5h-5.5z'/%3E%3C/svg%3E"); }
+.zi-flask { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 3.5h6M10.5 3.5V9.5L5 18.3a1.5 1.5 0 0 0 1.3 2.2h11.4a1.5 1.5 0 0 0 1.3-2.2L13.5 9.5V3.5M7.7 14.5h8.6'/%3E%3C/svg%3E"); }
+.zi-briefcase { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3.5' y='7.5' width='17' height='12' rx='1.5'/%3E%3Cpath d='M9 7.5v-3h6v3M3.5 12.5h17'/%3E%3C/svg%3E"); }
+.zi-radar { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='8.5'/%3E%3Ccircle cx='12' cy='12' r='4'/%3E%3Cpath d='M12 12l6-6'/%3E%3C/svg%3E"); }
+.zi-file { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3.5h8l4.5 4.5v12.5H6zM14 3.5V8h4.5'/%3E%3C/svg%3E"); }
+.zi-trash { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 6.5h15M9 6.5V4h6v2.5M6.5 6.5l1 14h9l1-14'/%3E%3C/svg%3E"); }
+.zi-pencil { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 20l1-4.5L16.3 4.2l3.5 3.5L8.5 19z'/%3E%3C/svg%3E"); }
+.zi-play { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 4.5l12 7.5-12 7.5z'/%3E%3C/svg%3E"); }
+.zi-pause { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 5v14M16 5v14'/%3E%3C/svg%3E"); }
+.zi-gauge { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 18a8.5 8.5 0 1 1 14 0M12 14l4-5'/%3E%3C/svg%3E"); }
+.zi-sunrise { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 18.5h17M7 15a5 5 0 0 1 10 0M12 4v3M4.8 8.3l2 2M19.2 8.3l-2 2'/%3E%3C/svg%3E"); }
+.zi-sound { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11'/%3E%3C/svg%3E"); }
+.zi-link { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'/%3E%3C/svg%3E"); }
+
+/* ---------- buttons ---------- */
+.zb { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--h); padding: 0 11px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: var(--r); background: var(--bg3); color: var(--text);
+  font-family: inherit; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer; text-decoration: none; }
+.zb:hover { background: #262b50; }
+.zb:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.zb:disabled { opacity: 0.5; cursor: default; }
+.zb.icon { width: var(--h); padding: 0; }
+.zb.quiet { border-color: transparent; background: transparent; color: var(--text2); }
+.zb.quiet:hover { background: var(--bg3); color: var(--text); }
+.zb.on, .zb[aria-pressed="true"] { background: var(--sel); border-color: transparent; color: var(--blue); }
+.zb.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.zb.primary:hover { background: #2a9ae4; border-color: #2a9ae4; }
+.zb.danger { color: var(--red); }
+
+/* a row of choices where exactly one is on: blue frame, the chosen one solid */
+.zseg { display: inline-flex; height: var(--h); box-sizing: border-box; border: 1px solid var(--accent); border-radius: var(--r); overflow: hidden; }
+.zseg > * { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; border: 0; border-left: 1px solid var(--accent); background: #05071a;
+  color: var(--text); font-family: inherit; font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.zseg > *:first-child { border-left: 0; }
+.zseg > *:hover { background: var(--bg3); }
+.zseg > .on, .zseg > .active, .zseg > [aria-pressed="true"] { background: var(--accent); color: #fff; font-weight: 600; }
+.zseg.wide { display: flex; width: 100%; }
+.zseg.wide > * { flex: 1 1 0; }
+
+/* ---------- slider: <input type="range" class="zrange" style="--p: 40%">, --p is the filled part ---------- */
+.zrange { -webkit-appearance: none; appearance: none; width: 100%; height: 18px; margin: 0; background: transparent; cursor: pointer; }
+.zrange::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(to right, var(--accent) var(--p, 0%), rgba(255, 255, 255, 0.22) var(--p, 0%)); }
+.zrange::-moz-range-track { height: 6px; border-radius: 3px; background: linear-gradient(to right, var(--accent) var(--p, 0%), rgba(255, 255, 255, 0.22) var(--p, 0%)); }
+.zrange::-webkit-slider-thumb { -webkit-appearance: none; width: 9px; height: 18px; margin-top: -6px; border: 0; border-radius: 2px; background: #c0c6d8; }
+.zrange::-moz-range-thumb { width: 9px; height: 18px; border: 0; border-radius: 2px; background: #c0c6d8; }
+.zrange:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+/* ---------- strike tags on a price ruler: calls green, puts red, bought above the line, sold below ---------- */
+.ztag { display: inline-flex; align-items: center; height: 22px; padding: 0 6px; border-radius: 5px; color: #fff; font-size: 13px; font-weight: 600; line-height: 1;
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ztag.call { background: rgb(0, 136, 42); }
+.ztag.put { background: rgb(190, 0, 42); }
+
+/* ---------- P/L table over price and date: color from zeusHeat() in zeus_ui.js, no lines between cells ---------- */
+.zheat { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13px; font-variant-numeric: tabular-nums; color: #fff; }
+.zheat th, .zheat td { padding: 0 2px; border: 0; text-align: center; font-weight: 400; white-space: nowrap; }
+.zheat thead th { height: 20px; background: rgba(255, 255, 255, 0.14); font-size: 12px; font-weight: 600; }
+.zheat thead tr:first-child th { background: rgba(255, 255, 255, 0.24); font-weight: 500; }
+.zheat thead small { margin-left: 2px; font-size: 11px; font-weight: 400; color: var(--text2); }
+.zheat tbody th { padding: 0 6px; background: rgba(255, 255, 255, 0.14); text-align: left; font-weight: 600; }
+.zheat tbody th small { float: right; font-size: 11px; font-weight: 400; color: var(--text2); }
+.zheat tr.spot > * { border-bottom: 1px dashed #fff; }
+
+/* ---------- inputs ---------- */
+.zin { height: var(--h); box-sizing: border-box; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--r);
+  background: var(--bg); color: var(--text); font-family: inherit; font-size: 12px; }
+.zin:focus { outline: none; border-color: var(--blue); }
+select.zin { padding-right: 4px; cursor: pointer; }
+
+/* ---------- second level of tabs, under the top bar ---------- */
+.zsub { display: flex; align-items: stretch; gap: 2px; height: 38px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); flex-shrink: 0;
+  overflow-x: auto; scrollbar-width: none; }
+.zsub::-webkit-scrollbar { display: none; }
+.zsub > button, .zsub > a { display: inline-flex; align-items: center; gap: 7px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--text2); font-family: inherit; font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; text-decoration: none; }
+.zsub > button:hover, .zsub > a:hover { color: var(--text); }
+.zsub > .active, .zsub > .on { color: var(--text); border-bottom-color: var(--blue); }
+
+/* ---------- toolbar: one line, wraps only when the window is narrow ---------- */
+.ztool { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.ztool .sp { flex: 1 1 auto; }
+.ztool .lbl { color: var(--text2); font-size: 12px; }
+.ztool .note { color: var(--text3); font-size: var(--fs-note); }
+
+/* ---------- panel, figures, empty state ---------- */
+.zpanel { border: 1px solid var(--line); border-radius: var(--r2); background: var(--bg2); }
+.zpanel-h { display: flex; align-items: center; gap: 10px; padding: 10px 14px 0; font-size: 13px; font-weight: 600; color: var(--text); }
+.zpanel-h .note { color: var(--text3); font-size: var(--fs-note); font-weight: 400; }
+.zfig { display: flex; flex-direction: column; gap: 3px; min-width: 0; color: var(--text); }
+.zfig .k { color: var(--text2); font-size: 12px; white-space: nowrap; }
+.zfig .v { font-size: var(--fs-num); font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.zfig .s { color: var(--text3); font-size: var(--fs-note); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.zempty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; flex: 1; min-height: 240px; padding: 40px 20px;
+  color: var(--text2); font-size: 13px; line-height: 1.6; text-align: center; }
+.zempty b { color: var(--text); font-size: var(--fs-title); font-weight: 600; }
+.zempty .zi { color: var(--text3); }
+.zpos { color: var(--green); }
+.zneg { color: var(--red); }
+.znum { text-align: right; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ---------- side panels: the divider of data-zside (zeus_ui.js) ---------- */
+/* The ids only add weight: the row wins over the page's own grid rule, and a page that hides its row with
+   style="display: none" or the hidden attribute still hides it. Hiding the row itself by a class does not work. */
+:is(#zs_, #zs_ #zs_ #zs_, .zside-row):not([hidden]) { display: flex; flex-direction: row; }
+.zside-row[style*="display: grid"], .zside-row[style*="display:grid"], .zside-row[style*="display: block"], .zside-row[style*="display:block"] { display: flex !important; }
+/* a panel the page itself hides takes its divider with it */
+.zside[style*="display: none"] + .zside-bar, .zside[style*="display:none"] + .zside-bar,
+.zside[hidden] + .zside-bar, .zside-bar:has(+ .zside[hidden]), .zside-bar:has(+ .zside[style*="display: none"]), .zside-bar:has(+ .zside[style*="display:none"]) { display: none; }
+.zside-row > * { min-width: 0; }
+.zside-row > :not(.zside):not(.zside-bar) { flex: 1 1 0; min-width: min(320px, 40%); }
+.zside { box-sizing: border-box; border-left: 0 !important; border-right: 0 !important; }
+.zside-off { display: none !important; }
+.zside-bar { position: relative; flex: none; width: 1px; background: var(--line); z-index: 5; }
+.zside-bar[hidden] { display: none; }
+.zside-bar .grip { position: absolute; top: 0; bottom: 0; left: -4px; width: 9px; cursor: col-resize; touch-action: none; }
+.zside-bar .grip::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 3px; background: transparent; }
+.zside-bar .grip:hover::after, .zside-bar .grip:focus-visible::after, .zside-drag .zside-bar .grip:focus::after { background: var(--blue); }
+.zside-bar .grip:focus { outline: none; }
+/* two small buttons on the divider: faint until the pointer is near, so they are found without being loud */
+.zside-bar .btns { position: absolute; top: 50%; left: -10px; width: 20px; transform: translateY(-50%); display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--r);
+  background: var(--bg3); overflow: hidden; }
+.zside-bar button { display: flex; align-items: center; justify-content: center; box-sizing: border-box; margin: 0; padding: 0; border: 0; background: transparent; color: var(--text2); cursor: pointer; font-family: inherit; }
+.zside-bar .btns button { width: 18px; height: 26px; }
+.zside-bar .btns .swap { display: none; border-top: 1px solid var(--border); }
+.zside-bar .btns:hover .swap, .zside-bar .btns:focus-within .swap { display: flex; }
+.zside-bar button:hover { background: #262b50; color: var(--text); }
+.zside-bar button:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.zside-bar i { flex: none; width: 12px; height: 12px; background: currentColor; -webkit-mask: var(--zi) center / contain no-repeat; mask: var(--zi) center / contain no-repeat;
+  --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 5l-7 7 7 7'/%3E%3C/svg%3E"); }
+.zside-bar .swap i { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4'/%3E%3C/svg%3E"); }
+.zside-bar.right .hide i, .zside-bar:not(.right) .show i { transform: scaleX(-1); }
+/* hidden: a narrow strip with the panel's name, the whole strip opens it again */
+.zside-bar .show { display: none; }
+.zside-bar.off { width: 28px; background: var(--bg2); border-right: 1px solid var(--line); box-sizing: border-box; }
+.zside-bar.off.right { border-right: 0; border-left: 1px solid var(--line); }
+.zside-bar.off .grip, .zside-bar.off .btns { display: none; }
+.zside-bar.off .show { display: flex; flex-direction: column; justify-content: flex-start; gap: 10px; width: 100%; height: 100%; padding: 12px 0; }
+.zside-bar .show span { writing-mode: vertical-rl; font-size: 12px; font-weight: 500; letter-spacing: 0; white-space: nowrap; }
+.zside-drag, .zside-drag * { cursor: col-resize !important; user-select: none !important; }
+.zside-drag iframe { pointer-events: none !important; }
+@media (pointer: coarse) { .zside-bar .grip { left: -12px; width: 25px; } .zside-bar .btns { left: -15px; width: 30px; } .zside-bar .btns button { width: 28px; height: 40px; } .zside-bar .btns .swap { display: flex; } }
+@media print { .zside-bar { display: none; } }

@@ -80,6 +80,8 @@ def _fmt_structure(s: dict) -> str:
         parts.append(f"下方支撑 {d['px']}(距{d.get('dist_pct')}%,conf{d.get('conf')})")
     if s.get("touching"):
         parts.append(f"正踩{s['touching']}(conf{s.get('touch_conf')})")
+    elif s.get("fell_through"):
+        parts.append(f"今天跌破支撑(conf{s.get('touch_conf')})")
     if s.get("score_dir"):
         parts.append(f"TA评分方向 {s['score_dir']}({s.get('score')})")
     if s.get("pos52") is not None:

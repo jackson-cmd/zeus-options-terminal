@@ -28,10 +28,16 @@ How a day is simulated, with end-of-day prices only:
 - a position closes when its profit reaches profit_pct of the entry credit or debit, its loss reaches
   loss_pct of it, its nearest expiration is `dte` days away or less, it has been held max_days, or a leg
   expires; an expiring leg settles at intrinsic value against the close, the other legs at the market;
+  on the last day of the test everything still open closes at the market;
+- every "week" opens on the chosen weekday (the next trading day when that is a holiday), every "month" on the
+  first trading day of the month; when the position before is still open then, or a filter says no, that week
+  or month has no entry;
 - then, if the entry rules allow, a new position opens at the close: the expiration nearest the target
   DTE inside [min, max], strikes by the rules, filled at mid ± slippage × half the spread (0 = mid,
   1 = buy at the ask and sell at the bid), commission per contract on both sides.
-Early assignment, dividends and intraday moves are not modeled.
+Early assignment, dividends and intraday moves are not modeled. Every rule sees only that day and the days
+before it. Trading days missing from the data are in the result's "missing" and "warnings", and each trade
+held across some has their number in "missing_days".
 
 Run from a shell:
     python zeus_backtest.py download SPY QQQ
@@ -44,6 +50,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import hashlib
+import importlib.metadata
 import json
 import logging
 import math
@@ -53,15 +60,18 @@ import sys
 import threading
 import time
 import urllib.request
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.dataset as pads
 import pyarrow.parquet as pq
 
 _log = logging.getLogger("zeus.backtest")
+_KEEP = threading.Lock()                              # one writer at a time for the files of keep()
 
 try:
     import zeus_config as hc
@@ -72,7 +82,7 @@ except ImportError:                                   # run as a script from ano
 REPO_URL = "https://github.com/jackson-cmd/zeus-options-terminal/tree/main/data"
 BASE_URL = "https://raw.githubusercontent.com/jackson-cmd/zeus-options-terminal/main/data/"
 CHECKOUT_DATA = Path(__file__).resolve().parent.parent / "data"   # data/ next to zeus/ in a git checkout
-EXIT_REASONS = ("profit_target", "stop_loss", "dte", "max_days", "expiration", "end_of_test", "end_of_data")
+EXIT_REASONS = ("profit_target", "stop_loss", "dte", "max_days", "expiration", "end_of_test")
 TICKERS = ("SPY", "QQQ")
 MULT = 100
 COLUMNS = ["date", "expiration", "right", "strike", "bid", "ask", "last", "volume", "open_interest",
@@ -82,7 +92,11 @@ _FILE_RE = re.compile(r"^([A-Z]{1,6})_(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?\.parquet
 
 
 class BacktestError(ValueError):
-    """A spec or data problem the user can fix; the message says what."""
+    """A spec or data problem the user can fix; the message says what. `kind` lets the page say it in its own language."""
+
+    def __init__(self, message: str, kind: str | None = None):
+        super().__init__(message)
+        self.kind = kind
 
 
 # ====================================================================== data
@@ -155,6 +169,88 @@ def _local_tickers() -> list[str]:
             if m:
                 found.add(m.group(1))
     return sorted(found)
+
+
+def kept(name: str) -> dict:
+    """A small result worked out before and kept in the runtime folder ({} when there is none), so that opening
+    the page after a restart does not work it out again. Who uses it checks that it still fits the files."""
+    try:
+        d = json.loads((hc.home() / "runtime" / f"backtest__{name}.json").read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def keep(name: str, d: dict) -> None:
+    p = hc.home() / "runtime" / f"backtest__{name}.json"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(d, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:                                  # a full disk costs the speed, not the answer
+        _log.warning("could not keep %s", p, exc_info=True)
+
+
+@lru_cache(maxsize=1024)
+def _file_days(path: str, mtime_ns: int) -> tuple[tuple[dt.date, bool], ...]:
+    """(day, whether it has a stock price) for each day of one file. Read once: a changed file has a new mtime."""
+    t = pads.dataset(path, format="parquet").to_table(columns=["date", "underlying"])
+    t = t.group_by("date").aggregate([("underlying", "max")]).to_pylist()
+    return tuple(sorted((r["date"], bool(r["underlying_max"] and r["underlying_max"] > 0)) for r in t))
+
+
+@lru_cache(maxsize=64)
+def _sessions(year: int) -> tuple[dt.date, ...]:
+    """The NYSE trading days of a year; empty without the calendar package, and then missing days are not reported.
+    Loading that package takes a second or more, so the days are kept until another version of it is installed."""
+    try:
+        have = importlib.metadata.version("pandas_market_calendars")
+        was = kept("sessions")
+        if was.get("version") == have and was.get("years", {}).get(str(year)):
+            return tuple(dt.date.fromisoformat(d) for d in was["years"][str(year)])
+        import pandas_market_calendars as mcal
+        days = tuple(d.date() for d in mcal.get_calendar("NYSE").valid_days(f"{year}-01-01", f"{year}-12-31"))
+        with _KEEP:
+            was = kept("sessions")
+            years = was["years"] if was.get("version") == have else {}
+            keep("sessions", {"version": have, "years": {**years, str(year): [d.isoformat() for d in days]}})
+        return days
+    except Exception:                                # noqa: BLE001
+        _log.warning("no NYSE calendar for %s", year, exc_info=True)
+        return ()
+
+
+def _trading_days(start: dt.date, end: dt.date) -> list[dt.date]:
+    return [d for y in range(start.year, end.year + 1) for d in _sessions(y) if start <= d <= end]
+
+
+def _data_days(ticker: str, start: dt.date, end: dt.date) -> dict[dt.date, bool]:
+    """Every day of [start, end] in the files, and whether it has a stock price."""
+    return {d: priced for p in _files_for(ticker, start, end) for d, priced in _file_days(str(p), p.stat().st_mtime_ns)
+            if start <= d <= end}
+
+
+def gaps(ticker: str, start, end) -> dict:
+    """What the data lack between two days: {"days": how many trading days are missing, "ranges": [[first, last,
+    how many], ...], "no_price": [days whose file has no stock price]}. Days before the first file or after the
+    last one are not gaps; the result says where the data start and end."""
+    t, start, end = _ticker(ticker), _d(start), _d(end)
+    cov = coverage(t).get(t) or {}
+    if not cov.get("first") or not cov.get("last"):
+        return {"days": 0, "ranges": [], "no_price": []}
+    have = _data_days(t, start, end)
+    ranges: list[list] = []
+    before = None                                    # the trading day before, to join neighbors into one range
+    for d in _trading_days(max(start, _d(cov["first"])), min(end, _d(cov["last"]))):
+        if d not in have:
+            if ranges and ranges[-1][1] == before:
+                ranges[-1][1:] = [d, ranges[-1][2] + 1]
+            else:
+                ranges.append([d, d, 1])
+        before = d
+    return {"days": sum(x[2] for x in ranges), "ranges": [[a.isoformat(), b.isoformat(), n] for a, b, n in ranges],
+            "no_price": [d.isoformat() for d in sorted(have) if not have[d]]}
 
 
 # ---------------------------------------------------------------- download
@@ -275,6 +371,24 @@ def _files_for(ticker: str, start: dt.date, end: dt.date) -> list[Path]:
     return out
 
 
+def days_to_expiry() -> pads.Expression:
+    """For the filter of a read: the rows that are not needed are dropped while the file is read. Reading a year
+    whole and dropping them afterwards took 700 MB."""
+    day = lambda c: pads.field(c).cast(pa.date32()).cast(pa.int32())                   # noqa: E731
+    return day("expiration") - day("date")
+
+
+def _quarters(start: dt.date, end: dt.date) -> list[tuple[dt.date, dt.date]]:
+    """[start, end] in calendar quarters: how much of the chain a run holds at a time."""
+    out = []
+    while start <= end:
+        q = (start.month - 1) // 3
+        last = (dt.date(start.year + (q == 3), (q * 3 + 3) % 12 + 1, 1)) - dt.timedelta(days=1)
+        out.append((start, min(last, end)))
+        start = last + dt.timedelta(days=1)
+    return out
+
+
 def load(ticker: str, start, end, columns=None, max_dte: int | None = None) -> pd.DataFrame:
     """Rows of [start, end] (dates inclusive), sorted by date, expiration, right, strike."""
     start, end = _d(start), _d(end)
@@ -285,14 +399,15 @@ def load(ticker: str, start, end, columns=None, max_dte: int | None = None) -> p
     cols = columns or COLUMNS
     ds = pads.dataset([str(p) for p in files], format="parquet")
     f = (pads.field("date") >= pd.Timestamp(start).date()) & (pads.field("date") <= pd.Timestamp(end).date())
-    tab = ds.to_table(columns=cols, filter=f)
-    df = tab.to_pandas()
+    if max_dte is not None:
+        f &= days_to_expiry() <= max_dte
+    # one thread, and memory that goes back to the system: Arrow's own pool keeps what every thread once used,
+    # and a run of two years then peaks 200 MB higher
+    df = ds.to_table(columns=cols, filter=f, use_threads=False, memory_pool=pa.system_memory_pool()).to_pandas()
     if df.empty:
         return df
     df["date"] = pd.to_datetime(df["date"])
     df["expiration"] = pd.to_datetime(df["expiration"])
-    if max_dte is not None:
-        df = df[(df["expiration"] - df["date"]).dt.days <= max_dte]
     return df.sort_values(["date", "expiration", "right", "strike"], kind="stable").reset_index(drop=True)
 
 
@@ -314,7 +429,7 @@ def chain(ticker: str, day, dte_min: int = 0, dte_max: int = 60, right: str | No
         df = df[df["delta"].abs() >= delta_min]
     if delta_max is not None:
         df = df[df["delta"].abs() <= delta_max]
-    spot = float(df["underlying"].iloc[0]) if len(df) else None
+    spot = _f(df["underlying"].iloc[0], 4) if len(df) else None      # None on a day whose file has no stock price
     df = df.assign(dist=(df["strike"] - (spot or 0)).abs()).sort_values(["expiration", "dist"])
     total = len(df)
     df = df.groupby("expiration", group_keys=False).head(max(2, limit // max(1, df["expiration"].nunique())))
@@ -459,6 +574,51 @@ def presets() -> list[dict]:
              "spec": copy.deepcopy(v["spec"])} for k, v in PRESETS.items()]
 
 
+def _num(v, name: str, lo: float | None = None, hi: float | None = None, whole: bool = False):
+    """A checked number. One that cannot be used is refused by name, never replaced by another: a backtest of
+    different numbers than the ones asked for looks right and is wrong."""
+    try:
+        if isinstance(v, bool):
+            raise ValueError
+        x = float(v)
+        if not math.isfinite(x):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise BacktestError(f"{name} must be a number") from None
+    if whole and x != int(x):
+        raise BacktestError(f"{name} must be a whole number")
+    if (lo is not None and x < lo) or (hi is not None and x > hi):
+        raise BacktestError(f"{name} must be {lo:g} to {hi:g}" if hi is not None else f"{name} must be {lo:g} or more")
+    return int(x) if whole else x
+
+
+def _or(v, default):
+    return default if v is None or v == "" else v
+
+
+def _filter(f, where: str) -> dict:
+    """One entry condition, checked; a side left empty (None) is open."""
+    if not isinstance(f, dict) or f.get("type") not in FILTERS:
+        raise BacktestError(f"{where}.type must be one of {', '.join(FILTERS)}")
+    f = dict(f)
+    known = {"sma": {"days", "above"}, "return": {"days", "min", "max"}, "iv_rank": {"lookback", "min", "max"}}.get(f["type"], {"min", "max"})
+    extra = set(f) - known - {"type"}
+    if extra:
+        raise BacktestError(f"unknown field '{where}.{sorted(extra)[0]}'; {f['type']} takes {', '.join(sorted(known))}")
+    if f["type"] == "sma":
+        f["days"] = _num(_or(f.get("days"), 200), f"{where}.days", 2, 1000, whole=True)
+        return f
+    if f["type"] == "return":
+        f["days"] = _num(_or(f.get("days"), 5), f"{where}.days", 1, 1000, whole=True)
+    if f["type"] == "iv_rank":
+        f["lookback"] = _num(_or(f.get("lookback"), 252), f"{where}.lookback", 20, 1000, whole=True)
+    for k in ("min", "max"):
+        f[k] = None if _or(f.get(k), None) is None else _num(f[k], f"{where}.{k}")
+    if f["min"] is not None and f["max"] is not None and f["min"] > f["max"]:
+        raise BacktestError(f"{where}: min is above max")
+    return f
+
+
 def normalize_spec(spec: dict) -> dict:
     """Defaults filled in, every field checked; raises BacktestError naming the bad field."""
     if not isinstance(spec, dict):
@@ -477,8 +637,15 @@ def normalize_spec(spec: dict) -> dict:
         s = base
     out = copy.deepcopy(DEFAULTS)
     for k, v in s.items():
-        if k in ("dte", "entry", "exit") and isinstance(v, dict):
-            out[k].update({kk: vv for kk, vv in v.items()})
+        if k in ("dte", "entry", "exit"):
+            if v is None:
+                continue
+            if not isinstance(v, dict):
+                raise BacktestError(f"{k} must be an object")
+            extra = set(v) - set(DEFAULTS[k])
+            if extra:
+                raise BacktestError(f"unknown field '{k}.{sorted(extra)[0]}'")
+            out[k].update(v)
         elif k in ("name", "legs") or k in DEFAULTS:
             out[k] = v
         else:
@@ -501,10 +668,11 @@ def normalize_spec(spec: dict) -> dict:
         right = str(leg.get("right", "")).upper()[:1]
         if right not in ("C", "P"):
             raise BacktestError(f"legs[{i}].right must be C or P")
-        qty = int(leg.get("qty", 1) or 1)
-        if not 1 <= qty <= 100:
-            raise BacktestError(f"legs[{i}].qty must be 1 to 100")
+        qty = _num(_or(leg.get("qty"), 1), f"legs[{i}].qty", 1, 100, whole=True)
         st = leg.get("strike") or {"by": "atm"}
+        if not isinstance(st, dict):
+            raise BacktestError(f"legs[{i}].strike must be an object like {{\"by\": \"delta\", \"value\": 0.3}}")
+        st = dict(st)
         by = st.get("by")
         if by not in STRIKE_RULES:
             raise BacktestError(f"legs[{i}].strike.by must be one of {', '.join(STRIKE_RULES)}")
@@ -513,51 +681,41 @@ def normalize_spec(spec: dict) -> dict:
             if not isinstance(fr, int) or not 0 <= fr < i:
                 raise BacktestError(f"legs[{i}].strike.from must name an earlier leg (0 to {i - 1})")
         if by in ("delta", "pct", "offset", "offset_pct"):
-            try:
-                v = float(st.get("value"))
-            except (TypeError, ValueError):
-                raise BacktestError(f"legs[{i}].strike.value must be a number")
+            v = st["value"] = _num(st.get("value"), f"legs[{i}].strike.value")
             if by == "delta" and not 0 < abs(v) < 1:
                 raise BacktestError(f"legs[{i}].strike.value: a delta is between 0 and 1, e.g. 0.30")
         ld = leg.get("dte")
-        nl.append({"side": side, "right": right, "qty": qty, "strike": dict(st),
+        nl.append({"side": side, "right": right, "qty": qty, "strike": st,
                    **({"dte": _dte(ld, f"legs[{i}].dte")} if ld else {})})
     out["legs"] = nl
     out["dte"] = _dte(out["dte"], "dte")
     e = out["entry"]
     if e.get("every") not in ("day", "week", "month"):
         raise BacktestError("entry.every must be day, week or month")
-    e["weekday"] = int(e.get("weekday") or 0) % 5
-    e["max_open"] = max(1, min(50, int(e.get("max_open") or 1)))
-    e["min_days_between"] = max(0, int(e.get("min_days_between") or 0))
+    e["weekday"] = _num(_or(e.get("weekday"), 0), "entry.weekday", 0, 4, whole=True)
+    e["max_open"] = _num(_or(e.get("max_open"), 1), "entry.max_open", 1, 50, whole=True)
+    e["min_days_between"] = _num(_or(e.get("min_days_between"), 0), "entry.min_days_between", 0, 3650, whole=True)
     fl = e.get("filters") or []
     if not isinstance(fl, list):
         raise BacktestError("entry.filters must be a list")
-    for j, f in enumerate(fl):
-        if not isinstance(f, dict) or f.get("type") not in FILTERS:
-            raise BacktestError(f"entry.filters[{j}].type must be one of {', '.join(FILTERS)}")
+    e["filters"] = [_filter(f, f"entry.filters[{j}]") for j, f in enumerate(fl)]
     x = out["exit"]
     for k in ("profit_pct", "loss_pct", "dte", "max_days"):
-        if x.get(k) in ("", None):
-            x[k] = None
-        else:
-            x[k] = float(x[k])
-            if x[k] < 0:
-                raise BacktestError(f"exit.{k} cannot be negative")
-    out["slippage"] = min(1.0, max(0.0, float(out.get("slippage") or 0)))
-    out["commission"] = max(0.0, float(out.get("commission") or 0))
-    out["contracts"] = max(1, int(out.get("contracts") or 1))
-    out["risk_pct"] = float(out["risk_pct"]) if out.get("risk_pct") not in (None, "") else None
-    out["capital"] = max(1000.0, float(out.get("capital") or 100000))
+        x[k] = None if _or(x.get(k), None) is None else _num(x[k], f"exit.{k}", 0)
+    out["slippage"] = _num(_or(out.get("slippage"), 0), "slippage", 0, 1)
+    out["commission"] = _num(_or(out.get("commission"), 0), "commission", 0)
+    out["contracts"] = _num(_or(out.get("contracts"), 1), "contracts", 1, 1000, whole=True)
+    out["risk_pct"] = None if _or(out.get("risk_pct"), None) is None else _num(out["risk_pct"], "risk_pct", 0.01, 100)
+    out["capital"] = _num(_or(out.get("capital"), 100000), "capital", 1000)
     return out
 
 
 def _dte(d, where):
     if not isinstance(d, dict):
         raise BacktestError(f"{where} must be an object like {{\"target\": 45, \"min\": 30, \"max\": 60}}")
-    t = int(d.get("target", 45))
-    lo = int(d.get("min", max(0, t - 15)))
-    hi = int(d.get("max", t + 15))
+    t = _num(d.get("target", 45), f"{where}.target", 0, 1100, whole=True)
+    lo = _num(d.get("min", max(0, t - 15)), f"{where}.min", 0, 1100, whole=True)
+    hi = _num(d.get("max", min(1100, t + 15)), f"{where}.max", 0, 1100, whole=True)
     if not 0 <= lo <= t <= hi <= 1100:
         raise BacktestError(f"{where}: need 0 ≤ min ≤ target ≤ max")
     return {"target": t, "min": lo, "max": hi}
@@ -565,12 +723,13 @@ def _dte(d, where):
 
 # ====================================================================== engine
 class _Year:
-    """One loaded slice of the data with fast per-day lookups."""
+    """One loaded slice of the data with fast per-day lookups. It copies what it needs, so the frame can go."""
 
     def __init__(self, df: pd.DataFrame):
-        self.df = df
         self.dates = df["date"].values.astype("datetime64[D]")
-        self.exp = df["expiration"].values.astype("datetime64[D]")
+        # monthly options before February 2015 carry a Saturday expiration; they last traded, and settle, on the Friday
+        exp = df["expiration"].values.astype("datetime64[D]")
+        self.exp = exp - ((exp.astype(np.int64) + 3) % 7 == 5).astype("timedelta64[D]")
         self.right = (df["right"].values == "P").astype(np.int64)
         self.strike = df["strike"].values.astype(np.float64)
         self.bid = df["bid"].values.astype(np.float64)
@@ -722,17 +881,24 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
     warm = 0
     for f in filters:
         if f["type"] == "sma":
-            warm = max(warm, int(f.get("days", 200)) * 7 // 5 + 10)
+            warm = max(warm, f["days"] * 3 // 2 + 10)          # 252 trading days are 365 days, so 7/5 falls short
         elif f["type"] == "iv_rank":
-            warm = max(warm, int(f.get("lookback", 252)) * 7 // 5 + 10)
+            warm = max(warm, f["lookback"] * 3 // 2 + 10)
         elif f["type"] == "return":
-            warm = max(warm, int(f.get("days", 5)) * 7 // 5 + 10)
+            warm = max(warm, f["days"] * 3 // 2 + 10)
     max_dte = max([s["dte"]["max"]] + [l["dte"]["max"] for l in s["legs"] if "dte" in l])
+    # the ATM IV of the entry rules is read about 30 days out, whatever the strategy trades; expirations are at
+    # most five weeks apart, so the one nearest 30 days is never past 50
+    max_dte = max(max_dte + 5, 50)
     files = _files_for(T, start - dt.timedelta(days=warm), end)
     if not files:
         raise BacktestError(f"No {T} option history on this computer for {start.year}–{end.year}. "
-                            f"Download it first (backtest page → Download, or: python zeus_backtest.py download {T}).")
+                            f"Download it first (backtest page → Download, or: python zeus_backtest.py download {T}).", "no_days")
     cov = coverage(T).get(T, {})
+    asked_end = end
+    have = _data_days(T, start, end)
+    if have:
+        end = max(have)        # the test ends on the last day there is: an end on a weekend closes like any other
     slip, comm = s["slippage"], s["commission"]
     x = s["exit"]
     ent = s["entry"]
@@ -743,26 +909,28 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
     equity: list[tuple[str, float]] = []
     hist_dates, hist_und, hist_iv = [], [], []
     last_entry: dt.date | None = None
-    last_month = None
+    day_before = this_day = None             # the trading day before this one, which may lie before the range
     warnings: list[str] = []
     skipped = {"no_expiration": 0, "no_strike": 0, "no_quote": 0, "no_credit": 0, "size": 0}
-    years = list(range((start - dt.timedelta(days=warm)).year, end.year + 1))
+    spans = _quarters(start - dt.timedelta(days=warm), end)
     n_days_open = 0
+    entry_days = 0                           # days the schedule and the room allowed an entry, before the conditions
     n_days = 0
 
-    for yi, year in enumerate(years):
-        ys, ye = max(dt.date(year, 1, 1), start - dt.timedelta(days=warm)), min(dt.date(year, 12, 31), end)
+    for si, (first, last) in enumerate(spans):
         try:
-            df = load(T, ys, ye, columns=["date", "expiration", "right", "strike", "bid", "ask", "underlying",
-                                          "delta", "iv"], max_dte=max_dte + 5)
+            df = load(T, first, last, columns=["date", "expiration", "right", "strike", "bid", "ask", "underlying",
+                                          "delta", "iv"], max_dte=max_dte)
         except BacktestError:
             continue
         if df.empty:
             continue
         Y = _Year(df)
+        del df
         for di, day in enumerate(Y.days):
             lo, hi = Y.day_slice(di)
             dday = day.astype("datetime64[D]").astype(dt.date)
+            day_before, this_day = this_day, dday
             S = float(Y.und[lo])
             priced = S > 0                       # False on NaN: without a stock price there is no ATM, no
             aiv = _atm_iv(Y, lo, hi, day) if priced else None      # settlement and no entry that day
@@ -822,23 +990,21 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
                     fees = comm * sum(l["q"] for l in pos["legs"] if not l.get("settled")) * pos["n"]
                     p = (exit_val - pos["entry_value"]) * pos["n"] - fees - pos["entry_fees"]
                     realized += p
-                    trades.append(_trade_out(pos, dday, exit_val, p, reason, S))
+                    trades.append(_trade_out(pos, dday, exit_val, p, reason, S, fees + pos["entry_fees"]))
                 else:
                     unreal += pnl - pos["entry_fees"]
                     still.append(pos)
             open_pos = still
-            if open_pos:
-                n_days_open += 1
             # ---------------- entry
             can = priced and len(open_pos) < ent["max_open"] and dday < end
             if can and ent["every"] == "week":
                 # the chosen weekday, or the next trading day of that week when it is a holiday
-                can = dday.weekday() >= ent["weekday"] and (
-                    last_entry is None or last_entry.isocalendar()[:2] != dday.isocalendar()[:2])
+                can = _first_since(dday - dt.timedelta(days=dday.weekday() - ent["weekday"]), dday, day_before)
             if can and ent["every"] == "month":
-                can = (dday.year, dday.month) != last_month
+                can = _first_since(dday.replace(day=1), dday, day_before)
             if can and ent["min_days_between"] and last_entry and (dday - last_entry).days < ent["min_days_between"]:
                 can = False
+            entry_days += bool(can)
             if can and filters and not _filters_pass(filters, hist_und, hist_iv, aiv):
                 can = False
             if can and signal is not None:
@@ -870,29 +1036,37 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
                         pos["max_loss"] = _max_loss_per_unit(pos["legs"], pos["entry_value"]) * n
                         open_pos.append(pos)
                         last_entry = dday
-                        last_month = (dday.year, dday.month)
-                        unreal -= pos["entry_fees"]
+                        # marked at mid from the first close on, so the slippage paid counts that day
+                        mark = sum(l["sgn"] * l["q"] * l["px"] * MULT for l in pos["legs"])
+                        unreal += (mark - pos["entry_value"]) * n - pos["entry_fees"]
+            n_days_open += bool(open_pos)            # held over this close, a position opened at it included
             equity.append((dday.isoformat(), cap + realized + unreal))
         if progress:
-            progress((yi + 1) / len(years))
-        del df, Y
-    # anything still open at the end of the data closes at its last mark
-    for pos in open_pos:
-        exit_val = sum(l["sgn"] * l["q"] * l["px"] * MULT for l in pos["legs"])
-        p = (exit_val - pos["entry_value"]) * pos["n"] - pos["entry_fees"]
-        realized += p
-        trades.append(_trade_out(pos, _d(equity[-1][0]) if equity else end, exit_val, p, "end_of_data", None))
-    if equity and open_pos:
-        equity[-1] = (equity[-1][0], cap + realized)
+            progress((si + 1) / len(spans))
+        del Y
     if not equity:
         raise BacktestError(f"No {T} trading days between {start} and {end} in the data on this computer "
-                            f"({cov.get('first')} to {cov.get('last')}).")
-    if cov.get("last") and end > _d(cov["last"]):
+                            f"({cov.get('first')} to {cov.get('last')}).", "no_days")
+    missing = gaps(T, start, asked_end)
+    lost = [d for a, b, _ in missing["ranges"] for d in _trading_days(_d(a), _d(b))]
+    for t in trades:
+        t["missing_days"] = sum(t["opened"] < d.isoformat() < t["closed"] for d in lost)
+    if missing["days"]:
+        count = lambda n, what: f"{n} {what}" + ("" if n == 1 else "s")            # noqa: E731
+        warnings.append(f"no data on {count(missing['days'], 'trading day')}: "
+                        + ", ".join(a if a == b else f"{a} to {b}" for a, b, _ in missing["ranges"]))
+        n = sum(t["missing_days"] > 0 for t in trades)
+        if n:
+            warnings.append(f"{count(n, 'trade')} held across missing days: an exit due on one of them happens "
+                            "on the next day in the data, at that day's prices")
+    if missing["no_price"]:
+        warnings.append("days without a stock price: " + ", ".join(missing["no_price"]))
+    if cov.get("last") and asked_end > _d(cov["last"]):
         warnings.append(f"data ends {cov['last']}")
     if cov.get("first") and start < _d(cov["first"]):
         warnings.append(f"data starts {cov['first']}")
     stats = _stats(trades, equity, cap, n_days, n_days_open)
-    return _finite({"spec": s, "stats": stats, "equity": _thin(equity, 1500), "trades": trades,
+    return _finite({"spec": s, "stats": stats, "equity": _thin(equity, 6000), "trades": trades, "missing": missing, "entry_days": entry_days,
                     "yearly": _yearly(trades), "skipped": skipped, "warnings": warnings,
                     "data": {"first": cov.get("first"), "last": cov.get("last")},
                     "seconds": round(time.time() - t0, 2)})
@@ -994,7 +1168,15 @@ def _open(Y: _Year, lo, hi, day, S, s, skipped):
     return {"legs": legs, "entry_value": entry_value}
 
 
-def _trade_out(pos, closed: dt.date, exit_val: float, pnl: float, reason: str, S) -> dict:
+def _first_since(since: dt.date, day: dt.date, before: dt.date | None) -> bool:
+    """Is `day` the first trading day from `since` on? `before` is the trading day before it in the data; the first
+    day of the data has none, and the calendar answers."""
+    if day < since:
+        return False
+    return before < since if before else not _trading_days(since, day - dt.timedelta(days=1))
+
+
+def _trade_out(pos, closed: dt.date, exit_val: float, pnl: float, reason: str, S, fees: float) -> dict:
     n = pos["n"]
     legs = [{"side": "buy" if l["sgn"] > 0 else "sell", "qty": l["q"] * n, "right": "CP"[l["r"]],
              "strike": l["k"], "expiration": l["exp"].astype("datetime64[D]").astype(dt.date).isoformat(),
@@ -1004,7 +1186,7 @@ def _trade_out(pos, closed: dt.date, exit_val: float, pnl: float, reason: str, S
             "days": (closed - pos["opened"]).days, "contracts": n,
             "entry": round(-pos["entry_value"] * n, 2),             # + = credit received, - = debit paid
             "exit": round(-exit_val * n, 2), "pnl": round(pnl, 2),
-            "fees": round(pos["entry_fees"] * 2, 2), "reason": reason,
+            "fees": round(fees, 2), "reason": reason,             # an expired leg pays none at the end
             "max_loss": round(pos["max_loss"], 2) if math.isfinite(pos.get("max_loss", float("inf"))) else None,
             "underlying_open": round(pos["und_open"], 2), "underlying_close": round(S, 2) if S else None,
             "iv_open": round(pos["iv_open"], 4) if pos.get("iv_open") else None, "legs": legs}
@@ -1012,7 +1194,7 @@ def _trade_out(pos, closed: dt.date, exit_val: float, pnl: float, reason: str, S
 
 def _stats(trades, equity, cap, n_days, n_days_open) -> dict:
     pnl = np.array([t["pnl"] for t in trades]) if trades else np.array([])
-    eq = np.array([e[1] for e in equity])
+    eq = np.array([cap] + [e[1] for e in equity])      # from the starting capital: the first day's costs are a loss too
     peak = np.maximum.accumulate(eq)
     dd = eq - peak
     ddp = np.where(peak > 0, dd / peak, 0)
@@ -1067,12 +1249,12 @@ def _thin(eq, n):
 
 
 def trades_csv(result: dict) -> str:
-    lines = ["opened,closed,days,contracts,legs,entry,exit,pnl,reason,underlying_open,underlying_close"]
+    lines = ["opened,closed,days,contracts,legs,entry,exit,pnl,reason,underlying_open,underlying_close,fees,missing_days"]
     for t in result.get("trades", []):
         legs = " ".join(f"{l['side']} {l['qty']} {l['expiration']} {l['strike']:g}{l['right']} @{l['entry']}"
                         for l in t["legs"])
         lines.append(f"{t['opened']},{t['closed']},{t['days']},{t['contracts']},\"{legs}\",{t['entry']},"
-                     f"{t['exit']},{t['pnl']},{t['reason']},{t['underlying_open']},{t['underlying_close'] or ''}")
+                     f"{t['exit']},{t['pnl']},{t['reason']},{t['underlying_open']},{t['underlying_close'] or ''},{t['fees']},{t['missing_days']}")
     return "\n".join(lines) + "\n"
 
 

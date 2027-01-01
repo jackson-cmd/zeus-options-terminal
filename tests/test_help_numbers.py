@@ -74,11 +74,11 @@ def g(x) -> str:
 
 # ------------------------------------------------------------------ risk view
 def test_stress_card_matches_the_stress_test(cards):
-    assert "const T_tmrw = Math.max(0, analysis.T - 1/365);" in ANALYZER          # tomorrow
-    assert "const dailySigma = iv * Math.sqrt(1/365);" in ANALYZER
+    assert "tomorrow = now + 86400000, base = at(S, now)" in ANALYZER              # tomorrow, from today's value
+    assert "return strat.current_price * iv * Math.sqrt(1/365);" in ANALYZER
     assert "const Z_VAR = 1.645;" in ANALYZER and "const Z_MAX = 3.5;" in ANALYZER
     cvar = ANALYZER.split("function computeVarCvar(", 1)[1].split("\n}", 1)[0]
-    assert "const N = 12;" in cvar
+    assert "const N = 12," in cvar and "w = normPDF(z)" in cvar
     for lang in ("zh", "en"):
         t = text(cards["risk.stress"], lang)
         assert "√(1/365)" in t and "1.645σ" in t and "3.5σ" in t and "12 " in t and "68%" in t
@@ -94,13 +94,13 @@ def test_totals_card_matches_how_the_totals_add_up(cards):
 
 def test_upside_and_captured_cards_match_the_expectation(cards):
     ev = ANALYZER.split("function expectedProfitAtExpiry(", 1)[1].split("\n}", 1)[0]
-    assert "const lo = S * 0.02, hi = S * 4, N = 600" in ev
+    assert "N = 1600, dz = 16 / N" in ev and "z = -8 + (i + 0.5) * dz" in ev
     assert "const mu = Math.log(S) + (r - 0.5 * ivEff * ivEff) * T;" in ev           # risk-free drift
     assert "maxProfit - Math.max(1, maxProfit * 0.01)" in ev
     assert "const dflt = rg === 'bull' ? 70 : rg === 'chop' ? 50 : 65;" in ANALYZER
     for lang in ("zh", "en"):
         up, cap = text(cards["risk.upside"], lang), text(cards["risk.captured"], lang)
-        assert "2%" in up and "600" in up and "70%" in up and "50%" in up and "65%" in up
+        assert "±8σ" in up and "1,600" in up and "70%" in up and "50%" in up and "65%" in up
         assert "1%" in cap and "$1" in cap and "50%" in cap
 
 
@@ -189,7 +189,7 @@ def test_ta_key_levels_and_earnings_cards_match_the_engine(cards):
         assert g(p["lift_min"]) in t and g(p["ssp_bull_thr"] * 100) + "%" in t and g(p["ssp_bear_thr"] * 100) + "%" in t
         assert "52" in t
     assert "hIcon('keylevels')" in TA_PAGE
-    assert "e.days <= 7 ? 'var(--red)' : (e.days <= 14 ?" in TA_PAGE
+    assert "e.days <= 7 ? 'warn hot' : (e.days <= 14 ? 'warn'" in TA_PAGE
     for lang in ("zh", "en"):
         t = text(cards["ta.c.earn"], lang)
         assert "7" in t and "14" in t

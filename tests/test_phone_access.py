@@ -334,6 +334,38 @@ def test_control_writes_need_the_zeus_header():
     assert r.status_code == 200 and r.json()["code"] != old
 
 
+def test_another_sites_page_cannot_write_anything():
+    # a plain POST needs no permission from CORS: the browser sends it and only hides the answer
+    app = make_app()
+    hits = []
+
+    @app.api_route("/api/anything", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    def anything():
+        hits.append(1)
+        return {"ok": True}
+
+    c = local(app)
+    for origin in ("https://evil.example", "http://localhost.evil.example", "null"):
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            assert c.request(method, "/api/anything", headers={"Origin": origin}).status_code == 403, (origin, method)
+    assert not hits
+    assert c.get("/api/anything", headers={"Origin": "https://evil.example"}).status_code == 200      # reading stays CORS's job
+    for origin in (None, "http://localhost:8765", "http://127.0.0.1:8765", "chrome-extension://abcdefghijklmnop"):
+        assert c.post("/api/anything", headers={"Origin": origin} if origin else {}).status_code == 200, origin
+    phone_on()
+    p = phone(app)
+    log_in(p)
+    assert p.post("/api/anything", headers={"Origin": "https://" + TAILNET}).status_code == 200
+    assert p.post("/api/anything", headers={"Origin": "https://evil.example"}).status_code == 403
+
+
+def test_another_site_cannot_frame_zeus():
+    """Its page could lay something else over ZEUS and steer the clicks. ZEUS frames its own settings page."""
+    c = local(make_app())
+    for path in ("/", "/settings", "/api/health", "/no-such-page"):
+        assert c.get(path).headers["x-frame-options"] == "SAMEORIGIN", path
+
+
 def test_parse_tailscale_serve_status():
     cfg = {"TCP": {"443": {"HTTPS": True}},
            "Web": {TAILNET + ":443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}},

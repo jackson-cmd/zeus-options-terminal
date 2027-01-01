@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ZEUS Terminal · Settings</title>
 <style>
-:root{--bg:#0d1117;--bg2:#161b22;--bg3:#1c2333;--border:#30363d;--text:#e6edf3;--text2:#8b949e;--muted:#6e7681;
---green:#3fb950;--red:#f85149;--blue:#58a6ff;--yellow:#d29922;--accent:#1f6feb;--gold:#e3b341}
+:root{--bg:#080a1e;--bg2:#0f1230;--bg3:#181c40;--border:#343a63;--text:#f2f4fa;--text2:#a6acc4;--muted:#8088a6;
+--green:#3fb950;--red:#f85149;--blue:#4db5f5;--yellow:#d29922;--accent:#1478be;--gold:#e3b341}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
 a{color:var(--blue)}
@@ -15,7 +15,7 @@ header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;
 .brand span{color:var(--gold);margin-left:6px;letter-spacing:1px}
 .tag{color:var(--text2);font-size:12px}
 .sp{flex:1}
-button{font:inherit;cursor:pointer;border-radius:6px;border:1px solid var(--border);background:#21262d;color:var(--text);padding:6px 12px}
+button{font:inherit;cursor:pointer;border-radius:6px;border:1px solid var(--border);background:#1b1f40;color:var(--text);padding:6px 12px}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 button.ghost{background:transparent}
 button.danger{color:var(--red)}
@@ -33,7 +33,7 @@ section{display:none;background:var(--bg2);border:1px solid var(--border);border
 section.on{display:block}
 h2{font-size:16px;margin:0 0 4px}
 .intro{color:var(--text2);font-size:12.5px;margin:0 0 14px}
-.row{display:grid;grid-template-columns:260px 1fr;gap:14px;padding:10px 0;border-top:1px solid #21262d}
+.row{display:grid;grid-template-columns:260px 1fr;gap:14px;padding:10px 0;border-top:1px solid #1b1f40}
 .row:first-of-type{border-top:none}
 .row label{font-weight:600;font-size:13px}
 .row .help{color:var(--muted);font-size:11.5px;margin-top:2px;font-weight:400}
@@ -48,20 +48,20 @@ textarea{min-height:84px;font-family:ui-monospace,Menlo,monospace;font-size:12px
 .grid-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
 .grid-form label{font-size:11px;color:var(--text2);display:block;margin-bottom:2px}
 table{width:100%;border-collapse:collapse;font-size:12px;margin-top:10px}
-th,td{padding:6px 8px;border-bottom:1px solid #21262d;text-align:left;white-space:nowrap}
+th,td{padding:6px 8px;border-bottom:1px solid #1b1f40;text-align:left;white-space:nowrap}
 th{color:var(--text2);font-weight:600;position:sticky;top:0;background:var(--bg2)}
 td.num{text-align:right;font-variant-numeric:tabular-nums}
-.tablewrap{max-height:420px;overflow:auto;border:1px solid #21262d;border-radius:8px}
+.tablewrap{max-height:420px;overflow:auto;border:1px solid #1b1f40;border-radius:8px}
 .drop{border:1px dashed var(--border);border-radius:10px;padding:16px;text-align:center;color:var(--text2)}
 .drop.hover{border-color:var(--blue);color:var(--blue)}
-.note{background:#0d1117;border:1px solid #21262d;border-radius:8px;padding:10px 12px;color:var(--text2);font-size:12px;margin:10px 0}
+.note{background:#080a1e;border:1px solid #1b1f40;border-radius:8px;padding:10px 12px;color:var(--text2);font-size:12px;margin:10px 0}
 .note b{color:var(--text)}
 .en{color:var(--text2);font-size:.92em;margin-top:3px}
 .lab-en{color:var(--text2);font-weight:500;font-size:11.5px}
 .client{margin-top:14px}
 .client h3{font-size:13px;margin:0;display:flex;align-items:center;gap:8px;justify-content:space-between}
 .client h3 button{padding:3px 10px;font-size:12px;flex-shrink:0}
-pre.snip{background:var(--bg);border:1px solid #21262d;border-radius:8px;padding:10px 12px;margin:6px 0 0;font:12px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;color:var(--text)}
+pre.snip{background:var(--bg);border:1px solid #1b1f40;border-radius:8px;padding:10px 12px;margin:6px 0 0;font:12px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;color:var(--text)}
 code{font:12px ui-monospace,Menlo,monospace;background:var(--bg3);border-radius:4px;padding:1px 5px;color:var(--text)}
 .sub{margin:18px 0 2px;padding:12px 0 0;border-top:1px solid var(--border)}
 .sub h3{font-size:14px;margin:0 0 4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -76,21 +76,21 @@ table.cmp th,table.cmp td{white-space:normal;vertical-align:top}
 .qr p{margin:6px 0 0}
 .code{font:700 26px/1.3 ui-monospace,Menlo,monospace;letter-spacing:4px;color:var(--gold);margin:2px 0 4px}
 .arstat{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:0 0 14px}
-.arstat>div{background:var(--bg);border:1px solid #21262d;border-radius:8px;padding:8px 10px}
+.arstat>div{background:var(--bg);border:1px solid #1b1f40;border-radius:8px;padding:8px 10px}
 .arstat .k{color:var(--text2);font-size:11px}
 .arstat .v{font-weight:700;font-size:13.5px;margin-top:2px}
 .arstat .v small{display:block;font-weight:500;font-size:11.5px;color:var(--text2)}
 .arsum{position:sticky;top:58px;z-index:2;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:8px 12px;margin:6px 0 10px}
 .arsum b{font-size:15px;color:var(--gold)}
 .arsum span{color:var(--text2);font-size:12px}
-.arpick{margin:12px 0 0;padding:10px 0 0;border-top:1px solid #21262d}
+.arpick{margin:12px 0 0;padding:10px 0 0;border-top:1px solid #1b1f40}
 .arpick h3{font-size:13px;margin:0 0 6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .arpick h3 .help{font-weight:400;color:var(--muted);font-size:11.5px}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
-.chip{font-size:12px;padding:3px 9px;border-radius:14px;background:#21262d;border:1px solid var(--border);color:var(--text);cursor:pointer;line-height:1.5}
+.chip{font-size:12px;padding:3px 9px;border-radius:14px;background:#1b1f40;border:1px solid var(--border);color:var(--text);cursor:pointer;line-height:1.5}
 .chip .n{color:var(--text2);margin-left:4px;font-variant-numeric:tabular-nums}
-.chip.on{background:#1f6feb33;border-color:var(--accent);color:#fff}
-.chip.on .n{color:#c9d1d9}
+.chip.on{background:#1478be33;border-color:var(--accent);color:#fff}
+.chip.on .n{color:#d6daea}
 .chip.tk{cursor:default;font:12px ui-monospace,Menlo,monospace}
 .chip.tk button{border:none;background:none;color:var(--text2);padding:0 0 0 4px;cursor:pointer}
 .chip.tk button:hover{color:var(--red)}
@@ -103,8 +103,8 @@ table.cmp th,table.cmp td{white-space:normal;vertical-align:top}
 .arform .help{color:var(--muted);font-size:11.5px;margin-top:3px}
 .switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:600}
 .switch input{width:auto;margin:0;transform:scale(1.25)}
-.prog{height:8px;background:#21262d;border-radius:5px;overflow:hidden;margin:8px 0 4px}
-.prog i{display:block;height:100%;width:0;background:linear-gradient(90deg,#1f6feb,#3fb950);transition:width .4s}
+.prog{height:8px;background:#1b1f40;border-radius:5px;overflow:hidden;margin:8px 0 4px}
+.prog i{display:block;height:100%;width:0;background:linear-gradient(90deg,#1478be,#3fb950);transition:width .4s}
 .arlist{font:12px/1.7 ui-monospace,Menlo,monospace;color:var(--text2);word-break:break-word;margin-top:6px}
 @media (max-width:720px){.row{grid-template-columns:1fr}header .tag{display:none}}
 </style>
@@ -161,6 +161,12 @@ const T = {
   s_trades: ['笔交易', 'trades'], s_pos: ['个持仓', 'open positions'], s_cash: ['现金', 'Cash'], s_real: ['已实现盈亏', 'Realized P/L'],
   s_start: ['初始现金', 'Starting cash'],
   del: ['删除', 'Delete'], confirm_clear: ['确定删除全部手动交易?不可恢复。', 'Delete ALL manual trades? This cannot be undone.'],
+  damaged: ['有 {x} 笔成交的数字读不出来（标红，问号处），没有算进持仓。请删掉它，再重新录入。', '{x} trade(s) hold a number that cannot be read (marked red, with a question mark). They are not counted. Delete them and enter them again.'],
+  spin: ['{x}：价格在 {d} 调整过（{r}），多半是分拆。股数没有改。因此拿到的新股票请另外录入。', '{x}: the price was adjusted on {d} ({r}), most likely for a spin-off. The number of shares was not changed. Enter the new shares you got as a trade of their own.'],
+  adj: ['{x}：{d} 的拆股或分拆改了这张期权的条款（{r}）。现在按新股价记成 {k}。它没有免费报价，市值是估算的。', '{x}: a split or spin-off changed this contract on {d} ({r}). It is kept as {k}, in terms of the new share price. Nobody quotes it for free, so its value is an estimate.'],
+  odd: ['{x}：代码末尾的数字说明它被拆股或分拆改过，但没查到是哪一次。现在按每张 {n} 股算，和券商不一样的话，请在 CSV 的 multiplier 列写上正确的股数。', '{x}: the digit at the end says that a split or spin-off changed this contract, but which one was not found. It is counted as {n} shares; if your broker says otherwise, put the right number in the multiplier column of the CSV.'],
+  est: ['这些期权经过分拆，到期盈亏是估算的，请以券商为准：{x}', 'These options went through a spin-off. Their profit or loss at expiration is an estimate; go by what your broker says: {x}'],
+  unsettled: ['这些期权已到期,但暂时取不到收盘价,还没结算:{x}', 'Expired, but the closing price cannot be fetched right now, so not settled yet: {x}'],
   imported: ['导入完成', 'Imported'], dup: ['重复跳过', 'duplicates skipped'], errs: ['行无法识别', 'rows not understood'],
   testmcp: ['测试 MCP', 'Test MCP'], agents_card: ['AI 智能体', 'AI agents'], paper_on: ['可下模拟单', 'paper trades on'],
   agents_intro: ['让本机的 AI 智能体直接读 ZEUS：Claude Code、Claude Desktop、通过 Codex 的 GPT、Gemini CLI，或者你自己写的智能体。不用 API key，也不用另起服务，ZEUS 开着接口就在。持仓、风险、体检、新闻、事件、交易日记都能读，真实订单一笔也下不了。打开第二个开关后，智能体还能在模拟盘里开仓、平仓。',
@@ -292,7 +298,7 @@ let VIEW = null, ACTIVE = 'broker';
 try { const a = new URL(location.href).searchParams.get('tab'); if (a) ACTIVE = a; } catch (e) {}
 
 function api(path, opts) {
-  return fetch(path, opts).then(r => r.json().catch(() => ({})).then(j => (r.ok ? j : Promise.reject(j.detail || j.error || r.status))));
+  return fetch(path, opts).then(r => r.json().catch(() => ({})).then(j => (r.ok ? j : Promise.reject((LANG !== 'en' && j.error_zh) || j.detail || j.error || r.status))));
 }
 function applyStatic() {
   document.documentElement.lang = LANG === 'en' ? 'en' : 'zh';
@@ -312,7 +318,7 @@ function card(k, v, cls) { return '<div class="card"><div class="k">' + esc(k) +
 function renderCards() {
   const s = VIEW.status || {};
   const ai = s.ai || {};
-  let h = '';
+  let h = VIEW.error ? '<div class="bad" style="grid-column:1/-1">✗ ' + esc(VIEW.error) + '</div>' : '';
   const bm = s.broker_mode || 'manual';
   let bv = bm === 'tastytrade' ? '● ' + t('mode_tt') : bm === 'alpaca' ? '● ' + t('mode_alpaca') + ' · ' + t(s.alpaca_paper ? 'paper' : 'live')
     : bm === 'public' ? '● ' + t('mode_public') : '◐ ' + t('mode_manual') + '<span id="cardTrades" style="display:block;font-size:12px;font-weight:500;opacity:.8"></span>';
@@ -323,7 +329,8 @@ function renderCards() {
   if (s.market_fallback) qv += '<span style="display:block;font-size:11.5px;font-weight:500" class="warn">' + esc(t('fallback').replace('{x}', s.market_fallback)) + ' ' + esc(t('q_free')) + '</span>';
   h += card(t('quotes'), qv, ms === 'free' ? '' : 'ok');
   h += card(t('benzinga'), s.benzinga ? '● ' + t('connected') : '○ ' + t('notconnected'), s.benzinga ? 'ok' : '');
-  h += card(t('ai'), ai.provider && ai.provider !== 'off' ? '● ' + esc(ai.provider) + ' · ' + esc(ai.fast || '') : '○ ' + t('off'), ai.provider && ai.provider !== 'off' ? 'ok' : '');
+  h += card(t('ai'), (ai.provider && ai.provider !== 'off' ? '● ' + esc(ai.provider) + ' · ' + esc(ai.fast || '') : '○ ' + t('off'))
+    + (ai.news ? '<span style="display:block;font-size:12px;font-weight:500;opacity:.8">' + pick('新闻：', 'news: ') + esc(ai.news) + '</span>' : ''), ai.provider && ai.provider !== 'off' ? 'ok' : '');
   h += card(t('news'), 'Finviz' + (s.finviz_elite ? ' Elite' : '') + ' · WSJ · MarketWatch', 'ok');
   h += card(t('agents_card'), s.mcp ? '● MCP /mcp' + (s.mcp_paper_trades ? ' · ' + t('paper_on') : '') : '○ ' + t('off'), s.mcp ? 'ok' : '');
   h += card(t('phone_card'), s.phone_access ? '● ' + t('on') : '○ ' + t('off'), s.phone_access ? 'ok' : '');
@@ -353,7 +360,7 @@ function field(key, s) {
       + (s.is_set ? '<button class="ghost danger" data-clear="' + key + '">' + t('clear') + '</button>' : '') + '</div>';
   } else {
     const enums = { language: ['auto', 'zh', 'bi', 'en'], ai_provider: ['auto', 'claude_cli', 'anthropic', 'openai', 'off'],
-      ai_language: ['auto', 'zh', 'en'], news_translate: ['google', 'bing', 'ai', 'off'], desktop_notifications: ['on', 'off'],
+      ai_language: ['auto', 'zh', 'en'], news_translate: ['auto', 'google', 'bing', 'ai', 'off'], desktop_notifications: ['on', 'off'],
       ai_schedules: ['on', 'off'], finviz_ai_crawl: ['on', 'off'], mcp_server: ['on', 'off'], mcp_paper_trades: ['off', 'on'],
       account_source: ['auto', 'tastytrade', 'alpaca', 'public', 'manual'], market_data: ['auto', 'free', 'alpaca', 'public'],
       alpaca_paper: ['on', 'off'], alpaca_stock_feed: ['iex', 'delayed_sip', 'sip'], alpaca_options_feed: ['indicative', 'opra'],
@@ -378,6 +385,9 @@ const SUBS = {
   public_secret_key: { id: 'public', title: 'Public', link: 'https://public.com/api', test: 'public',
     zh: '需要 Public 实盘账户（Public 没有模拟盘）。持仓、成交、挂单、实时报价、期权链和希腊值都从 Public 读。ZEUS 只读，从不下单。',
     en: 'Needs a Public brokerage account (Public has no paper trading). Positions, fills, open orders, real-time quotes, option chains and Greeks are read from Public. ZEUS only reads, it never places orders.' },
+  news_ai_base_url: { id: 'news_ai', title: ['新闻专用 AI（可选）', 'AI for news (optional)'], test: 'news_ai',
+    zh: '新闻总结和翻译每天量大，可以单独走一个便宜的接口，比如学校或公司提供的。它没回应时自动换回上面的 AI，标题翻译换回 Google 或 Bing。',
+    en: 'News summaries and translation are many small jobs, so they can go to a cheaper service of their own, for example one your school or company offers. When it does not answer, the AI above takes over, and Google or Bing for headlines.' },
   manual_starting_cash: { id: 'manual', title: ['手动上传（免费）', 'Manual uploads (free)'], test: 'free', testLabel: 'testfree',
     zh: '不用任何账户：在下面上传或录入你的成交，行情走免费源（Cboe 期权约延迟 15 分钟、带希腊值，Yahoo 股票）。',
     en: 'No account at all: upload or type in your fills below; quotes come from the free sources (Cboe options about 15 min delayed with Greeks, Yahoo stocks).' },
@@ -422,7 +432,7 @@ function renderSection() {
   if (g[0] === 'agents') h += '<p class="intro">' + tb('agents_intro') + '</p>';
   if (g[0] === 'phone') h += '<p class="intro">' + tb('phone_intro') + '</p>';
   if (g[0] === 'email') h += '<p class="intro">' + pickBlock('填好并保存后，每个桌面提醒（止盈、漏挂 GTC、风险雷达、支撑阻力、AI 选股……）都会同时发一封邮件。同一条提醒 30 分钟内只发一次，每小时最多 20 封。Linux 没有桌面通知，也能靠邮件收到提醒；Windows 暂不支持。', 'Once this is filled in and saved, every desktop alert (take-profit, missing GTC, risk radar, support / resistance, AI picks…) is also sent by e-mail. The same alert goes out at most once per 30 minutes, and at most 20 alerts per hour. On Linux, which has no desktop notifications here, this is how alerts reach you; not available on Windows yet.') + '</p>';
-  h += keys.map(k => (g[0] === 'broker' && SUBS[k] ? subHead(SUBS[k]) : '') + field(k, VIEW.settings[k])).join('');
+  h += keys.map(k => (SUBS[k] ? subHead(SUBS[k]) : '') + field(k, VIEW.settings[k])).join('');
   h += '<div class="actions"><button class="primary" id="saveBtn">' + t('save') + '</button>';
   if (TESTS[g[0]]) h += '<button id="testBtn">' + t(TEST_LABEL[g[0]] || 'test') + '</button>';
   if (g[0] === 'news') h += '<button id="testBz">' + t('test') + ' · Benzinga</button>';
@@ -680,7 +690,7 @@ function arDraw() {
     + '<button id="arAll">' + t('ar_all') + '</button><button id="arNone">' + t('ar_none') + '</button>'
     + '<label class="switch" style="font-weight:500;font-size:12px"><input type="checkbox" id="arSelOnly"' + (AR_SEL_ONLY ? ' checked' : '') + '> ' + t('ar_sel_only') + '</label></div>'
     + '<div class="chips argroups">' + shown.map(x => '<button class="chip' + (d.groups.has(x.name) ? ' on' : '') + '" data-grp="' + esc(x.name) + '" title="'
-    + esc((LANG === 'en' ? x.name : x.name_en) + ' — ' + x.tickers.join(' ')) + '">' + esc(arGroupName(x)) + ' <span class="n">' + x.tickers.length + '</span></button>').join('') + '</div></div>';
+    + esc((LANG === 'en' ? '' : x.name_en + ' — ') + x.tickers.join(' ')) + '">' + esc(arGroupName(x)) + ' <span class="n">' + x.tickers.length + '</span></button>').join('') + '</div></div>';
   // the whole list
   h += '<div class="arpick"><h3><button class="ghost" id="arListBtn" style="padding:3px 10px;font-size:12px">' + (AR_LIST ? '▾ ' : '▸ ') + t('ar_list') + ' (' + n + ')</button></h3>'
     + (AR_LIST ? '<div class="arlist">' + esc(arTickers().join(' ')) + '</div>' : '') + '</div>';
@@ -806,7 +816,7 @@ function bindTrades() {
   drop.ondragover = e => { e.preventDefault(); drop.classList.add('hover'); };
   drop.ondragleave = () => drop.classList.remove('hover');
   drop.ondrop = e => { e.preventDefault(); drop.classList.remove('hover'); if (e.dataTransfer.files[0]) importFile(e.dataTransfer.files[0]); };
-  file.onchange = () => { if (file.files[0]) importFile(file.files[0]); };
+  file.onchange = () => { if (file.files[0]) importFile(file.files[0]); file.value = ''; };   // the same file again is a new choice
   $('#clearAll').onclick = () => { if (confirm(t('confirm_clear'))) api('/api/trades/clear', { method: 'POST', headers: H }).then(loadTrades); };
   const f = $('#addForm');
   const syncOpt = () => f.querySelectorAll('.opt').forEach(d => d.style.display = f.asset.value === 'option' ? '' : 'none');
@@ -818,10 +828,20 @@ function bindTrades() {
     f.querySelectorAll('[name]').forEach(el => { if (el.closest('.opt') && f.asset.value !== 'option') return; body[el.name] = el.value; });
     api('/api/trades', { method: 'POST', headers: H, body: JSON.stringify(body) })
       .then(r => { $('#amsg').innerHTML = '<span class="ok">✓ ' + esc(r.trade.symbol) + '</span>'; loadTrades(); })
-      .catch(e => { $('#amsg').innerHTML = '<span class="bad">✗ ' + esc(e) + '</span>'; });
+      .catch(e => { $('#amsg').innerHTML = '<span class="bad">✗ ' + esc(tradeError(e)) + '</span>'; });
   };
   loadTrades();
 }
+// The reasons a trade is refused (local_broker.normalize_trade) in Chinese
+const TRADE_ERRORS = [
+  [/^line (\d+): /, '第 $1 行：'],
+  [/price is missing.*/, '没有价格（没花钱就写 0）'],
+  [/(price|fees|qty|quantity|strike|multiplier|commissions) is not a number: (.*)/, (_, k, v) =>
+    ({ price: '价格', fees: '费用', qty: '数量', quantity: '数量', strike: '行权价', multiplier: '乘数', commissions: '佣金' })[k] + '看不懂：' + v],
+  [/side must be buy or sell/, '没写买还是卖'], [/quantity must be > 0/, '数量要大于 0'], [/strike must be > 0/, '行权价要大于 0'],
+  [/option_type must be C or P/, '没写 Call 还是 Put'], [/symbol is required/, '没有股票代码'], [/symbol is not a ticker: (.*)/, '不是股票代码：$1'], [/unrecognised date: (.*)/, '日期看不懂：$1'],
+];
+function tradeError(e) { return LANG === 'en' ? String(e) : TRADE_ERRORS.reduce((s, [a, b]) => s.replace(a, b), String(e)); }
 function importFile(fileObj) {
   const r = new FileReader();
   r.onload = () => {
@@ -830,31 +850,39 @@ function importFile(fileObj) {
       .then(res => {
         let s = '<span class="ok">✓ ' + t('imported') + ': +' + res.added + '</span>';
         if (res.duplicates) s += ' · ' + res.duplicates + ' ' + t('dup');
-        if (res.error_count) s += ' · <span class="warn">' + res.error_count + ' ' + t('errs') + '</span><br><span style="font-size:11px">' + esc((res.errors || []).slice(0, 5).join(' | ')) + '</span>';
+        if (res.error_count) s += ' · <span class="warn">' + res.error_count + ' ' + t('errs') + '</span><br><span style="font-size:11px">' + esc((res.errors || []).slice(0, 5).map(tradeError).join(LANG === 'en' ? ' | ' : '；')) + '</span>';
         $('#tmsg').innerHTML = s; loadTrades();
       }).catch(e => { $('#tmsg').innerHTML = '<span class="bad">✗ ' + esc(e) + '</span>'; });
   };
   r.readAsText(fileObj);
 }
 function money(x) { const n = Number(x || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString(undefined, { maximumFractionDigits: 2 }); }
+function contract(s) { const m = /^(\S+)\s*(\d\d)(\d\d)(\d\d)([CP])(\d{8})$/.exec(s); return m ? m[1] + ' ' + m[6] / 1000 + m[5] + ' 20' + m[2] + '-' + m[3] + '-' + m[4] : s; }
 function loadTrades() {
   api('/api/trades').then(d => {
     const s = d.summary || {};
     $('#tradeSummary').innerHTML = card(t('s_trades'), String(s.trades || 0)) + card(t('s_pos'), String(s.open_positions || 0))
-      + card(t('s_cash'), money(s.cash)) + card(t('s_real'), money(s.realized), (s.realized || 0) >= 0 ? 'ok' : 'bad') + card(t('s_start'), money(s.starting_cash));
+      + card(t('s_cash'), money(s.cash)) + card(t('s_real'), money(s.realized), (s.realized || 0) >= 0 ? 'ok' : 'bad') + card(t('s_start'), money(s.starting_cash))
+      + (s.error ? '<div class="bad" style="grid-column:1/-1">✗ ' + esc(s.error) + '</div>' : '')
+      + ((s.unsettled || []).length ? '<div class="warn" style="grid-column:1/-1">' + esc(t('unsettled').replace('{x}', s.unsettled.map(contract).join(', '))) + '</div>' : '')
+      + (s.adjusted || []).map(a => '<div class="warn" style="grid-column:1/-1">' + esc(t(a.ratio === null ? 'odd' : a.was ? 'adj' : 'spin').replace('{x}', contract(a.was || a.symbol)).replace('{n}', a.shares)
+        .replace('{d}', a.day).replace('{r}', '×' + Number(a.ratio).toPrecision(4).replace(/\.?0+$/, '')).replace('{k}', contract(a.key))) + '</div>').join('')
+      + ((s.estimated || []).length ? '<div class="warn" style="grid-column:1/-1">' + esc(t('est').replace('{x}', s.estimated.map(contract).join(LANG === 'en' ? ', ' : '、'))) + '</div>' : '')
+      + (s.damaged ? '<div class="bad" style="grid-column:1/-1">✗ ' + esc(t('damaged').replace('{x}', s.damaged)) + '</div>' : '');
     const rows = (d.trades || []).slice().reverse();
     if (!rows.length) { $('#tradeTable').innerHTML = ''; return; }
     let h = '<table><tr><th>' + t('f_date') + '</th><th>' + t('f_symbol') + '</th><th>' + t('f_asset') + '</th><th>' + t('f_side') + '</th><th>' + t('f_effect')
       + '</th><th>' + t('f_qty') + '</th><th>' + t('f_price') + '</th><th>' + t('f_fees') + '</th><th>' + t('f_type') + '</th><th>' + t('f_strike') + '</th><th>' + t('f_exp') + '</th><th>' + t('f_group') + '</th><th></th></tr>';
     for (const r of rows) {
-      h += '<tr><td>' + esc(r.date.replace('T', ' ').slice(0, 16)) + '</td><td><b>' + esc(r.symbol) + '</b></td><td>' + t(r.asset) + '</td><td>' + t(r.side) + '</td><td>' + t(r.effect)
-        + '</td><td class="num">' + esc(r.qty) + '</td><td class="num">' + esc(r.price) + '</td><td class="num">' + esc(r.fees) + '</td><td>' + esc(r.option_type || '') + '</td><td class="num">' + esc(r.strike || '')
+      h += '<tr' + (r.damaged ? ' class="bad"' : '') + '><td>' + esc(r.date.replace('T', ' ').slice(0, 16)) + '</td><td><b>' + esc(r.symbol) + '</b></td><td>' + t(r.asset) + '</td><td>' + t(r.side) + '</td><td>' + t(r.effect)
+        + '</td><td class="num">' + esc(r.qty ?? '?') + '</td><td class="num">' + esc(r.price ?? '?') + '</td><td class="num">' + esc(r.fees ?? '?') + '</td><td>' + esc(r.option_type || '') + '</td><td class="num">' + esc(r.strike || '')
         + '</td><td>' + esc(r.expiration || '') + '</td><td>' + esc(r.order_id || '') + '</td><td><button class="ghost danger" data-del="' + esc(r.id) + '">' + t('del') + '</button></td></tr>';
     }
     $('#tradeTable').innerHTML = h + '</table>';
-    $('#tradeTable').querySelectorAll('[data-del]').forEach(b => b.onclick = () => api('/api/trades/' + encodeURIComponent(b.dataset.del), { method: 'DELETE', headers: H }).then(loadTrades));
+    $('#tradeTable').querySelectorAll('[data-del]').forEach(b => b.onclick = () => api('/api/trades/' + encodeURIComponent(b.dataset.del), { method: 'DELETE', headers: H }).then(loadTrades, e => { $('#tmsg').innerHTML = '<span class="bad">✗ ' + esc(e) + '</span>'; }));
   });
 }
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && window.parent !== window) window.parent.postMessage({ zeus: 'close-settings' }, location.origin); });
 $('#langBtn').onchange = () => { LANG = $('#langBtn').value; try { localStorage.setItem('zeusLang', LANG); } catch (e) {} render(); };
 if (window.parent && window.parent !== window) { $('#backLink').onclick = e => { e.preventDefault(); window.parent.postMessage({ zeus: 'close-settings' }, location.origin); }; }
 load().catch(e => { document.body.insertAdjacentHTML('beforeend', '<p class="bad" style="padding:20px">' + esc(e) + '</p>'); });

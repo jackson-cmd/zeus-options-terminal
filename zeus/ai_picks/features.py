@@ -125,7 +125,8 @@ def _sr_from_row(row: dict) -> dict:
         out["sr_dn"] = {"px": round(dn["px"], 2), "dist_pct": dn.get("dist"), "conf": dn.get("conf")}
     touch = row.get("touch") or {}
     if touch.get("kind"):
-        out["touching"] = {"sup": "支撑", "res": "阻力"}.get(touch["kind"], touch["kind"])
+        out["touching"] = "" if touch.get("broke") else {"sup": "支撑", "res": "阻力"}.get(touch["kind"], touch["kind"])
+        out["fell_through"] = bool(touch.get("broke"))      # it read as "standing on support" to the AI
         out["touch_conf"] = touch.get("conf")
     sd = row.get("score_detail") or {}
     if sd:

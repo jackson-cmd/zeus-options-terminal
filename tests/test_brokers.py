@@ -500,8 +500,8 @@ def test_first_visit_is_not_pulled_away_from_the_welcome_card():
 
 def test_journal_without_data_explains_itself():
     dash = (ROOT / "trade_journal" / "dashboard.html").read_text(encoding="utf-8")
-    # the line the server rewrites must still be there, or the friendly empty state silently disappears
-    assert "showLoadError('Auto-load failed: ' + e.message + '. Use the file picker instead.');" in dash
+    # the page asks for this screen when there is no file, or the friendly empty state silently disappears
+    assert "if (resp.status === 404 && window.__zsJournalEmpty) return window.__zsJournalEmpty();" in dash
     assert "window.__zsJournalEmpty = function" in SERVER and "tryAutoLoad(); }, 10000)" in SERVER
 
 
@@ -531,3 +531,22 @@ def test_sample_routes_reach_the_sample_not_a_trade_id(monkeypatch):
     r = c.delete("/api/trades/sample", headers=h).json()
     assert r == {"ok": True, "removed": 13} and calls == ["load", "remove"]
     assert c.delete("/api/trades/sample").status_code == 403          # write routes still need the header
+
+
+def test_a_position_without_a_price_is_not_worth_zero():
+    """A zero in its place made the journal show all that the position had cost as lost."""
+    routes = alpaca_routes()
+    row = {"symbol": "MSFT", "asset_class": "us_equity", "qty": "5", "side": "long", "avg_entry_price": "400"}
+    routes[("GET", "/v2/positions")] = [{**row, "lastday_price": None, "current_price": None},
+                                        {**row, "symbol": OCC_C, "asset_class": "us_option", "lastday_price": "0", "current_price": "0"},
+                                        {**row, "lastday_price": None, "current_price": "410"}, {**row, "lastday_price": "0", "current_price": "410"}]
+    a, _ = make_alpaca(routes)
+    price = lambda b: [(x["close-price"], x["mark"]) for x in b.tt_positions()]
+    # today's price is no close: that would make today's profit 0
+    assert price(a) == [(None, None), ("0.0000", "0.0000"), (None, "410.0000"), (None, "410.0000")]
+    p = zb.Public("SECRET", send=Fake(public_routes([])))
+    item = lambda last, gain=None: {"instrument": {"symbol": OCC_C, "type": "OPTION"}, "quantity": "1", "costBasis": {"totalCost": "300"},
+                                    "lastPrice": last, "positionDailyGain": {"gainValue": gain}}
+    p.portfolio = lambda: {"positions": [item(None), item({"lastPrice": None}, "5"), item({"lastPrice": "0"}), item({"lastPrice": "4.1"}),
+                                         item({"lastPrice": "4.1"}, "10"), item({"lastPrice": "0"}, "-50")]}
+    assert price(p) == [(None, None), (None, None), (None, "0.0000"), (None, "4.1000"), ("4.0000", "4.1000"), ("0.5000", "0.0000")]

@@ -17,6 +17,7 @@ Schema (one row per ISO week — `week` is the unique key):
 
 The store is small (~52 rows/year), so we rewrite the whole file on each
 upsert — keeps the code simple and avoids JSONL append + dedup logic.
+A line that cannot be read is carried along as it is: what you wrote may still be in it.
 """
 from __future__ import annotations
 
@@ -37,30 +38,49 @@ def _ensure_parent():
     STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
-def read_all() -> list[dict]:
-    """Return every row, in insertion order. Missing file = empty list."""
+def _read() -> tuple[list[dict], list[str]]:
+    """The rows, and the lines that are no row (cut off, or edited by hand)."""
     if not STORE_PATH.exists():
-        return []
-    rows = []
-    with STORE_PATH.open("r", encoding="utf-8") as f:
+        return [], []
+    rows, damaged = [], []
+    # surrogateescape: a line cut in the middle of a Chinese character is no valid UTF-8, and it has to
+    # go back into the file byte for byte.
+    with STORE_PATH.open("r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError:
-                # Skip corrupt lines rather than crashing the whole store.
-                continue
-    return rows
+                row = None
+            if isinstance(row, dict) and row.get("week"):
+                rows.append(row)
+            else:
+                damaged.append(line)
+    return rows, damaged
+
+
+def read_all() -> list[dict]:
+    """Return every row, in insertion order. Missing file = empty list."""
+    return _read()[0]
+
+
+def damaged_lines() -> int:
+    return len(_read()[1])
 
 
 def _write_all(rows: list[dict]) -> None:
     _ensure_parent()
+    damaged = _read()[1]
+    if damaged:
+        print(f"[weekly review] {len(damaged)} line(s) of {STORE_PATH.name} cannot be read; kept as they are", flush=True)
     tmp = STORE_PATH.with_suffix(".jsonl.tmp")
-    with tmp.open("w", encoding="utf-8") as f:
+    with tmp.open("w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        for line in damaged:
+            f.write(line + "\n")
     tmp.replace(STORE_PATH)
 
 

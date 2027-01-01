@@ -9,28 +9,28 @@ captured off-hours; this displays correctly whatever Benzinga pushes intraday.
 SIGNALS_PANE_HTML = r"""
 <div id="sigPane" style="display:flex;flex-direction:column;height:100%;min-height:0;gap:10px">
   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-    <strong style="color:#e6edf3;font-size:14px">📡 Signals 实时</strong>
-    <span id="sigConn" style="font-size:11px;color:#8b949e">连接中…</span>
+    <strong style="color:#f2f4fa;font-size:14px">📡 Signals 实时</strong>
+    <span id="sigConn" style="font-size:11px;color:#a6acc4">连接中…</span>
     <input id="sigFilter" type="text" placeholder="过滤 ticker / 关键词"
       oninput="sigRender()"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 10px;font-size:12px;width:200px;text-transform:uppercase">
+      style="background:#080a1e;color:#f2f4fa;border:1px solid #343a63;border-radius:4px;padding:5px 10px;font-size:12px;width:200px;text-transform:uppercase">
     <select id="sigAuto" onchange="sigRestart()"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 6px;font-size:11px">
+      style="background:#080a1e;color:#f2f4fa;border:1px solid #343a63;border-radius:4px;padding:5px 6px;font-size:11px">
       <option value="3000" selected>3s</option>
       <option value="5000">5s</option>
       <option value="10000">10s</option>
       <option value="0">手动</option>
     </select>
-    <button onclick="sigPoll()" style="background:#1f6feb;color:#fff;border:none;border-radius:4px;padding:5px 12px;cursor:pointer;font-size:11px;font-weight:600">刷新</button>
-    <span id="sigStatus" style="color:#8b949e;font-size:11px;margin-left:auto"></span>
+    <button onclick="sigPoll()" style="background:#1478be;color:#fff;border:none;border-radius:4px;padding:5px 12px;cursor:pointer;font-size:11px;font-weight:600">刷新</button>
+    <span id="sigStatus" style="color:#a6acc4;font-size:11px;margin-left:auto"></span>
   </div>
-  <div id="sigBody" style="flex:1;min-height:0;overflow:auto;border:1px solid #21262d;border-radius:6px;background:#0d1117">
-    <div style="padding:16px;color:#6e7681;font-size:12px">连接信号流…</div>
+  <div id="sigBody" style="flex:1;min-height:0;overflow:auto;border:1px solid #1b1f40;border-radius:6px;background:#080a1e">
+    <div style="padding:16px;color:#8088a6;font-size:12px">连接信号流…</div>
   </div>
   <style>
     #sigTable{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
-    #sigTable th{position:sticky;top:0;background:#161b22;color:#8b949e;text-align:left;padding:7px 10px;border-bottom:1px solid #30363d;white-space:nowrap}
-    #sigTable td{padding:6px 10px;border-bottom:1px solid #161b22;color:#c9d1d9}
+    #sigTable th{position:sticky;top:0;background:#0f1230;color:#a6acc4;text-align:left;padding:7px 10px;border-bottom:1px solid #343a63;white-space:nowrap}
+    #sigTable td{padding:6px 10px;border-bottom:1px solid #0f1230;color:#d6daea}
   </style>
 </div>
 """
@@ -70,7 +70,7 @@ SIGNALS_JS = r"""
     var u=String(d).toUpperCase();
     var up = u.indexOf('UP')>=0 || u==='1' || u==='BULL' || u==='BULLISH';
     var dn = u.indexOf('DOWN')>=0 || u==='-1' || u==='BEAR' || u==='BEARISH';
-    var c = up?'#3fb950':(dn?'#f85149':'#8b949e');
+    var c = up?'#3fb950':(dn?'#f85149':'#a6acc4');
     var arrow = up?'▲':(dn?'▼':'');
     return '<span style="color:'+c+';font-weight:700">'+arrow+' '+_esc(d)+'</span>';
   }
@@ -84,7 +84,7 @@ SIGNALS_JS = r"""
       return [r.symbol,r.signal,r.desc,r.stype].some(function(v){ return v && String(v).toUpperCase().indexOf(q)>=0; })
         || JSON.stringify(r.raw).toUpperCase().indexOf(q)>=0; });
     if (!rows.length){
-      body.innerHTML = '<div style="padding:16px;color:#6e7681;font-size:12px">'
+      body.innerHTML = '<div style="padding:16px;color:#8088a6;font-size:12px">'
         + (sigData.length? '无匹配' : '暂无信号(盘外无实时推送;盘中会实时出现)') + '</div>';
       return;
     }
@@ -92,15 +92,15 @@ SIGNALS_JS = r"""
     var trs = rows.map(function(r){
       var anyResolved = r.symbol||r.signal||r.desc;
       if (!anyResolved){
-        return '<tr><td colspan="7" style="color:#8b949e;font-family:monospace;font-size:11px">'
+        return '<tr><td colspan="7" style="color:#a6acc4;font-family:monospace;font-size:11px">'
           + _esc(JSON.stringify(r.raw).slice(0,300)) + '</td></tr>';
       }
       return '<tr>'
-        + '<td style="white-space:nowrap;color:#8b949e">'+_esc(r.time)+'</td>'
-        + '<td style="color:#58a6ff;font-weight:700">'+_esc(r.symbol||'—')+'</td>'
+        + '<td style="white-space:nowrap;color:#a6acc4">'+_esc(r.time)+'</td>'
+        + '<td style="color:#4db5f5;font-weight:700">'+_esc(r.symbol||'—')+'</td>'
         + '<td>'+_esc(r.signal||'—')+'</td>'
         + '<td>'+_dirCell(r.dir)+'</td>'
-        + '<td style="color:#8b949e">'+_esc(r.stype||'')+'</td>'
+        + '<td style="color:#a6acc4">'+_esc(r.stype||'')+'</td>'
         + '<td style="text-align:right">'+_esc(r.price!=null?r.price:'')+'</td>'
         + '<td>'+_esc(r.desc||'')+'</td>'
         + '</tr>';
@@ -117,7 +117,7 @@ SIGNALS_JS = r"""
           conn.innerHTML = d.connected
             ? '<span style="color:#3fb950">● LIVE 已连接</span>'
             : '<span style="color:#f85149">○ 未连接</span>'
-              + (d.last_error? ' <span style="color:#8b949e">('+_esc(String(d.last_error).slice(0,40))+')</span>':'');
+              + (d.last_error? ' <span style="color:#a6acc4">('+_esc(String(d.last_error).slice(0,40))+')</span>':'');
         }
         var st=document.getElementById('sigStatus');
         if (st) st.textContent = (d.buffered||0)+' 条缓冲 · '

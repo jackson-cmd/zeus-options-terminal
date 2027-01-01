@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
@@ -24,6 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from benzinga_api import calendar as cal          # noqa: E402
+from benzinga_api import _http as _bz_http          # noqa: E402
 from benzinga_api._http import BenzingaAuthError  # noqa: E402
 
 # user-facing kind -> benzinga_api.calendar kind
@@ -111,9 +113,11 @@ def _row_date(r) -> str:
 
 
 def _row_has_ticker(r, qs) -> bool:
-    blob = " ".join(str(r.get(f, "")) for f in
-                    ("ticker", "target_ticker", "acquirer_ticker", "name", "target_name")).upper()
-    return any(q in blob for q in qs)
+    """Whole tickers only, as the live API matches them: "MA" also found Marathon by its name.
+    BRK.B, BRK/B and BRK-B are one stock."""
+    key = lambda t: re.sub(r"[./]", "-", t.strip().upper())
+    mine = {key(t) for f in ("ticker", "target_ticker", "acquirer_ticker") for t in re.split(r"[,;\s]+", str(r.get(f) or ""))}
+    return any(key(q) in mine for q in qs if q.strip())
 
 
 router = APIRouter(prefix="/api/market-events", tags=["market-events"])
@@ -125,6 +129,17 @@ def _bz_connected() -> bool:
         return _zc.has_benzinga()
     except Exception:
         return True
+
+
+def _bz_refused(e) -> HTTPException:
+    """Benzinga does not take the saved login. 503 like "not connected": asking again does not help, new
+    cookies do. The shared client keeps the old ones until it is made again."""
+    _bz_http._client = None
+    if not _bz_connected():
+        return HTTPException(status_code=503, detail=_bz_detail(e))
+    return HTTPException(status_code=503, detail=(
+        "Benzinga 不接受保存的登录 cookie，多半是过期了:在 ⚙ 设置 → 新闻源 重新粘贴 · "
+        "Benzinga does not accept the saved cookies, they have probably expired: paste fresh ones in ⚙ Settings → News sources"))
 
 
 def _bz_status() -> int:
@@ -142,13 +157,18 @@ def _bz_detail(e, prefix: str = "") -> str:
 _OA_ARCHIVE = _ARCHIVE_DIR / "option_activity_recent.parquet"  # archive_oa 写的近一周滚动归档
 
 
+def _oa_today() -> str:
+    """The trades carry New York dates; the date of this computer is another day for half of the day in Asia."""
+    return datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+
 def _agg_oa(rows) -> tuple[list, list]:
     """逐笔 → 按 ticker 拆看多/看空两栏(净 premium 归唯一一侧, 不重合), 各按 premium 降序。"""
     agg: dict[str, dict] = {}
     for r in rows:
         t = r.get("ticker") or "?"
         a = agg.setdefault(t, {"ticker": t, "count": 0, "premium": 0.0, "calls": 0,
-                               "puts": 0, "bull_prem": 0.0, "bear_prem": 0.0})
+                               "puts": 0, "bull_prem": 0.0, "bear_prem": 0.0, "bull_n": 0, "bear_n": 0})
         a["count"] += 1
         try:
             cb = float(r.get("cost_basis") or 0)
@@ -162,8 +182,10 @@ def _agg_oa(rows) -> tuple[list, list]:
         s = str(r.get("sentiment") or "").upper()
         if "BULL" in s:
             a["bull_prem"] += cb
+            a["bull_n"] += 1
         elif "BEAR" in s:
             a["bear_prem"] += cb
+            a["bear_n"] += 1
     bull, bear = [], []
     for a in agg.values():
         a["net"] = round(a["bull_prem"] - a["bear_prem"], 2)
@@ -186,7 +208,7 @@ def _read_archive_day(day: str) -> list:
 
 
 def _parse_day(date: Optional[str]) -> str:
-    today = datetime.date.today().isoformat()
+    today = _oa_today()
     if not date:
         return today
     try:
@@ -231,7 +253,7 @@ def oa_summary(date: Optional[str] = Query(None, description="YYYY-MM-DD; 空=�
     数据=watchlist 完整归档(option_activity_recent.parquet, 按 id 去重 → 笔数准确); 今天若归档
     尚空则用实时全市场采样兜底。点 ticker → /option_activity/ticker 拿该票当天完整逐笔。
     min_premium/max_dte 在聚合前对逐笔过滤 → 汇总随过滤变, 且与 drill 一致。"""
-    today = datetime.date.today().isoformat()
+    today = _oa_today()
     req = _parse_day(date)
     rows = _read_archive_day(req)
     src = "archive"
@@ -241,12 +263,13 @@ def oa_summary(date: Optional[str] = Query(None, description="YYYY-MM-DD; 空=�
                              date_from=today, date_to=today, pagesize=20000)
             src = "live"
         except BenzingaAuthError as e:
-            raise HTTPException(status_code=_bz_status(), detail=_bz_detail(e))
+            raise _bz_refused(e)
         except Exception as e:
             raise HTTPException(status_code=_bz_status(), detail=_bz_detail(e, "Benzinga 拉取失败"))
+    last = max((str(r.get("time") or "")[:5] for r in rows), default="")      # New York time; says how far into the day the data goes
     rows = _filter_oa(rows, min_premium, max_dte, req)   # 过滤后再聚合
     bull, bear = _agg_oa(rows)
-    return {"date": req, "source": src, "bull": bull, "bear": bear}
+    return {"date": req, "source": src, "last": last, "bull": bull, "bear": bear}
 
 
 @router.get("/option_activity/ticker")
@@ -255,7 +278,7 @@ def oa_ticker(ticker: str = Query(...), date: Optional[str] = Query(None),
     """单票当天完整逐笔(无截断、无日历过滤)。今天=实时单票查询(单票远<5000上限→完整);
     过去=读归档。修掉旧 drill 走通用端点被 limit=500/importance/days_back 误伤的 bug。
     min_premium/max_dte 与 summary 同义同源 → drill-in 永远和过滤后的汇总一致。"""
-    today = datetime.date.today().isoformat()
+    today = _oa_today()
     req = _parse_day(date)
     tk = ticker.strip().upper()
     # 与 summary 同源(归档)→ drill 笔数永远 = summary。今天归档还空时才实时单票兜底。
@@ -267,7 +290,7 @@ def oa_ticker(ticker: str = Query(...), date: Optional[str] = Query(None),
                              date_from=today, date_to=today, pagesize=20000)
             src = "live"
         except BenzingaAuthError as e:
-            raise HTTPException(status_code=_bz_status(), detail=_bz_detail(e))
+            raise _bz_refused(e)
         except Exception as e:
             raise HTTPException(status_code=_bz_status(), detail=_bz_detail(e, "Benzinga 拉取失败"))
     rows = _filter_oa(rows, min_premium, max_dte, req)    # 与 summary 同一过滤
@@ -280,12 +303,25 @@ def oa_refresh():
     """手动刷新: 抓今天的 watchlist 期权流分批累积进归档(节流+429退避)。返回归档总笔数。"""
     from benzinga_market_events import archive_oa
     rows = archive_oa.fetch_today()
+    if not rows and not _bz_connected():     # without an account every batch fails quietly: that is not "no new trades"
+        raise HTTPException(503, "Benzinga Pro is not connected")
     n = archive_oa.upsert(rows)
     return {"fetched": len(rows), "archive_rows": n}
 
 
 _CORP_KINDS = ["ma", "ipos", "offerings", "splits"]
 _CORP_LABEL = {"ma": "🤝 M&A", "ipos": "🆕 IPO", "offerings": "📤 增发", "splits": "✂️ 拆股"}
+
+
+def _corp_value(row: dict) -> float:
+    """The size in dollars that the page shows for this row."""
+    for f in (_VALUE_FIELD.get(row.get("_type")), "offering_value"):
+        try:
+            if f and float(row.get(f) or 0):
+                return float(row[f])
+        except (TypeError, ValueError):
+            continue
+    return 0.0
 
 
 @router.get("/corp/all")
@@ -297,17 +333,30 @@ def corp_all(tickers: Optional[str] = Query(None),
              limit: int = Query(500, ge=1, le=2000)):
     """合并 M&A / IPO / 增发 / 拆股 为统一列表，每行带 _type 字段。"""
     merged: list[dict] = []
+    failed: dict[str, str] = {}
+    login = False                    # some kind failed because Benzinga wants a new login
+    more = False                     # some kind, or the whole list, was cut at the limit
     for kind in _CORP_KINDS:
         try:
+            # min_mcap has to be named: left out of a direct call it is FastAPI's Query object, not None,
+            # and no IPO ever got past the comparison with it
             result = events(kind, tickers=tickers, days_back=days_back,
-                            days_fwd=days_fwd, importance=importance,
+                            days_fwd=days_fwd, importance=importance, min_mcap=None,
                             sort=sort, limit=limit)
             for row in result.get("events", []):
                 row["_type"] = kind
                 row["_type_label"] = _CORP_LABEL[kind]
                 merged.append(row)
-        except Exception:
-            pass
+            more = more or result.get("count", 0) >= limit
+        except HTTPException as e:
+            failed[kind] = str(e.detail)
+            login = login or e.status_code == 503
+        except Exception as e:
+            failed[kind] = str(e)
+    # Nothing came and Benzinga is connected: that is a failure. Passing it on as an empty list made
+    # the page say that nothing had happened in this period.
+    if len(failed) == len(_CORP_KINDS) and _bz_connected():
+        raise HTTPException(status_code=503 if login else 502, detail=next(iter(failed.values())))
     for r in merged:
         d = ""
         for f in _DATE_FIELDS:
@@ -318,10 +367,14 @@ def corp_all(tickers: Optional[str] = Query(None),
         r["_sort_date"] = d
     if sort == "date_asc":
         merged.sort(key=lambda r: r["_sort_date"])
+    elif sort == "value_desc":       # before the cut: cut by date first, the largest deal could be missing
+        merged.sort(key=_corp_value, reverse=True)
     else:
         merged.sort(key=lambda r: r["_sort_date"], reverse=True)
+    more = more or len(merged) > limit
     merged = merged[:limit]
-    return {"kind": "corp", "count": len(merged), "events": merged}
+    return {"kind": "corp", "count": len(merged), "events": merged, "more": more,
+            "failed": failed if _bz_connected() else {}, "login": login and _bz_connected()}
 
 
 @router.get("/{kind}")
@@ -373,7 +426,7 @@ def events(kind: str,
             rows = cal.fetch(_KINDS[kind], tickers=tk, date_from=d_from, date_to=d_to,
                              pagesize=max(limit * 3, 1500))
         except BenzingaAuthError as e:
-            raise HTTPException(status_code=_bz_status(), detail=_bz_detail(e))
+            raise _bz_refused(e)
         except Exception as e:
             raise HTTPException(status_code=_bz_status(), detail=_bz_detail(e, "Benzinga 拉取失败"))
 

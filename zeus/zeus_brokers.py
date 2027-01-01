@@ -51,7 +51,12 @@ def _requests_send(method: str, url: str, headers: dict, params: dict | None, bo
     return r.status_code, data
 
 
-def _num(v, default: float = 0.0) -> float:
+def price_text(v: float | None) -> str | None:
+    """A position's price as tastytrade writes it. None: nobody knows it, which is not zero."""
+    return None if v is None else f"{max(v, 0.0):.4f}"
+
+
+def _num(v, default: float | None = 0.0) -> float | None:
     try:
         x = float(v)
         return default if x != x else x      # NaN → default
@@ -328,13 +333,14 @@ class Alpaca:
             key = padded_occ(sym) if is_opt else sym.replace(".", "/") if "." in sym else sym
             parts = _occ_parts(sym) if is_opt else None
             und = parts["underlying"] if parts else key
-            prev = _num(p.get("lastday_price")) or _num(p.get("current_price"))
+            close, now = _num(p.get("lastday_price"), None), _num(p.get("current_price"), None)
+            close = None if now and not close else close      # not traded before today: no close, and not today's price either
             when = (opened or {}).get(key) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000+00:00")
             item = {
                 "account-number": self.account_label, "symbol": key,
                 "instrument-type": "Equity Option" if is_opt else "Equity", "underlying-symbol": und,
                 "quantity": _int_if_whole(abs(qty)), "quantity-direction": "Short" if short else "Long",
-                "close-price": f"{prev:.4f}", "average-open-price": f"{_num(p.get('avg_entry_price')):.4f}",
+                "close-price": price_text(close), "mark": price_text(now), "average-open-price": f"{_num(p.get('avg_entry_price')):.4f}",
                 "multiplier": 100 if is_opt else 1, "cost-effect": "Credit" if short else "Debit",
                 "created-at": when, "updated-at": when, "is-suppressed": False, "is-frozen": False,
                 "realized-day-gain": "0.0", "realized-today": "0.0",
@@ -611,10 +617,11 @@ class Public:
             cost = p.get("costBasis") or {}
             avg = abs(_num(cost.get("totalCost"))) / (abs(qty) * mult) if cost.get("totalCost") not in (None, "") \
                 else abs(_num(cost.get("unitCost")))
-            last = _num((p.get("lastPrice") or {}).get("lastPrice"))
+            last = _num((p.get("lastPrice") or {}).get("lastPrice"), None)
             day = p.get("positionDailyGain") or {}
-            # yesterday's price = today's price minus today's gain per share/contract
-            prev = last - _num(day.get("gainValue")) / (qty * mult) if (last and day.get("gainValue") not in (None, "")) else last
+            # yesterday's price = today's price minus today's gain per share/contract; not known without the gain
+            gain = _num(day.get("gainValue"), None)
+            close = last - gain / (qty * mult) if last is not None and gain is not None else None
             key = padded_occ(sym) if is_opt else sym.replace(".", "/")
             parts = _occ_parts(sym) if is_opt else None
             when = (opened or {}).get(key) or _iso(p.get("openedAt"))
@@ -622,7 +629,7 @@ class Public:
                     "instrument-type": "Equity Option" if is_opt else "Equity",
                     "underlying-symbol": parts["underlying"] if parts else key,
                     "quantity": _int_if_whole(abs(qty)), "quantity-direction": "Short" if qty < 0 else "Long",
-                    "close-price": f"{max(prev, 0.0):.4f}", "average-open-price": f"{avg:.4f}", "multiplier": mult,
+                    "close-price": price_text(close), "mark": price_text(last), "average-open-price": f"{avg:.4f}", "multiplier": mult,
                     "cost-effect": "Credit" if qty < 0 else "Debit", "created-at": when, "updated-at": when,
                     "is-suppressed": False, "is-frozen": False, "realized-day-gain": "0.0", "realized-today": "0.0"}
             if parts:

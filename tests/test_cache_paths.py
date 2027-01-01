@@ -131,6 +131,8 @@ def test_news_links_lose_tracking_only_on_their_own_hosts():
     assert drop("https://www.wsj.com/articles/x?mod=rss") == "https://www.wsj.com/articles/x"
     assert drop("https://www.marketwatch.com/story/y?mod=mw_rss") == "https://www.marketwatch.com/story/y"
     assert drop("https://wsj.com/a?b=1") == "https://wsj.com/a"
+    # a MarketWatch bulletin is its ID: without it every bulletin was the same story and its link led nowhere
+    assert drop("https://www.marketwatch.com/bulletins/redirect/go?g=abc-1&mod=mw_rss") == "https://www.marketwatch.com/bulletins/redirect/go?g=abc-1"
     for kept in ("https://evil.example/?u=wsj.com", "https://wsj.com.evil.example/a?b=1",
                  "https://notmarketwatch.com/a?b=1", "https://finance.yahoo.com/x?y=1"):
         assert drop(kept) == kept

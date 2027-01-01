@@ -1,8 +1,11 @@
-"""📈 Backtest: the engine on a small made-up SPY chain, the page and API routes, and the MCP tools."""
+"""Backtest: the engine on a small made-up SPY chain, the page and API routes, and the MCP tools."""
 import asyncio
 import datetime as dt
 import json
 import math
+import os
+import re
+import sys
 
 import numpy as np
 import pyarrow as pa
@@ -11,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from page_scripts import scripts
 import zeus_backtest as bt
 import zeus_backtest_routes as btr
 import zeus_config as hc
@@ -118,7 +122,7 @@ def test_presets_trade_and_add_up(data, preset):
     assert abs(sum(t["pnl"] for t in r["trades"]) - s["total_pnl"]) < 0.02
     assert abs(r["equity"][-1][1] - (r["spec"]["capital"] + s["total_pnl"])) < 0.02
     for t in r["trades"]:
-        assert t["opened"] < t["closed"] or t["reason"] in ("end_of_test", "end_of_data")
+        assert t["opened"] < t["closed"] or t["reason"] == "end_of_test"
         assert t["reason"] in bt.EXIT_REASONS
         assert len(t["legs"]) == len(r["spec"]["legs"])
     json.dumps(r, allow_nan=False)                       # the page gets strict JSON
@@ -211,6 +215,217 @@ def test_saved_strategies(data):
     assert bt.delete("My strangle") == []
 
 
+# ----------------------------------------------------------------- the numbers of a run
+SELL_PUT = {"legs": [{"side": "sell", "right": "P", "strike": {"by": "delta", "value": 0.3}}],
+            "dte": {"target": 30, "min": 20, "max": 45}, "start": "2023-01-02", "end": "2023-06-30",
+            "exit": {"profit_pct": None, "loss_pct": None, "dte": None, "max_days": None}}
+
+
+@pytest.fixture(scope="module")
+def holey(data, tmp_path_factory):
+    """The same prices on the days the NYSE was open, without 2023-03-15 and 2023-04-10 to 2023-04-14."""
+    root = tmp_path_factory.mktemp("holey")
+    t = pq.read_table(data / "SPY" / "SPY_2023.parquet")
+    lost = {dt.date(2023, 3, 15), *(dt.date(2023, 4, d) for d in range(10, 15))}
+    keep = set(bt._trading_days(dt.date(2023, 1, 1), dt.date(2023, 6, 30))) - lost
+    assert len(keep) > 100, "the NYSE calendar is installed with the tests"
+    (root / "SPY").mkdir()
+    pq.write_table(t.filter(pa.array([d in keep for d in t["date"].to_pylist()])), root / "SPY" / "SPY_2023.parquet")
+    return root
+
+
+def test_the_first_day_of_a_trade_counts_its_slippage(data):
+    mid, worst = (bt.run({**SELL_PUT, "slippage": x}) for x in (0, 1))
+    a, b = mid["trades"][0], worst["trades"][0]
+    assert a["opened"] == b["opened"] and a["legs"][0]["strike"] == b["legs"][0]["strike"] and a["entry"] > b["entry"]
+    first = [dict(x["equity"])[a["opened"]] for x in (mid, worst)]
+    assert first[0] - first[1] == pytest.approx(a["entry"] - b["entry"], abs=0.02), "selling at the bid costs that day, not the next"
+
+
+def test_drawdown_starts_from_the_capital(data):
+    # dear puts that expire worthless lose from the first day, so the account is never above its start
+    r = bt.run({**SELL_PUT, "legs": [{"side": "buy", "right": "P", "strike": {"by": "pct", "value": -8}}], "commission": 50, "end": "2023-02-10"})
+    eq = [v for _, v in r["equity"]]
+    assert max(eq) < 100000 and r["stats"]["max_drawdown"] == pytest.approx(min(eq) - 100000, abs=0.01)
+    assert r["stats"]["max_drawdown_pct"] == pytest.approx((min(eq) / 100000 - 1) * 100, abs=0.01)
+
+
+def test_fees_are_the_ones_paid(data):
+    r = bt.run({**SELL_PUT, "contracts": 2, "commission": 1})
+    assert {t["reason"]: t["fees"] for t in r["trades"]} == {"expiration": 2, "end_of_test": 4}, "an expired option is not traded again"
+    for t in r["trades"]:
+        assert t["pnl"] == pytest.approx(t["entry"] + t["exit"] - t["fees"], abs=0.02) or t["pnl"] == pytest.approx(t["entry"] - t["exit"] - t["fees"], abs=0.02)
+
+
+def test_a_day_that_closes_one_trade_and_opens_the_next_is_in_the_market(data):
+    r = bt.run({**SELL_PUT, "exit": {**SELL_PUT["exit"], "max_days": 5}})
+    days = [d for d, _ in r["equity"]]
+    held = sum(any(t["opened"] <= d < t["closed"] for t in r["trades"]) for d in days)
+    assert r["stats"]["time_in_market_pct"] == round(held / len(days) * 100, 1) > 99
+
+
+def test_weekly_and_monthly_entries_keep_their_day(data, holey, monkeypatch):
+    daily = {**SELL_PUT, "exit": {**SELL_PUT["exit"], "max_days": 9}}           # the position before is often still open on a Monday
+    opened = lambda entry: [dt.date.fromisoformat(t["opened"]) for t in bt.run({**daily, "entry": entry})["trades"]]  # noqa: E731
+    days = opened({"every": "week", "weekday": 0, "max_open": 1})
+    assert len(days) > 8 and {d.weekday() for d in days} == {0}, "a week without room on its Monday has no entry"
+    monkeypatch.setattr(bt, "data_root", lambda: holey)
+    days = opened({"every": "week", "weekday": 0, "max_open": 10})
+    assert [d for d in days if d.weekday()] == [dt.date(2023, 1, 3), dt.date(2023, 1, 17), dt.date(2023, 2, 21), dt.date(2023, 5, 30), dt.date(2023, 6, 20)], "after a holiday the next trading day"
+    months = opened({"every": "month", "max_open": 1})
+    assert set(months) <= {dt.date(2023, 1, 3), dt.date(2023, 2, 1), dt.date(2023, 3, 1), dt.date(2023, 4, 3), dt.date(2023, 5, 1), dt.date(2023, 6, 1)} and len(months) >= 3
+    late = bt.run({**daily, "start": "2023-02-08", "entry": {"every": "month", "max_open": 1}})["trades"]
+    assert late[0]["opened"] == "2023-03-01", "a range that starts inside a month waits for the next one"
+
+
+def test_entry_days_tell_no_due_day_from_no_fitting_day(data):
+    month = {**SELL_PUT, "start": "2023-02-08", "end": "2023-02-24", "entry": {"every": "month"}}
+    r = bt.run(month)
+    assert (r["stats"]["trades"], r["entry_days"]) == (0, 0), "no first trading day in the range"
+    r = bt.run({**month, "end": "2023-03-10", "entry": {"every": "month", "filters": [{"type": "iv", "min": 0.9}]}})
+    assert (r["stats"]["trades"], r["entry_days"], sum(r["skipped"].values())) == (0, 1, 0)
+
+
+def _write(root, frames):
+    (root / "SPY").mkdir()
+    pq.write_table(pa.table({c: [x[c] for x in frames] for c in frames[0]}), root / "SPY" / "SPY_2024.parquet")
+
+
+def test_atm_iv_is_a_month_out_for_short_strategies_too(tmp_path, monkeypatch):
+    frames = []
+    for day in (dt.date(2024, 3, 4) + dt.timedelta(days=k) for k in range(5)):
+        rows = _chain_rows(day, 500.0)
+        for x in rows:
+            x["iv"] = 0.1 + (x["expiration"] - day).days / 1000
+        frames += rows
+    _write(tmp_path, frames)
+    monkeypatch.setattr(bt, "data_root", lambda: tmp_path)
+    r = bt.run({**SELL_PUT, "dte": {"target": 5, "min": 1, "max": 10}, "start": "2024-03-04", "end": "2024-03-08"})
+    assert r["trades"][0]["iv_open"] == pytest.approx(0.132, abs=0.003), "the 32-day expiration, not the 4-day one that is traded"
+
+
+def test_a_saturday_expiration_settles_on_its_friday(tmp_path, monkeypatch):
+    frames = [x for k in (0, 1, 2, 3, 4, 7, 8) for x in _chain_rows(dt.date(2024, 3, 11) + dt.timedelta(days=k), 500.0 + 4 * k)]
+    for x in frames:
+        x["expiration"] += dt.timedelta(days=1)
+    _write(tmp_path, frames)
+    monkeypatch.setattr(bt, "data_root", lambda: tmp_path)
+    t = bt.run({**SELL_PUT, "dte": {"target": 4, "min": 1, "max": 6}, "start": "2024-03-11", "end": "2024-03-19"})["trades"][0]
+    assert (t["closed"], t["reason"], t["underlying_close"]) == ("2024-03-15", "expiration", 516.0), "not at Monday's price"
+
+
+def test_an_end_on_a_weekend_is_the_friday_before(data):
+    spec = {**SELL_PUT, "slippage": 1}
+    friday, sunday = (bt.run({**spec, "end": d}) for d in ("2023-01-20", "2023-01-22"))
+    assert friday["trades"] == sunday["trades"] and friday["equity"] == sunday["equity"] and friday["stats"] == sunday["stats"]
+    last = sunday["trades"][-1]
+    assert (last["closed"], last["reason"]) == ("2023-01-20", "end_of_test") and last["underlying_close"] and last["fees"] == 1.3
+    past = bt.run({**spec, "end": "2023-12-31"})
+    assert past["trades"] == bt.run({**spec, "end": "2023-06-30"})["trades"] and "data ends 2023-06-30" in past["warnings"]
+
+
+def test_later_days_change_nothing_before_them(data):
+    spec = {"preset": "iron_condor", "start": "2023-02-01", "entry": {"filters": [{"type": "sma", "days": 10, "above": True}, {"type": "return", "days": 3, "min": -5}]}}
+    short, long_ = (bt.run({**spec, "end": d}) for d in ("2023-04-28", "2023-06-30"))
+    done = [t for t in short["trades"] if t["reason"] != "end_of_test"]
+    assert done and done == long_["trades"][:len(done)]
+    assert short["equity"][:-1] == long_["equity"][:len(short["equity"]) - 1]
+
+
+# ----------------------------------------------------------------- days the data lack
+def test_missing_days_are_in_the_result(holey, monkeypatch):
+    monkeypatch.setattr(bt, "data_root", lambda: holey)
+    r = bt.run(SELL_PUT)
+    assert r["missing"] == {"days": 6, "ranges": [["2023-03-15", "2023-03-15", 1], ["2023-04-10", "2023-04-14", 5]], "no_price": []}
+    text = " ".join(r["warnings"])
+    assert "no data on 6 trading days: 2023-03-15, 2023-04-10 to 2023-04-14" in text and "held across missing days" in text
+    for t in r["trades"]:
+        assert t["missing_days"] == sum(t["opened"] < d < t["closed"] for d in ("2023-03-15", *(f"2023-04-{k}" for k in range(10, 15))))
+    assert any(t["missing_days"] for t in r["trades"])
+    clean = bt.run({**SELL_PUT, "start": "2023-05-01"})
+    assert clean["missing"]["days"] == 0 and clean["warnings"] == []
+    with pytest.raises(bt.BacktestError, match="No SPY trading days") as err:
+        bt.run({**SELL_PUT, "start": "2023-04-10", "end": "2023-04-14"})
+    assert err.value.kind == "no_days"
+
+
+def test_a_day_without_a_stock_price_is_named(tmp_path, monkeypatch, client):
+    frames = []
+    for k in range(3):
+        rows = _chain_rows(dt.date(2024, 3, 4 + k), 500.0)
+        for x in rows:
+            if k == 1:
+                x["underlying"] = x["delta"] = float("nan")
+        frames += rows
+    _write(tmp_path, frames)
+    monkeypatch.setattr(bt, "data_root", lambda: tmp_path)
+    px = client.get("/api/backtest/prices", params={"ticker": "SPY", "start": "2024-03-04", "end": "2024-03-06"}).json()
+    assert px["missing"] == {"days": 0, "ranges": [], "no_price": ["2024-03-05"]}
+    got = client.get("/api/backtest/chain", params={"ticker": "SPY", "date": "2024-03-05"})
+    assert got.status_code == 200 and got.json()["underlying"] is None and got.json()["rows"]
+
+
+# ----------------------------------------------------------------- values that cannot be used
+@pytest.mark.parametrize("field, spec", [
+    ("legs", {"legs": 5}), ("qty", {"legs": [{"side": "sell", "right": "P", "qty": "two"}]}),
+    ("qty", {"legs": [{"side": "sell", "right": "P", "qty": 1.5}]}), ("qty", {"legs": [{"side": "sell", "right": "P", "qty": 0}]}),
+    ("strike", {"legs": [{"side": "sell", "right": "P", "strike": "atm"}]}),
+    ("strike", {"legs": [{"side": "sell", "right": "P", "strike": {"by": "pct", "value": "nan"}}]}),
+    ("dte", {"dte": {"target": "x"}}), ("dte", {"dte": {"target": None}}), ("dte", {"dte": 5}),
+    ("max_open", {"entry": {"max_open": "a"}}), ("max_open", {"entry": {"max_open": 0}}), ("max_open", {"entry": {"max_open": 99}}),
+    ("weekday", {"entry": {"weekday": 7}}), ("min_days_between", {"entry": {"min_days_between": -2}}), ("entry", {"entry": "day"}),
+    ("profit_pct", {"exit": {"profit_pct": "half"}}), ("profit_pct", {"exit": {"profit_pct": -1}}), ("dte", {"exit": {"dte": "inf"}}),
+    ("typo", {"exit": {"typo": 1}}), ("exit", {"exit": 5}),
+    ("slippage", {"slippage": "nan"}), ("slippage", {"slippage": 3}), ("commission", {"commission": -1}),
+    ("capital", {"capital": "x"}), ("capital", {"capital": 999}), ("contracts", {"contracts": 0}), ("contracts", {"contracts": 1.7}),
+    ("risk_pct", {"risk_pct": 0}), ("risk_pct", {"risk_pct": -3}),
+    ("days", {"entry": {"filters": [{"type": "sma", "days": 0}]}}), ("days", {"entry": {"filters": [{"type": "return", "days": -1}]}}),
+    ("lookback", {"entry": {"filters": [{"type": "iv_rank", "lookback": 0}]}}), ("min", {"entry": {"filters": [{"type": "iv", "min": "x"}]}}),
+    ("side", {"entry": {"filters": [{"type": "sma", "days": 200, "side": "below"}]}}),
+    ("min is above max", {"entry": {"filters": [{"type": "iv", "min": 0.5, "max": 0.1}]}}),
+])
+def test_a_wrong_value_is_refused_by_name(client, field, spec):
+    got = client.post("/api/backtest/run", json={"spec": {"preset": "bull_put_spread", "start": "2023-01-02", "end": "2023-02-01", **spec}}, headers=H)
+    assert got.status_code == 400 and field in got.json()["error"], got.text[:200]
+
+
+def test_a_dropped_request_stops_the_run(monkeypatch):
+    import threading
+    import time
+    stopped = threading.Event()
+
+    def slow(spec, progress):
+        try:
+            for _ in range(200):
+                time.sleep(0.02)
+                progress("a year")
+        except BaseException:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(btr.bt, "run", slow)
+    app = FastAPI()
+    app.include_router(btr.router)
+
+    @app.middleware("http")          # the server has such layers, and they hide a dropped connection from some checks
+    async def layer(request, call_next):
+        return await call_next(request)
+    body = json.dumps({"spec": {}}).encode()
+    messages = [{"type": "http.request", "body": body, "more_body": False}]
+    sent = []
+
+    async def receive():
+        return messages.pop() if messages else {"type": "http.disconnect"}
+
+    async def send(m):
+        sent.append(m)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "path": "/api/backtest/run", "root_path": "",
+             "raw_path": b"/api/backtest/run", "query_string": b"", "scheme": "http", "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 80),
+             "headers": [(b"host", b"localhost"), (b"x-zeus-client", b"1"), (b"content-type", b"application/json")]}
+    asyncio.run(app(scope, receive, send))
+    assert stopped.is_set(), "the run ends with the request, not minutes later"
+
+
 # ----------------------------------------------------------------- routes
 @pytest.fixture
 def client(data):
@@ -237,11 +452,166 @@ def test_routes(client):
     assert client.delete("/api/backtest/strategies", params={"name": "x"}, headers=H).json()["saved"] == []
 
 
+def test_prices_are_the_engines(data, client, tmp_path, monkeypatch):
+    got = client.get("/api/backtest/prices", params={"ticker": "spy", "start": "2023-02-01", "end": "2023-02-28"}).json()
+    assert got["ticker"] == "SPY" and got["rows"][0][0] == "2023-02-01" and got["rows"][-1][0] == "2023-02-28"
+    run = bt.run({"preset": "short_put", "start": "2023-02-01", "end": "2023-02-28"})
+    assert [r[0] for r in got["rows"]] == [e[0] for e in run["equity"]]
+    assert client.get("/api/backtest/prices", params={"ticker": "SPY", "start": "2020-01-01", "end": "2020-02-01"}).json()["rows"] == []
+    assert client.get("/api/backtest/prices", params={"ticker": "SPY", "start": "soon", "end": "2020-02-01"}).status_code == 400
+
+    # the IV drawn on the page is the IV the entry rules test, on days where it differs by strike and expiration;
+    # a day whose file has no stock price and no Greeks (it happens) is there with neither
+    frames = []
+    for k, day in enumerate((dt.date(2024, 3, 4), dt.date(2024, 3, 5), dt.date(2024, 3, 6))):
+        rows = _chain_rows(day, 500.0 + 3 * k)
+        for x in rows:
+            x["iv"] = 0.15 + abs(x["strike"] - 500) / 2000 + (x["expiration"] - day).days / 1000 + k / 50
+            if k == 2:
+                x["underlying"] = x["delta"] = None
+        frames += rows
+    (tmp_path / "SPY").mkdir()
+    pq.write_table(pa.table({c: [x[c] for x in frames] for c in frames[0]}), tmp_path / "SPY" / "SPY_2024.parquet")
+    monkeypatch.setattr(bt, "data_root", lambda: tmp_path)
+    rows = client.get("/api/backtest/prices", params={"ticker": "SPY", "start": "2024-01-01", "end": "2024-12-31"}).json()["rows"]
+    year = bt._Year(bt.load("SPY", "2024-03-04", "2024-03-05"))
+    want = [round(bt._atm_iv(year, *year.day_slice(i), d), 4) for i, d in enumerate(year.days)]
+    assert [r[1] for r in rows] == [500.0, 503.0, None]
+    assert [r[2] for r in rows] == [*want, None] and want[0] != want[1]
+
+
+def test_prices_are_read_once_and_kept_over_a_restart(data, client, tmp_path, monkeypatch):
+    (tmp_path / "SPY").mkdir()
+    f = tmp_path / "SPY" / "SPY_2023.parquet"
+    f.write_bytes((data / "SPY" / "SPY_2023.parquet").read_bytes())
+    monkeypatch.setattr(bt, "data_root", lambda: tmp_path)
+    ask = lambda: client.get("/api/backtest/prices", params={"ticker": "SPY", "start": "2023-01-02", "end": "2023-06-30"}).json()      # noqa: E731
+    reads, real = [], btr._file_prices
+    monkeypatch.setattr(btr, "_file_prices", lambda p: reads.append(p) or real(p))
+    first = ask()
+    assert ask() == first and len(reads) == 1
+    btr._PRICES.clear()                    # what a restart leaves: nothing in memory, the file on disk
+    bt._sessions.cache_clear()
+    monkeypatch.setitem(sys.modules, "pandas_market_calendars", None)      # importing it again would fail, and takes a second
+    assert ask() == first and len(reads) == 1 and len(bt._sessions(2023)) == 250
+    os.utime(f, ns=(1, 1))                 # a download or a git pull replaced the file
+    assert ask()["rows"] == first["rows"] and len(reads) == 2
+    (hc.home() / "runtime" / "backtest__prices.json").write_text("{broken")
+    btr._PRICES.clear()
+    assert ask()["rows"] == first["rows"] and len(reads) == 3, "a damaged file is made again"
+
+
+def test_run_holds_a_quarter_of_the_chain_at_a_time(data, monkeypatch):
+    assert bt._quarters(dt.date(2023, 11, 20), dt.date(2024, 4, 2)) == [
+        (dt.date(2023, 11, 20), dt.date(2023, 12, 31)), (dt.date(2024, 1, 1), dt.date(2024, 3, 31)), (dt.date(2024, 4, 1), dt.date(2024, 4, 2))]
+    spec = {"preset": "iron_condor", "ticker": "SPY", "start": "2023-01-02", "end": "2023-06-30", "slippage": 0.5}
+    reads, real = [], bt.load
+
+    def load(*a, **k):
+        df = real(*a, **k)
+        reads.append(((a[2] - a[1]).days, int((df["expiration"] - df["date"]).dt.days.max()), k["max_dte"]))
+        return df
+    monkeypatch.setattr(bt, "load", load)
+    got = bt.run(spec)
+    assert len(reads) == 2 and all(span <= 92 and dte <= asked for span, dte, asked in reads), "two years at once took 700 MB"
+    monkeypatch.setattr(bt, "_quarters", lambda a, b: [(a, b)])
+    whole = bt.run(spec)
+    assert got["trades"] == whole["trades"] and got["equity"] == whole["equity"] and len(got["trades"]) > 3
+
+
+def test_page_fills_its_panel_and_keeps_its_controls():
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+    page = btr.PAGE_HTML
+    server = (Path(btr.__file__).parent / "options_analyzer" / "optionstrat_server.py").read_text(encoding="utf-8")
+    frame = re.search(r'<iframe id="backtestFrame"[^>]*>', server).group(0)
+    assert "flex:1" in frame and "100vh" not in frame, "the top bar has more than one height"
+    assert "'/backtest?embedded=1'" in server, "the top bar has the ? button already"
+    ids = re.findall(r'\bid="([\w-]+)"', page)
+    assert len(ids) == len(set(ids))
+    assert set(re.findall(r"\$\('([\w-]+)'\)", page)) - set(ids) <= {"band", "cross", "crossV", "crossA", "crossB"}, "ids the chart draws itself"
+    assert page.count("zb primary") == 1
+    assert {"preset", "runBtn", "stopBtn", "saveBtn", "delBtn", "jsonBtn", "csvBtn", "cmpBtn", "dlBtn", "runList", "trades"} <= set(ids)
+    assert not re.search(r"[\u2600-\u27bf\U0001f300-\U0001faff]", page), "icons, no emoji"
+    if shutil.which("node"):
+        js = next(code for attrs, code in scripts(page) if not attrs)
+        out = subprocess.run(["node", "-e", "new Function(require('fs').readFileSync(0, 'utf8'))"], input=js,
+                             capture_output=True, encoding="utf-8", timeout=30)
+        assert out.returncode == 0, out.stderr
+
+
+def _js(names, expr):
+    """The value of `expr` with these functions of the page, run by node."""
+    import re
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    page, code = btr.PAGE_HTML, ["const zt = (zh, en) => en;"]
+    for n in names:
+        m = re.search(r"^  (?:function " + n + r"\(.*?\) \{\n.*?^  \}|const " + n + r" = [^\n]*;)$", page, re.S | re.M)
+        assert m, n
+        code.append(m.group(0))
+    out = subprocess.run(["node", "-e", "\n".join(code) + "\nconsole.log(JSON.stringify(" + expr + "))"], capture_output=True, encoding="utf-8", timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def test_page_refuses_numbers_it_would_have_to_change():
+    ask = lambda v, *a: f"(wrong({{value: {json.dumps(v)}, validity: {{badInput: false}}}}, '张数', 'Contracts', {', '.join(a)}) || [null])[0]"  # noqa: E731
+    got = _js(["wrong"], "[" + ", ".join([ask("5", "1", "1000", "true"), ask("1.5", "1", "1000", "true"), ask("0", "1", "1000", "true"),
+                                          ask("", "1", "1000", "true"), ask("", "1", "1000", "true", "true"), ask("0.25", "0", "1")]) + "]")
+    assert got == [None, "Contracts must be a whole number from 1 to 1,000.", "Contracts must be a whole number from 1 to 1,000.", "Contracts is empty.", None, None]
+
+
+def test_page_names_the_missing_days():
+    m = {"days": 25, "ranges": [["2026-05-21", "2026-05-21", 1], ["2026-11-09", "2026-12-11", 24]], "no_price": ["2026-12-16"]}
+    assert _js(["many", "days", "range", "gapText"], f"gapText({json.dumps(m)})") == "Missing 2026-05-21, 2026-11-09 to 12-11; no price on 1 day"
+    assert _js(["many", "days", "range", "gapText"], "gapText({days: 0, ranges: [], no_price: []})") == ""
+    page = btr.PAGE_HTML
+    assert "notice(d);" in page and "t.missing_days" in page, "with the result, and on the trades it touched"
+
+
+def test_page_waits_fails_and_stops_in_the_open():
+    page = btr.PAGE_HTML
+    assert "signal: stop.signal" in page and "STOP.abort()" in page, "Cancel drops the request, and the server stops with it"
+    assert 'class="form wait"' in page and "$('form').classList.remove('wait')" in page, "no half-built form to run before the data are there"
+    assert "loadMeta().finally(waiting(" in page and "done = waiting(" in page, "the empty space says what loads from the first moment"
+    assert "' prices')" in page and "still reading" in page and "The prices did not load" in page and "The backtest page did not load" in page and "No data in these dates" in page
+    start = page.index("async function download()")
+    assert page.index("disabled = true", start) < page.index("method: 'POST'", start), "two clicks are one download"
+    assert "if (failed) { META.download = { error: failed }" in page, "a failed download keeps its reason"
+
+
+def test_page_rules_are_a_side_panel():
+    html = btr.backtest_page().body.decode()
+    assert html.index("/static/zeus_ui.css") < html.index('<script src="/static/zeus_ui.js"></script>') < html.index("<body")
+    assert 'id="form" novalidate data-zside="backtest"' in html, "the width and place are remembered under this name"
+    row = html[html.index('<div class="bt" id="bt">'):html.index('<dialog id="jsonCard">')]
+    assert re.findall(r"\n  <(\w+)", row) == ["form", "main"], "only the panel and the result may be in the row"
+    css = html[html.index("<style>"):html.index("</style>")]
+    assert "max-width: 1000px" not in html and "@media (max-width: 759px)" in css, "stacked only where the side panel stops"
+    assert "@container bt-form" in css and "@container bt-out" in css, "each pane fits its own width, not the window's"
+    assert ".zside-row:has(> .zside-bar.right) .run { padding-right" in css, "the round ? does not cover JSON when the rules are on the right"
+    assert "zeusSide.toggle('backtest', true)" in html, "a message said in hidden rules opens them"
+
+
+def test_page_says_what_a_short_run_cannot():
+    page = btr.PAGE_HTML
+    assert "year = span(d) >= 360" in page and "Not annualized" in page
+    assert _js(["sharpeText"], "[sharpeText({sharpe: 6.54, days: 5}), sharpeText({sharpe: 1.234, days: 250}), sharpeText({sharpe: null, days: 250})]") == ["—", "1.23", "—"]
+
+
 def test_page_text_is_bilingual():
     import re
     js = btr.PAGE_HTML
-    for zh, en in re.findall(r"zt\('([^']*)', '([^']*)'\)", js):
+    pairs = re.findall(r"\b(?:zt|ztt|lab)\('([^']*)', ?[\n ]*'([^']*)'\)", js) + re.findall(r"\['([^']*[一-鿿][^']*)', '([^']*)'\]", js)
+    assert len(pairs) > 100
+    for zh, en in pairs:
         assert re.search(r"[一-鿿]", zh) or zh == en or not re.search(r"[A-Za-z]{4,}", en), (zh, en)
+        assert en and not re.search(r"[一-鿿]", en), (zh, en)
 
 
 # ----------------------------------------------------------------- MCP

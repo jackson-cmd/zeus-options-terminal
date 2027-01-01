@@ -49,9 +49,12 @@ def chain_rows():
     return rows
 
 
+EXPS = [{"date": EXP, "dte": 36, "type": "Regular"}]
+
+
 def fake_chain(client, ticker, expiration=None, quotes_cache=None, metrics_cache=None):
     return {"ticker": ticker, "price": 355.0, "iv": 0.21, "earnings_date": EARN, "earnings_time": "AMC",
-            "expirations": [{"date": EXP, "dte": 36, "type": "Regular"}],
+            "expirations": EXPS,
             "strikes": chain_rows() if expiration else []}
 
 
@@ -469,6 +472,29 @@ def test_positions_match_the_page_and_count_covered_calls(client):
     assert [s["underlying"] for s in only["option_strategies"]] == ["AAPL"] and "legs" not in only["option_strategies"][0]
 
 
+def test_positions_without_a_price_are_unknown_and_named(client, monkeypatch):
+    """A contract without a quote was told to the agents as a loss of everything."""
+    import zeus_mcp
+    plain = zeus_mcp._api
+
+    async def api(path, *args, **kw):
+        d = await plain(path, *args, **kw)
+        if path == "/api/data":
+            d["strategies"][0]["legs"][0].update(current=0, mid=0, no_quote=True)
+            d["equities"].append({"symbol": "KO", "quantity": 10, "direction": "Long", "entry": 60.0, "current": 0})
+        return d
+    monkeypatch.setattr(zeus_mcp, "_api", api)
+    err, p = call(client, "get_positions")
+    assert not err
+    aapl = next(s for s in p["option_strategies"] if s["underlying"] == "AAPL")
+    assert [aapl.get(k) for k in ("pnl_open", "pnl_open_pct", "pnl_today", "progress_to_max_profit_pct")] == [None] * 4
+    assert aapl["exit_advice"]["code"] == "no_price" and aapl["max_loss"] == -950.0
+    assert next(s for s in p["stocks"] if s["symbol"] == "KO").get("pnl_open") is None
+    assert next(r for r in p["risk_by_underlying"] if r["underlying"] == "KO").get("max_loss") is None
+    assert p["totals"]["without"] == ["AAPL", "KO"]
+    assert p["totals"]["pnl_open"] == pytest.approx(100.0 + 1580.0)          # the short call and the MSFT shares
+
+
 def test_analyze_strategy_prices_legs_from_the_chain(client):
     legs = [{"type": "call", "action": "buy", "quantity": 1, "strike": 350, "expiration": EXP},
             {"type": "call", "action": "sell", "quantity": 1, "strike": 385, "expiration": EXP}]
@@ -592,6 +618,22 @@ def test_paper_trading_needs_permission(client):
     calendar = [legs[0], {**legs[1], "expiration": (TODAY + dt.timedelta(days=60)).isoformat()}]
     err, msg = call(client, "paper_trade_open", {"ticker": "AAPL", "legs": calendar})
     assert err
+
+
+def test_paper_trade_with_two_expirations_and_a_closed_part(client, monkeypatch):
+    later = (TODAY + dt.timedelta(days=60)).isoformat()
+    monkeypatch.setattr(sys.modules[__name__], "EXPS", EXPS + [{"date": later, "dte": 60, "type": "Regular"}])
+    hc.update({"mcp_paper_trades": "on"})
+    err, got = call(client, "paper_trade_open", {"ticker": "AAPL", "legs": [
+        {"type": "call", "action": "sell", "quantity": 2, "strike": 350, "expiration": EXP, "price": 12},
+        {"type": "call", "action": "buy", "quantity": 2, "strike": 350, "expiration": later, "price": 15}]})
+    assert not err, got
+    assert [x["expiration"] for x in got["opened"]["legs"]] == [EXP, later] and got["opened"]["name"] == "Calendar Call Spread"
+    assert got["opened"]["max_loss"] < 0 < got["opened"]["max_profit"]
+    tid = got["opened"]["id"]
+    pta.change_trade(tid, lambda t: pta.book.adjust(t, [{"leg": 0, "symbol": t["legs"][0]["symbol"], "qty": 1, "price": 10.0}], [], t["created_at"]))
+    t = next(x for x in call(client, "list_paper_trades")[1]["trades"] if x["id"] == tid)
+    assert t["realized_pnl"] == 200 and t["closed_earlier"][0]["close_price"] == 10 and [x["quantity"] for x in t["legs"]] == [1, 2]
 
 
 def test_self_test_and_settings_info(app, client):

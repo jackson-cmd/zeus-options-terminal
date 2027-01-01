@@ -138,7 +138,9 @@
       if (SKIP_TAGS[el.tagName]) continue;
       for (var j = 0; j < ATTRS.length; j++) {
         var a = el.getAttribute(ATTRS[j]);
-        if (a && HAS_CJK.test(a) && !skip(el)) el.setAttribute(ATTRS[j], trString(a));
+        if (!a || !HAS_CJK.test(a) || skip(el)) continue;
+        var t = trString(a);
+        if (t !== a) el.setAttribute(ATTRS[j], t);          // the same text again would be a new change to translate, every frame, forever
       }
       if (el.tagName === 'INPUT' && (el.type === 'button' || el.type === 'submit') && HAS_CJK.test(el.value)) el.value = trString(el.value);
     }
@@ -222,11 +224,12 @@
     for (var k = 0; k < opts.length; k++) biOption(opts[k]);
   }
 
-  var pending = [], scheduled = false, handler = null;
+  var pending = [], scheduled = false, handler = null, watch = null;
   function flush() {
     scheduled = false;
     var list = pending; pending = [];
     for (var i = 0; i < list.length; i++) { try { handler(list[i]); } catch (e) {} }
+    if (watch) watch.takeRecords();      // only our own changes are in there: the page's were handed over before this ran
   }
   function queue(n) {
     pending.push(n);
@@ -246,13 +249,14 @@
       handler = LANG === 'en' ? enNode : biNode;
       if (LANG === 'en') document.title = 'ZEUS Terminal · Self-hosted Options Trading Terminal';
       handler(document.body);
-      new MutationObserver(function (muts) {
+      watch = new MutationObserver(function (muts) {
         for (var i = 0; i < muts.length; i++) {
           var m = muts[i];
           if (m.type === 'characterData' || m.type === 'attributes') queue(m.target);
           else for (var j = 0; j < m.addedNodes.length; j++) queue(m.addedNodes[j]);
         }
-      }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
+      });
+      watch.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
       if (LANG === 'en') {
         ['alert', 'confirm', 'prompt'].forEach(function (fn) {
           var orig = window[fn];
@@ -272,7 +276,8 @@
       ov.addEventListener('click', function (e) { if (e.target === ov) closeSettings(); });
       document.body.appendChild(ov);
     }
-    document.getElementById('zsSettingsFrame').src = '/settings' + (tab ? ('?tab=' + encodeURIComponent(tab)) : '') +
+    // the number makes it a new address each time: with only another #part the frame would not load again
+    document.getElementById('zsSettingsFrame').src = '/settings?n=' + Date.now() + (tab ? ('&tab=' + encodeURIComponent(tab)) : '') +
       (anchor ? '#' + encodeURIComponent(anchor) : '');
     ov.style.display = 'flex';
   }
@@ -301,12 +306,12 @@
     var sel = document.createElement('select');
     sel.id = 'zsLangSel'; sel.className = 'zs-lang-sel'; sel.setAttribute('data-no-i18n', '');
     sel.title = '界面语言 · Interface language';
-    [['zh', '中文'], ['bi', '双语 · Bilingual'], ['en', 'English']].forEach(function (o) {
+    [['zh', '中文'], ['bi', '双语'], ['en', 'English']].forEach(function (o) {
       var op = document.createElement('option'); op.value = o[0]; op.textContent = o[1]; if (o[0] === LANG) op.selected = true; sel.appendChild(op);
     });
     sel.onchange = function () { try { localStorage.setItem('zeusLang', sel.value); } catch (e) {} location.reload(); };
     var gear = document.createElement('button');
-    gear.id = 'zsGearBtn'; gear.className = 'privacy-btn'; gear.textContent = '⚙'; gear.style.fontSize = '15px';
+    gear.id = 'zsGearBtn'; gear.className = 'privacy-btn'; gear.innerHTML = '<i class="zi zi-sliders"></i>';
     gear.title = L('设置:账号、AI、新闻源、手动交易', 'Settings: accounts, AI, news sources, manual trades');
     gear.setAttribute('data-no-i18n', '');
     gear.onclick = function () { openSettings(); };
@@ -351,7 +356,7 @@
       if (!bar) {
         bar = document.createElement('div');
         bar.id = 'zsSampleBar'; bar.setAttribute('data-no-i18n', '');
-        bar.innerHTML = '<span>' + B('🧪 正在看示例组合：持仓是编的，报价是今天的真实行情。', '🧪 This is the sample portfolio: made-up trades, priced with today\'s real quotes.') + '</span>' +
+        bar.innerHTML = '<span>' + B('正在看示例组合：持仓是编的，报价是今天的真实行情。', 'This is the sample portfolio: made-up trades, priced with today\'s real quotes.') + '</span>' +
           '<span class="zs-hint-actions"><button class="zs-btn" id="zsSampleOff">' + L('清除示例', 'Remove the sample') + '</button>' +
           '<button class="zs-btn zs-primary" id="zsSampleBroker">' + L('换成我自己的', 'Use my own') + '</button></span>';
         panel.insertBefore(bar, panel.firstChild);
@@ -363,30 +368,30 @@
     if (old) return;
     var hint = document.createElement('div');
     hint.id = 'zsManualHint'; hint.setAttribute('data-no-i18n', '');
-    var card = function (icon, title, body, buttons) {
-      return '<div class="zs-start-card"><div class="zs-start-h">' + icon + ' ' + title + '</div><div class="zs-start-b">' + body +
-        '</div><div class="zs-hint-actions">' + buttons + '</div></div>';
+    var way = function (title, body, buttons) {
+      return '<div class="zs-start-row"><div class="zs-start-t"><b>' + title + '</b><span>' + body +
+        '</span></div><div class="zs-hint-actions">' + buttons + '</div></div>';
     };
     hint.innerHTML =
       '<div class="zs-hint-title">' + L('欢迎来到 ZEUS Terminal · 宙斯期权终端', 'Welcome to ZEUS Terminal') + '</div>' +
       '<div class="zs-hint-body">' + B('还没有任何持仓。选一种开局方式，随时可以换：', 'No positions yet. Pick a way in; you can switch any time:') + '</div>' +
-      '<div class="zs-start-grid">' +
-      card('🧪', L('先看示例组合', 'Try the sample portfolio'),
+      '<div class="zs-start">' +
+      way(L('先看示例组合', 'Try the sample portfolio'),
         B('一键载入 6 个示例持仓和 1 笔已平仓交易，行权价和价格取自今天的真实期权报价。每个页面立刻有内容，看完一键清除。',
           'Six sample positions and one closed trade, with strikes and prices taken from today\'s real option quotes. Every page fills up at once; remove it in one click.'),
         '<button class="zs-btn zs-primary" id="zsHintSample">' + L('载入示例组合', 'Load the sample') + '</button>') +
-      card('🔌', L('连接券商', 'Connect a broker'),
+      way(L('连接券商', 'Connect a broker'),
         B('tastytrade（实时推送）、Alpaca（免费注册，自带模拟盘）或 Public。ZEUS 只读取持仓和行情，从不下单。',
           'tastytrade (streaming), Alpaca (free sign-up, paper account included) or Public. ZEUS only reads positions and quotes; it never places an order.'),
         '<button class="zs-btn" id="zsHintTT">' + L('连接券商', 'Connect a broker') + '</button>') +
-      card('📄', L('上传我的成交', 'Upload my trades'),
+      way(L('上传我的成交', 'Upload my trades'),
         B('任何券商导出的 CSV（股票和期权都行），或手动录入一笔。行情走免费源，不用开户。',
           'A CSV export from any broker (stocks and options), or type one in. Quotes come from the free sources, no account needed.'),
         '<button class="zs-btn" id="zsHintCSV">' + L('上传 / 录入交易', 'Upload / add trades') + '</button>' +
         '<a class="zs-btn" href="/api/trades/template.csv">' + L('下载 CSV 模板', 'CSV template') + '</a>') +
       '</div>' +
-      '<div class="zs-hint-foot">' + B('不连账户也能直接用：🎯 选股、📋 Digest、📅 Events 和 TA 扫描都用免费数据。每页右上角的 ? 讲解每个按钮和数字是什么、怎么算、怎么用。',
-        'Without any account you can still use 🎯 Picker, 📋 Digest, 📅 Events and the TA scanner on free data. The ? at the top right of every page explains each button and number: what it is, how it is worked out, how to use it.') + '</div>';
+      '<div class="zs-hint-foot">' + B('不连账户也能直接用：选股、Digest、Events 和 TA 扫描都用免费数据。每页右上角的 ? 讲解每个按钮和数字是什么、怎么算、怎么用。',
+        'Without any account you can still use Picker, Digest, Events and the TA scanner on free data. The ? at the top right of every page explains each button and number: what it is, how it is worked out, how to use it.') + '</div>';
     panel.insertBefore(hint, panel.firstChild);
     document.getElementById('zsHintSample').onclick = function () { sampleCall('POST', this); };
     document.getElementById('zsHintTT').onclick = function () { openSettings('broker'); };
@@ -541,13 +546,14 @@
     var meta = document.getElementById('digestMeta');
     if (!meta || document.getElementById('zsCnBtn')) return;
     var b = document.createElement('button');
-    b.id = 'zsCnBtn'; b.className = 'df-pill'; b.setAttribute('data-no-i18n', '');
-    var paint = function () { b.textContent = show ? 'EN + 中文 ✓' : 'EN + 中文'; b.title = show ? 'Hide Chinese headlines' : 'Show Chinese headlines under each English one'; };
+    b.id = 'zsCnBtn'; b.className = 'zb'; b.setAttribute('data-no-i18n', ''); b.textContent = 'EN + 中文';
+    var paint = function () { b.setAttribute('aria-pressed', show ? 'true' : 'false'); b.title = show ? 'Hide the Chinese translations' : 'Show the Chinese under each English headline'; };
     paint();
     b.onclick = function () {
       show = !show;
       try { localStorage.setItem('zeusShowCn', show ? '1' : '0'); } catch (e) {}
       document.documentElement.classList.toggle('zs-hide-cn', !show); paint();
+      document.dispatchEvent(new Event('zeus-cn'));   // the news page fetches the translations it skipped
     };
     meta.parentNode.insertBefore(b, meta);
   }

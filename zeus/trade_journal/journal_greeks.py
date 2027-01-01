@@ -30,6 +30,7 @@ from __future__ import annotations
 import math
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 
 # ─── Black-Scholes ─────────────────────────────────────────────────────
@@ -192,10 +193,13 @@ def _iv_for_strike(ticker: str, expiry: str, strike: float, kind: str) -> Option
 
 # ─── Entry-level aggregation ────────────────────────────────────────────
 def _years_to_expiry(expiry_iso: str, ref: Optional[datetime] = None) -> Optional[float]:
+    """Until 16:00 in New York on the day it expires. Counting to midnight before that day left the
+    last trading day out: an option bought that morning had no Greeks at all."""
     try:
-        exp = datetime.fromisoformat(expiry_iso)
+        exp = datetime.fromisoformat(expiry_iso).replace(hour=16, tzinfo=ZoneInfo("America/New_York"))
     except Exception:
         return None
+    exp = exp.astimezone().replace(tzinfo=None)      # naive local time, like `ref`
     ref = ref or datetime.now()
     days = (exp - ref).total_seconds() / 86400.0
     return days / 365.0 if days > 0 else None
@@ -223,9 +227,12 @@ def compute_entry_greeks(entry: dict, side: str = "open",
 
     `side`:
       • "open"  → uses entry.open_at  + entry.open_price  + entry.legs
-      • "close" → uses entry.close_at + entry.close_price + entry.close_legs
-                  (the legs the user actually unwound, which may be
-                  different from the open legs)
+      • "close" → uses entry.cluster_close_at + entry.close_legs (the legs the
+                  user actually unwound, which may be fewer than the open legs)
+
+    Both sides describe the position that was held: selling a long call to close
+    ends a positive delta, it does not make a negative one. So the closing legs
+    are turned round, and the closing price with them (see POP_close above).
 
     Picks live vs historical mode automatically from the timestamp
     freshness. Returns a dict with side-suffixed keys
@@ -235,8 +242,11 @@ def compute_entry_greeks(entry: dict, side: str = "open",
     ticker = entry.get("ticker")
     if side == "close":
         legs = legs_override or entry.get("close_legs") or entry.get("legs") or []
-        ts_str = entry.get("close_at") or entry.get("close_date")
-        ref_price = entry.get("close_price")
+        held = {"Buy": "Sell", "Sell": "Buy"}
+        legs = [{**l, "action": held.get((l.get("action") or "").split(" ")[0], "Buy") + " to Open"}
+                if "Close" in (l.get("action") or "") else l for l in legs]
+        ts_str = entry.get("cluster_close_at") or entry.get("close_at") or entry.get("close_date")
+        ref_price = -entry["close_price"] if isinstance(entry.get("close_price"), (int, float)) else None
     else:
         legs = legs_override or entry.get("legs") or []
         ts_str = entry.get("open_at") or entry.get("open_date")

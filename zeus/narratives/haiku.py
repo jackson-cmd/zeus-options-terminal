@@ -87,6 +87,7 @@ def _parse_array(text):
 
 def _invoke(user_text):
     env = dict(os.environ)
+    env["ZEUS_AI_TASK"] = "news"                # 设置里配了新闻专用 AI 就先用它(见 zeus_ai.py)
     env["MAX_THINKING_TOKENS"] = "0"
     env.pop("ANTHROPIC_API_KEY", None)          # 走订阅, 别走付费 API
     # 清掉「从交互式 Claude 会话/PWA 继承来的」环境污染(否则 CLAUDE_EFFORT=max 让

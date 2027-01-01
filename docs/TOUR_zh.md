@@ -95,10 +95,14 @@ ZEUS 照常在你的电脑上运行，手机在家、在外用流量都能打开
 
 ## 🆕 新功能
 
-<sub>最新版本 **0.11.0**（2026-12-14）。完整的更新历史见[更新记录](../CHANGELOG_zh.md)。</sub>
+<sub>最新版本 **0.12.0**（2027-01-01）。完整的更新历史见[更新记录](../CHANGELOG_zh.md)。</sub>
 
-| | 0.11.0、0.10.0、0.9.x、0.8.0、0.7.x、0.6.0、0.5.x、0.4.x、0.3.x 和 0.2.x 新加入 |
+| | 0.12.0、0.11.0、0.10.0、0.9.x、0.8.0、0.7.x、0.6.0、0.5.x、0.4.x、0.3.x 和 0.2.x 新加入 |
 |---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **七个页面全部重做**：每页用满整个窗口，左右栏都能隐藏、拉宽或移动。 |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **macOS 应用**，从 GitHub 自动更新。→ [macos/](../macos/README_zh.md) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **模拟盘重写**：58 个策略、标尺上选行权价、按日期和股价的结果表、优化器和到期结算。 |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **盘前早报**：在「Digest → 早报」，只存在你的电脑里。 |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 回测 2005 年以来的 SPY 和 QQQ 期权策略**：新的回测页把价差、铁鹰、宽跨、日历价差或你自己搭的腿放到 2005 年以来的每个收盘日上重放，用的是当天真实的 bid、ask、IV 和希腊值。可设开仓过滤、止盈止损、滑点和按风险定仓位；结果有回撤、夏普比率、每年盈亏和每一笔交易。日终期权链每个交易日收盘后自动抓取更新：仓库里自带 2025 年起的数据，2005 年以来的完整数据[可以申请](../data/README.md)；智能体通过 MCP 也能跑同样的回测。[怎么用 →](USER_GUIDE_zh.md#89-用历史期权链回测策略) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🗄 每天存期权链**：在 ⚙ 设置里选持仓、行业分组或任何代码，每天收盘后 ZEUS 就把它们的期权链存进你电脑上的一个文件；有券商用券商的数据，没有券商就免费用 Cboe 和 Yahoo Finance。给回测、IV 和未平仓量攒下历史。[怎么用 →](USER_GUIDE_zh.md#28-每天存期权链) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📞 电话会按发言人分段**：在 ⚙ 设置里填一个可选的 Equibles API key，📞 按钮就打开最新一场财报电话会，每段标出发言人姓名和职务；开单前体检的 IV 层每天拿到 IV Rank，options_vol 清单外的票也有。不填 key 时一切照旧。[怎么用 →](USER_GUIDE_zh.md#103-sec-文件阅读器) |

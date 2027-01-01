@@ -1,0 +1,14 @@
+{
+  "port": 8765,
+  "home": "~/.zeus-terminal",
+  "repo": "https://github.com/jackson-cmd/zeus-options-terminal.git",
+  "branch": "main",
+  "support": "~/Library/Application Support/ZEUS Terminal",
+  "dir": "",
+  "python": "",
+  "script": "zeus/options_analyzer/optionstrat_server.py",
+  "log": "",
+  "downloads": "~/Downloads",
+  "startTimeout": 120,
+  "bookSite": "https://jackson-cmd.github.io/zeus-options-terminal/"
+}

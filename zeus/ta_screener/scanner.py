@@ -262,6 +262,7 @@ def run_scan(log=print) -> dict:
         log(f"[ta_screener] spread 推荐整体失败(跳过): {e}")
     result = {
         "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "rules": E.RULES,
         "n_universe": full_n,
         "n_pool": len(tickers),
         "pool_active": bool(pool),

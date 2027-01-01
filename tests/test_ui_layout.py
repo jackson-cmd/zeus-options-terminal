@@ -71,14 +71,15 @@ def test_picker_switches_between_heatmap_and_kline_wall():
     sub = HEATMAP.split("window.hmSubView = function", 1)[1].split("\n  };", 1)[0]
     assert "window.hmSetView(name === 'heatmap' ? 'treemap' : 'graph')" in sub
     assert "'hmCanvas'" not in sub.split("if (isKline)", 1)[0], "the heatmap canvas must not be hidden for good"
-    assert "'🎯 选股 · 热力图'" in HEATMAP and EN["🎯 选股 · 热力图"] == "🎯 Picker · Heatmap"
     assert EN["热力图"] == "Heatmap"
 
 
 def test_kline_wall_redraws_once_quotes_arrive():
     assert "window.hmState.graphDrawnWithData = " in HEATMAP
     catch_up = HEATMAP.split("function _hmGraphCatchUp()", 1)[1].split("\n  }", 1)[0]
-    assert "if (!window.hmState.graphDrawnWithData) hmRenderGraph();" in catch_up
+    assert "if (_hmGraphBehind()) hmRenderGraph();" in catch_up
+    behind = HEATMAP.split("function _hmGraphBehind()", 1)[1].split("\n  }", 1)[0]
+    assert "return !st.graphDrawnWithData || " in behind
     fetch = HEATMAP.split("async function fetchAndRender", 1)[1].split("\n  }", 1)[0]
     assert "_hmGraphCatchUp();" in fetch
 
@@ -92,10 +93,10 @@ def test_barchart_button_needs_a_login_and_its_menu_stays_on_screen():
 
 
 def test_garbled_labels_have_whole_sentence_translations():
-    legend = "⭐=强 S/R · 绿线支撑/红线阻力 · 橙EMA50 蓝EMA200 · 点AI徽章看理由"
-    assert legend in HEATMAP and "orange = EMA50" in EN[legend]
+    # the chart wall keeps its color key in the help card; the button that opens it needs its own key
+    assert "zeusHelp.open('pk.legend')\" title=\"图上每种线的意思\"" in HEATMAP and not re.search("[一-鿿]", EN["图上每种线的意思"])
     review = (ROOT / "options_analyzer" / "journal_review_page.py").read_text(encoding="utf-8")
-    assert "📉 昨日平的" in review and EN["📉 昨日平的"] == "📉 Closed yesterday"
+    assert "昨天平掉的" in review and EN["昨天平掉的"] == "Closed yesterday"
     checkup = (ROOT / "options_analyzer" / "pretrade_checkup_page.py").read_text(encoding="utf-8")
     sub = re.search(r'<div class="subtitle">([^<]*)</div>', checkup).group(1)
     assert sub in EN and "Don't open" in EN[sub]
@@ -119,7 +120,7 @@ def test_translation_queue_has_a_timer_when_frames_stop():
 def test_zeus_js_parses():
     js = ROOT / "options_analyzer" / "static" / "zeus.js"
     run = subprocess.run(["node", "-e", "new Function(require('fs').readFileSync(process.argv[1], 'utf8'))", str(js)],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, encoding="utf-8", timeout=30)
     assert run.returncode == 0, run.stderr
 
 
@@ -135,6 +136,8 @@ def test_watchlist_one_per_line_or_comma_separated(tmp_path, monkeypatch):
 
 def test_earnings_fall_back_to_the_pickers_dates(monkeypatch):
     monkeypatch.setattr(ce, "_fetch_nasdaq_day", lambda day: [])   # Nasdaq answered 403
+    monkeypatch.setattr(ce, "_yahoo_reports", lambda tickers: {})
+    monkeypatch.setattr(ce, "load_cached", dict)
     start, end = ce._earnings_window()
     inside = (start + dt.timedelta(days=6)).strftime("%Y-%m-%d")
     after = (end + dt.timedelta(days=6)).strftime("%Y-%m-%d")
@@ -145,13 +148,7 @@ def test_earnings_fall_back_to_the_pickers_dates(monkeypatch):
     })
     rows = ce.fetch_earnings(["AAPL", "MSFT", "XOM"])
     assert rows == [{"ticker": "AAPL", "date": inside, "session": "AMC",
-                     "eps_forecast": None, "name": None, "fiscal_quarter": None}]
-
-
-def test_calendar_months_reflow_with_the_window():
-    assert "grid-template-columns:repeat(auto-fit, minmax(min(100%, 560px), 1fr))" in _css_rule(SERVER, ".ev-cal-months")
-    assert '<div class="ev-cal-months">' in SERVER
-    assert ">⚡ ${_truncEvent(e.title)} <span" in SERVER   # the event name before its time
+                     "eps_forecast": None, "name": None, "fiscal_quarter": None, "source": "tastytrade"}]
 
 
 # ------------------------------------------------------------------ mode in Settings, market brief, rotation chart
@@ -179,12 +176,14 @@ def test_tabs_tighten_before_they_would_scroll():
 
 
 def test_market_brief_header_and_subtabs_move_into_the_picker():
-    header = SERVER.split('<div id="mbHeader"', 1)[1].split('<div id="mbSubNav"', 1)[0]
-    assert 'id="mbRunBtn" onclick="mbRun(true)"' in header
+    header = SERVER.split('<div id="mbHeader"', 1)[1].split('<div id="mbBody"', 1)[0]
+    assert 'id="mbSubNav"' in header, "the sub-tabs share the brief's one toolbar"
+    assert re.search(r'id="mbRunBtn"[^>]* onclick="mbRun\(true\)"', header)
     reorg = SERVER.split("function reorgTabs()", 1)[1].split("\n}", 1)[0]
     moved = re.search(r"\[([^\]]*)\]\.forEach\(id =>", reorg).group(1)
-    assert [m.strip(" '") for m in moved.split(",")] == ["mbHeader", "mbSubNav", "mbBody", "mbRotPane", "mbOptPane"]
-    assert "点右上角「🔄 重新分析」生成" in SERVER   # the empty brief points at that button
+    assert [m.strip(" '") for m in moved.split(",")] == ["mbHeader", "mbBody", "mbRotPane", "mbOptPane", "mbFlowPane"]
+    empty = SERVER.split('zt("今天还没有大盘判断"', 1)[1].split(";", 1)[0]
+    assert "_MB_RUN" in empty   # the empty brief has the run button itself
 
 
 def test_rotation_chart_labels_and_scale_stay_readable():

@@ -96,23 +96,24 @@ def _build_one(spot, dte, exp_date, long_row, short_row, target_off_pct=0.0):
 
 
 def _reason(c):
+    """Why a spread got its score, in Chinese and English."""
     bits = []
     s = c["scores"]
     if s["exec"] >= 80:
-        bits.append("买卖价差紧、好成交")
+        bits.append(("买卖价差紧、好成交", "tight market, easy to fill"))
     elif s["exec"] <= 45:
-        bits.append("⚠️ 买卖价差偏宽")
+        bits.append(("买卖价差偏宽", "wide bid-ask spread"))
     if s["liq"] >= 70:
-        bits.append(f"流动性足(OI {c['oi_min']:,})")
+        bits.append((f"流动性足(OI {c['oi_min']:,})", f"plenty of open interest ({c['oi_min']:,})"))
     elif c["oi_min"] < 200:
-        bits.append(f"⚠️ 流动性薄(OI {c['oi_min']:,})")
+        bits.append((f"流动性薄(OI {c['oi_min']:,})", f"little open interest ({c['oi_min']:,})"))
     if c["rr"] >= 1.3:
-        bits.append(f"赔率好 {c['rr']:.1f}:1")
+        bits.append((f"赔率好 {c['rr']:.1f}:1", f"good reward / risk, {c['rr']:.1f} to 1"))
     if abs(c["long_off_pct"]) <= 1.5 and abs(c["width_pct"] - 10) <= 2:
-        bits.append("正合 ATM·10%宽")
+        bits.append(("正合平值、10% 宽", "at the money and 10% wide, as tested"))
     if c.get("earnings_in_window"):
-        bits.append("🛑 财报在到期窗口内")
-    return " · ".join(bits) if bits else "符合开法"
+        bits.append(("财报在到期窗口内", "earnings before it expires"))
+    return ("，".join(zh for zh, _ in bits) or "符合开法", ", ".join(en for _, en in bits) or "fits the entry rules")
 
 
 def recommend(spot, chains, earnings_date=None, top_n=8, direction="bull",
@@ -160,7 +161,7 @@ def recommend(spot, chains, earnings_date=None, top_n=8, direction="bull",
     cands.sort(key=lambda x: -x["score"])
     cands = cands[:top_n]
     for c in cands:
-        c["reason"] = _reason(c)
+        c["reason"], c["reason_en"] = _reason(c)
     if cands:
         cands[0]["top"] = True
     return cands

@@ -7,9 +7,9 @@ Every public function takes a *list of trade dicts* and returns plain
 JSON-serialisable data — no objects, no dataframes — so it round-trips
 through the FastAPI endpoint cleanly.
 
-A "trade" here = one open entry joined with its matching close entry (by
-trade_id). Open positions are excluded from realized stats but available
-for the active-positions count.
+A "trade" here = one open entry joined with all of its close entries (by
+trade_id): a position closed in parts is one trade with the sum of their P/L.
+Positions that are still held, also in part, are excluded from these stats.
 
 See TRADE_JOURNAL_STATS_PLAN.md for the broader feature plan.
 """
@@ -20,7 +20,7 @@ import math
 from collections import Counter, defaultdict
 from typing import Any, Optional
 
-from journal_entries import load_close_entries, load_open_entries
+from journal_entries import _NY, load_close_entries, load_open_entries, trading_day
 
 
 # ── Public types (informal) ───────────────────────────────────────────────
@@ -77,6 +77,18 @@ def _parse_iso(s: str) -> Optional[datetime.datetime]:
             return None
 
 
+def _in_new_york(s: str) -> Optional[datetime.datetime]:
+    """The same as New York wall time, summer and winter. A plain date has no time of day to move."""
+    dt = _parse_iso(s)
+    if dt is None or len(s.strip()) <= 10:
+        return dt
+    return dt.replace(tzinfo=datetime.timezone.utc).astimezone(_NY).replace(tzinfo=None)
+
+
+def _today() -> datetime.date:
+    return datetime.datetime.now(_NY).date()
+
+
 def _exp_to_date(yymmdd: str) -> Optional[datetime.date]:
     if not yymmdd or len(yymmdd) != 6 or not yymmdd.isdigit():
         return None
@@ -97,7 +109,7 @@ def _max_loss_per_spread(legs: list[dict], open_price: float) -> Optional[float]
         return None
     if legs[0].get("type") != legs[1].get("type") or legs[0].get("exp") != legs[1].get("exp"):
         return None
-    width_dollars = abs(legs[1]["strike"] - legs[0]["strike"]) * 100
+    width_dollars = abs(legs[1]["strike"] - legs[0]["strike"]) * float(legs[0].get("multiplier") or 100)
     if open_price < 0:
         # Debit
         return -abs(open_price)
@@ -113,7 +125,7 @@ def _max_profit_per_spread(legs: list[dict], open_price: float) -> Optional[floa
         return None
     if legs[0].get("type") != legs[1].get("type") or legs[0].get("exp") != legs[1].get("exp"):
         return None
-    width_dollars = abs(legs[1]["strike"] - legs[0]["strike"]) * 100
+    width_dollars = abs(legs[1]["strike"] - legs[0]["strike"]) * float(legs[0].get("multiplier") or 100)
     if open_price < 0:
         # Debit profit = width − debit
         return width_dollars - abs(open_price)
@@ -159,19 +171,56 @@ def _bucket_hour(et_hour: int) -> str:
 
 # ── Trade builder ─────────────────────────────────────────────────────────
 
+def closes_by_trade(closes: list[dict]) -> dict[str, list[dict]]:
+    """trade_id → its close entries, oldest first. A position closed in parts has several."""
+    out: dict[str, list[dict]] = defaultdict(list)
+    for c in closes:
+        out[c.get("trade_id") or ""].append(c)
+    for parts in out.values():
+        parts.sort(key=_closed_at)
+    return out
+
+
+def _closed_at(c: dict) -> str:
+    return c.get("cluster_close_at") or c.get("close_at") or c.get("close_date") or ""
+
+
+def is_closed(parts: list[dict]) -> bool:
+    """Nothing of the position is left. Entries from before `trade_closed` was written count as closed."""
+    return all(c.get("trade_closed", True) for c in parts)
+
+
+def _joined(parts: list[dict]) -> dict:
+    """Several closes of one trade as one entry: the P/L adds up, the last close gives the date, lists
+    are joined, and of the single answers the latest one that was given counts."""
+    out = dict(parts[-1])
+    for c in reversed(parts[:-1]):
+        for k, v in c.items():
+            if isinstance(v, list) and isinstance(out.get(k), list) and k != "close_no":
+                out[k] = out[k] + [x for x in v if x not in out[k]]
+            elif out.get(k) in (None, "", [], {}):
+                out[k] = v
+    out["net_pnl"] = round(sum(float(c.get("net_pnl") or 0) for c in parts), 2)
+    out["gross_pnl"] = round(sum(float(c.get("gross_pnl") or 0) for c in parts), 2)
+    out["close_at"] = _closed_at(parts[-1])
+    out["close_date"] = parts[-1].get("close_date") or trading_day(out["close_at"])
+    return out
+
+
 def build_trades(open_entries: Optional[list[dict]] = None,
                   close_entries: Optional[list[dict]] = None) -> list[dict]:
     """Join open + close entries on trade_id; compute derived fields.
-    Open trades (no matching close) are dropped from realized stats."""
+    Trades still held, in full or in part, are dropped from realized stats."""
     opens = open_entries if open_entries is not None else load_open_entries()
     closes = close_entries if close_entries is not None else load_close_entries()
-    close_by_tid = {e["trade_id"]: e for e in closes}
+    closes_of = closes_by_trade(closes)
 
     out = []
     for o in opens:
-        c = close_by_tid.get(o.get("trade_id"))
-        if not c:
+        parts = closes_of.get(o.get("trade_id"))
+        if not parts or not is_closed(parts):
             continue  # skip still-open trades
+        c = _joined(parts)
         legs = o.get("legs") or []
         qty = float(o.get("quantity") or 1)
         open_price = float(o.get("open_price") or 0)
@@ -187,7 +236,7 @@ def build_trades(open_entries: Optional[list[dict]] = None,
 
         # Hold time
         open_dt = _parse_iso(o.get("open_at") or o.get("open_date") or "")
-        close_dt = _parse_iso(c.get("close_at") or c.get("close_date") or "")
+        close_dt = _parse_iso(c.get("close_at") or "")
         hold_days = None
         if open_dt and close_dt:
             hold_days = (close_dt - open_dt).total_seconds() / 86400
@@ -196,8 +245,9 @@ def build_trades(open_entries: Optional[list[dict]] = None,
         dte = None
         if legs and open_dt:
             exp_d = _exp_to_date(legs[0].get("exp", ""))
+            opened = _in_new_york(o.get("open_at") or o.get("open_date") or "")
             if exp_d:
-                dte = (exp_d - open_dt.date()).days
+                dte = (exp_d - opened.date()).days
 
         out.append({
             "trade_id": o["trade_id"],
@@ -212,6 +262,7 @@ def build_trades(open_entries: Optional[list[dict]] = None,
             "quantity": qty,
             "open_price": open_price,
             "net_pnl": net_pnl,
+            "gross_pnl": float(c.get("gross_pnl") if c.get("gross_pnl") is not None else net_pnl),
             "max_loss_total": max_loss_total,
             "max_profit_total": max_profit_total,
             "r_multiple": r_multiple,
@@ -223,13 +274,81 @@ def build_trades(open_entries: Optional[list[dict]] = None,
     return out
 
 
+def whole_trades(trades: list[dict], open_entries: Optional[list[dict]] = None, close_entries: Optional[list[dict]] = None) -> list[dict]:
+    """The same trades counted as the Overview counts them: all that is held in one ticker, from flat to flat, is one.
+
+    `trades` has one row per opening order. That is right for questions about a decision (its strategy, how sure you
+    were) and wrong for "how many trades, how many won": two orders held together made two trades here and one on the
+    page. While one order of a group is still held, in full or in part, the trade is not over and is left out."""
+    opens = open_entries if open_entries is not None else load_open_entries()
+    closes = close_entries if close_entries is not None else load_close_entries()
+    asked, over = {t["trade_id"]: t for t in trades}, {k for k, parts in closes_by_trade(closes).items() if is_closed(parts)}
+    # A roll is one order that closes and opens, and its fills arrive in any sequence. What it opens comes after all it closes.
+    closed_by: dict[Any, str] = {}
+    for c in closes:
+        for order in c.get("order_ids") or []:
+            closed_by[order] = max(closed_by.get(order, ""), _closed_at(c))
+    rows = []
+    for o in opens:
+        if o.get("trade_id") in over and o.get("trade_id") not in asked:
+            continue                       # closed, and filtered out
+        begin = _parse_iso(max(o.get("open_at") or "", closed_by.get(o.get("order_id"), "")))
+        if begin:
+            rows.append((o.get("ticker") or "?", begin, asked.get(o.get("trade_id"))))
+    out: list[dict] = []
+    group: list[dict] = []
+    ticker, until = None, None             # until: when the group was flat again, None while something is held
+    for name, begin, t in sorted(rows, key=lambda r: r[:2]) + [(None, None, None)]:
+        if name != ticker or (until and begin >= until):
+            if group and until:
+                out.append(_one_trade(group))
+            group, ticker, until = [], name, datetime.datetime.min
+        end = _parse_iso(t.get("close_at") or "") if t else None
+        until = max(until, end) if until and end else None
+        if t:
+            group.append(t)
+    return out
+
+
+def _one_trade(parts: list[dict]) -> dict:
+    """Orders that were held together as one trade: opened with the first, over with the last."""
+    if len(parts) == 1:
+        return parts[0]
+    last = max(parts, key=lambda t: t.get("close_at") or "")
+    risks = [t.get("max_loss_total") for t in parts]
+    risk = sum(risks) if all(risks) else None
+    net = round(sum(t["net_pnl"] for t in parts), 2)
+    return {**parts[0], "trade_ids": [t["trade_id"] for t in parts], "close_at": last.get("close_at"), "close_date": last.get("close_date"), "net_pnl": net,
+            "gross_pnl": round(sum(t["gross_pnl"] for t in parts), 2), "max_loss_total": risk,
+            "r_multiple": net / abs(risk) if risk else None}
+
+
 # ── KPI tiles ─────────────────────────────────────────────────────────────
 
+# One cent either way is even, and a trade that broke even is neither won nor lost: it counts as a trade,
+# but not in the win rate, the profit factor, the average loss or a streak. The page (dashboard.html, resultOf) counts
+# the same. Always after fees.
+_EVEN = 0.01
+
+
+def _won(pnl: float) -> bool:
+    return pnl > _EVEN
+
+
+def _lost(pnl: float) -> bool:
+    return pnl < -_EVEN
+
+
+def _win_rate(trades: list[dict]) -> float:
+    won, lost = (sum(1 for t in trades if f(t["net_pnl"])) for f in (_won, _lost))
+    return won / (won + lost) if won + lost else 0.0
+
+
 def kpi_hero(trades: list[dict]) -> dict:
-    """The 9 dashboard-top stats every paid journal exposes."""
+    """The key figures of whole trades (see whole_trades), all after fees, as on the Overview."""
     if not trades:
         return {
-            "total_trades": 0, "win_rate": 0.0, "profit_factor": 0.0,
+            "total_trades": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "profit_factor": 0.0,
             "expectancy_dollar": 0.0, "expectancy_r": 0.0,
             "avg_winner": 0.0, "avg_loser": 0.0, "max_dd_dollar": 0.0,
             "current_streak": {"type": "none", "len": 0},
@@ -237,18 +356,15 @@ def kpi_hero(trades: list[dict]) -> dict:
             "total_pnl": 0.0,
         }
     pnls = [t["net_pnl"] for t in trades]
-    wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p <= 0]
+    wins = [p for p in pnls if _won(p)]
+    losses = [p for p in pnls if _lost(p)]
     total = sum(pnls)
     n = len(pnls)
-    win_rate = len(wins) / n if n else 0
     avg_winner = sum(wins) / len(wins) if wins else 0
     avg_loser = sum(losses) / len(losses) if losses else 0
-    gross_w = sum(wins)
-    gross_l = abs(sum(losses))
-    profit_factor = gross_w / gross_l if gross_l > 0 else (
-        float("inf") if gross_w > 0 else 0
-    )
+    won, lost = sum(wins), abs(sum(losses))
+    profit_factor = won / lost if lost > 0 else (float("inf") if won > 0 else 0)
+    win_rate = _win_rate(trades)
     expectancy = total / n if n else 0
 
     # R-multiple expectancy (only over trades that have an R)
@@ -261,8 +377,11 @@ def kpi_hero(trades: list[dict]) -> dict:
         key=lambda t: (t.get("close_at") or t.get("close_date") or "")
     )
     running, peak, max_dd = 0.0, 0.0, 0.0
-    for t in sorted_t:
+    for i, t in enumerate(sorted_t):
         running += t["net_pnl"]
+        # all that expire on one Friday end at the same moment: one step, not a gain and then a fall
+        if i + 1 < n and t.get("close_at") and sorted_t[i + 1].get("close_at") == t["close_at"]:
+            continue
         if running > peak:
             peak = running
         dd = peak - running
@@ -273,10 +392,10 @@ def kpi_hero(trades: list[dict]) -> dict:
     cur_w, cur_l = 0, 0
     max_w, max_l = 0, 0
     for t in sorted_t:
-        if t["net_pnl"] > 0:
+        if _won(t["net_pnl"]):
             cur_w += 1; cur_l = 0
             if cur_w > max_w: max_w = cur_w
-        else:
+        elif _lost(t["net_pnl"]):
             cur_l += 1; cur_w = 0
             if cur_l > max_l: max_l = cur_l
     if cur_w > 0:
@@ -288,6 +407,8 @@ def kpi_hero(trades: list[dict]) -> dict:
 
     return {
         "total_trades": n,
+        "basis": "options only; everything held in one ticker from flat to flat is one trade; all figures after fees; a trade within one cent of zero is even and counts neither in the win rate nor in the profit factor",
+        "wins": len(wins), "losses": len(losses),
         "win_rate": round(win_rate, 4),
         "profit_factor": round(profit_factor, 3) if profit_factor != float("inf") else None,
         "expectancy_dollar": round(expectancy, 2),
@@ -369,15 +490,15 @@ def _aggregate(items: list[dict]) -> dict:
                 "expectancy": 0, "profit_factor": 0,
                 "best": 0, "worst": 0}
     pnls = [t["net_pnl"] for t in items]
-    wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p <= 0]
+    wins = [p for p in pnls if _won(p)]
+    losses = [p for p in pnls if _lost(p)]
     rs = [t["r_multiple"] for t in items if t.get("r_multiple") is not None]
     gross_w = sum(wins); gross_l = abs(sum(losses))
     pf = gross_w / gross_l if gross_l > 0 else (float("inf") if gross_w > 0 else 0)
     return {
         "n": len(items),
         "wins": len(wins),
-        "win_rate": round(len(wins) / len(items), 4) if items else 0,
+        "win_rate": round(_win_rate(items), 4),
         "net_pnl": round(sum(pnls), 2),
         "avg_pnl": round(sum(pnls) / len(pnls), 2) if pnls else 0,
         "avg_r": round(sum(rs) / len(rs), 3) if rs else 0,
@@ -450,7 +571,7 @@ def by_ticker(trades: list[dict]) -> list[dict]:
 
 def by_dow(trades: list[dict]) -> list[dict]:
     def key(t):
-        dt = _parse_iso(t.get("open_at") or "")
+        dt = _in_new_york(t.get("open_at") or "")
         if not dt:
             return None
         return _DOW_ORDER[dt.weekday()]
@@ -461,12 +582,8 @@ def by_dow(trades: list[dict]) -> list[dict]:
 
 def by_hour(trades: list[dict]) -> list[dict]:
     def key(t):
-        dt = _parse_iso(t.get("open_at") or "")
-        if not dt:
-            return None
-        # Treat naive datetimes as UTC; convert to ET (~UTC-4)
-        et_hour = (dt.hour - 4) % 24
-        return _bucket_hour(et_hour)
+        dt = _in_new_york(t.get("open_at") or "")
+        return _bucket_hour(dt.hour) if dt else None
     rows = _group_by(trades, key, "bucket")
     rows.sort(key=lambda r: _HOUR_ORDER.index(r["bucket"])
               if r["bucket"] in _HOUR_ORDER else 99)
@@ -561,12 +678,12 @@ def confidence_calibration(trades: list[dict]) -> list[dict]:
         if not items:
             continue
         n = len(items)
-        wins = sum(1 for t in items if t["net_pnl"] > 0)
+        wins = sum(1 for t in items if _won(t["net_pnl"]))
         out.append({
             "confidence": bin_name,
             "n": n,
             "wins": wins,
-            "win_rate": round(wins / n, 4),
+            "win_rate": round(_win_rate(items), 4),
             "avg_pnl": round(sum(t["net_pnl"] for t in items) / n, 2),
             "net_pnl": round(sum(t["net_pnl"] for t in items), 2),
         })
@@ -574,10 +691,10 @@ def confidence_calibration(trades: list[dict]) -> list[dict]:
     for bin_name, items in by_bin.items():
         if bin_name in _CONFIDENCE_ORDER:
             continue
-        n = len(items); wins = sum(1 for t in items if t["net_pnl"] > 0)
+        n = len(items); wins = sum(1 for t in items if _won(t["net_pnl"]))
         out.append({
             "confidence": bin_name, "n": n, "wins": wins,
-            "win_rate": round(wins / n, 4) if n else 0,
+            "win_rate": round(_win_rate(items), 4),
             "avg_pnl": round(sum(t["net_pnl"] for t in items) / n, 2) if n else 0,
             "net_pnl": round(sum(t["net_pnl"] for t in items), 2),
         })
@@ -611,7 +728,8 @@ def emotion_correlation(trades: list[dict]) -> list[dict]:
             # Emotion now stored as a list of selected chip names (new UI),
             # but legacy entries may still be {key: 0-10 rating} dicts. Handle both.
             emo = (t.get("open_entry") or {}).get("emotion")
-            if isinstance(emo, list):
+            picked = isinstance(emo, list)
+            if picked:
                 v = 1 if key in emo else None  # selected = "high", absent = unknown
             elif isinstance(emo, dict):
                 v = emo.get(key)
@@ -627,7 +745,7 @@ def emotion_correlation(trades: list[dict]) -> list[dict]:
             xs.append(v); ys.append(r)
             # Group P/L into low (≤3 or 0) and high (≥7 or 1) buckets so we
             # can show "trades when FOMO≥7 average …"
-            if key in ("slept_7h", "stable_today"):
+            if picked or key in ("slept_7h", "stable_today"):
                 if v == 0: pnl_low.append(t["net_pnl"])
                 elif v == 1: pnl_high.append(t["net_pnl"])
             else:
@@ -679,13 +797,13 @@ def mistake_aggregation(trades: list[dict]) -> list[dict]:
     out = []
     for m, items in by_mistake.items():
         net = sum(t["net_pnl"] for t in items)
-        wins = sum(1 for t in items if t["net_pnl"] > 0)
+        wins = sum(1 for t in items if _won(t["net_pnl"]))
         out.append({
             "mistake": m,
             "n": len(items),
             "net_pnl": round(net, 2),
             "avg_pnl": round(net / len(items), 2) if items else 0,
-            "win_rate": round(wins / len(items), 4) if items else 0,
+            "win_rate": round(_win_rate(items), 4),
         })
     return sorted(out, key=lambda r: r["net_pnl"])  # bleeders first
 
@@ -700,12 +818,12 @@ def followed_plan_pnl(trades: list[dict]) -> dict:
     def agg(items):
         if not items:
             return {"n": 0, "win_rate": 0, "net_pnl": 0, "avg_pnl": 0, "avg_r": 0}
-        wins = sum(1 for t in items if t["net_pnl"] > 0)
+        wins = sum(1 for t in items if _won(t["net_pnl"]))
         net = sum(t["net_pnl"] for t in items)
         rs = [t.get("r_multiple") for t in items if t.get("r_multiple") is not None]
         return {
             "n": len(items),
-            "win_rate": round(wins / len(items), 4),
+            "win_rate": round(_win_rate(items), 4),
             "net_pnl": round(net, 2),
             "avg_pnl": round(net / len(items), 2),
             "avg_r": round(sum(rs) / len(rs), 3) if rs else 0,
@@ -730,21 +848,20 @@ def consecutive_loss_state(trades: list[dict],
     )
     cur_loss = 0; max_loss = 0
     for t in sorted_t:
-        if t["net_pnl"] <= 0:
+        if _lost(t["net_pnl"]):
             cur_loss += 1
             if cur_loss > max_loss: max_loss = cur_loss
-        else:
+        elif _won(t["net_pnl"]):
             cur_loss = 0
 
     # Today's P/L (using close_date)
-    today = datetime.date.today().isoformat()
+    today = _today().isoformat()
     today_pnl = sum(t["net_pnl"] for t in trades
                     if (t.get("close_date") or "") == today)
     daily_breach = today_pnl <= -abs(daily_loss_limit_dollar)
 
     # Last-7-days rolling
-    today_dt = datetime.date.today()
-    week_ago = (today_dt - datetime.timedelta(days=7)).isoformat()
+    week_ago = (_today() - datetime.timedelta(days=6)).isoformat()
     week_pnl = sum(t["net_pnl"] for t in trades
                    if (t.get("close_date") or "") >= week_ago)
     return {
@@ -1046,7 +1163,7 @@ def monthly_progress(trades: list[dict],
     target_pnl = float(t.get("target_pnl", 1000))
     trade_cap = int(t.get("trade_cap", 30))
     wr_floor = float(t.get("win_rate_floor", 0.50))
-    today = datetime.date.today()
+    today = _today()
     first_of_month = today.replace(day=1).isoformat()
     next_month = (today.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
     days_in_month = (next_month - today.replace(day=1)).days
@@ -1057,8 +1174,7 @@ def monthly_progress(trades: list[dict],
     n = len(in_month)
     pnls = [t["net_pnl"] for t in in_month]
     pnl = sum(pnls)
-    wins = sum(1 for p in pnls if p > 0)
-    wr = wins / n if n else 0
+    wr = _win_rate(in_month)
     pace_pnl = pnl / max(1, days_elapsed) * days_in_month  # if pace held
     return {
         "month": first_of_month[:7],
@@ -1079,9 +1195,9 @@ def monthly_progress(trades: list[dict],
 
 def weekly_comparison(trades: list[dict]) -> dict:
     """Compare last 7 days vs prior 7 days."""
-    today = datetime.date.today()
-    last_7_start = today - datetime.timedelta(days=7)
-    prior_14_start = today - datetime.timedelta(days=14)
+    today = _today()
+    last_7_start = today - datetime.timedelta(days=6)
+    prior_14_start = today - datetime.timedelta(days=13)
     def in_range(t, start, end):
         d = t.get("close_date") or ""
         try:
@@ -1120,36 +1236,23 @@ def narratives(trades: list[dict], stats: dict) -> list[dict]:
     out: list[dict] = []
     if not trades:
         return out
-    n = len(trades)
-
-    q = stats.get("quadrant") or {}
-    cells = q.get("cells") or {}
-    kpi = stats.get("kpi") or {}
-    bad = cells.get("bad_dec_bad_res", {})
-    good = cells.get("good_dec_good_res", {})
-    bad_share = bad.get("share", 0)
-    wr = kpi.get("win_rate", 0)
-    pf = kpi.get("profit_factor")
-    pf_str = f"{pf:.2f}" if pf is not None else "∞"
-    out.append({
-        "key": "health", "title": "体检结论",
-        "tone": _tone_for_share(bad_share),
-        "headline": f"{n} 笔已平仓，胜率 {wr*100:.0f}%，期望值 {_money(kpi.get('expectancy_dollar',0))}/笔，"
-                    f"盈利因子 {pf_str}。",
-        "body": f"{bad.get('share',0)*100:.0f}%（{bad.get('n',0)} 笔）落在「坏决策→坏结果」累计 "
-                f"{_money(bad.get('net_pnl',0))}；只有 {good.get('share',0)*100:.0f}% 是「好决策好结果」。"
-                f"靠均盈 {_money(kpi.get('avg_winner',0))} / 均亏 {_money(kpi.get('avg_loser',0))} 的不对称撑着。",
-        "evidence": "象限来自你自评的 quadrant 字段。",
-        # the same card in English, for the interface in English
-        "title_en": "Checkup summary",
-        "headline_en": f"{n} closed trades, win rate {wr*100:.0f}%, expectancy "
-                       f"{_money(kpi.get('expectancy_dollar',0))} per trade, profit factor {pf_str}.",
-        "body_en": f"{bad.get('share',0)*100:.0f}% ({bad.get('n',0)} trades) landed in \"bad decision → bad result\", "
-                   f"{_money(bad.get('net_pnl',0))} in all; only {good.get('share',0)*100:.0f}% are \"good decision, good "
-                   f"result\". The gap between the average win {_money(kpi.get('avg_winner',0))} and the average loss "
-                   f"{_money(kpi.get('avg_loser',0))} is what carries you.",
-        "evidence_en": "The quadrants come from the quadrant field you fill in yourself.",
-    })
+    # How you rated your own decisions. Nothing rated, nothing to say: "0% were bad" was no finding. The win rate
+    # and the other key figures are at the top of the page and are not repeated here.
+    cells = (stats.get("quadrant") or {}).get("cells") or {}
+    count = {k: (cells.get(k) or {}).get("n", 0) for k in ("good_dec_good_res", "good_dec_bad_res", "bad_dec_good_res", "bad_dec_bad_res")}
+    rated = sum(count.values())
+    if rated:
+        bad_n, lost = count["bad_dec_bad_res"], _money(cells.get("bad_dec_bad_res", {}).get("net_pnl", 0))
+        out.append({
+            "key": "health", "title": "你给决策打的分", "title_en": "How you rated your decisions",
+            "tone": _tone_for_share(bad_n / rated),
+            "headline": f"你评过 {rated} 笔，" + (f"其中 {bad_n} 笔是坏决策坏结果，合计 {lost}。" if bad_n else "没有坏决策坏结果。"),
+            "headline_en": f"You rated {rated}; " + (f"{bad_n} {'was' if bad_n == 1 else 'were'} a bad decision with a bad result, {lost} in all." if bad_n else "none was a bad decision with a bad result."),
+            "body": f"好决策好结果 {count['good_dec_good_res']} 笔，好决策坏结果 {count['good_dec_bad_res']} 笔，坏决策好结果 {count['bad_dec_good_res']} 笔。",
+            "body_en": f"Good decision, good result: {count['good_dec_good_res']}. Good decision, bad result: {count['good_dec_bad_res']}. "
+                       f"Bad decision, good result: {count['bad_dec_good_res']}.",
+            "evidence": "好坏是你在决策记录里自己选的。", "evidence_en": "You chose good or bad yourself, in Decisions.",
+        })
 
     mistakes = [m for m in (stats.get("mistakes") or []) if m["net_pnl"] < 0][:5]
     if mistakes:
@@ -1231,37 +1334,39 @@ def compute_all(filters: Optional[dict] = None) -> dict:
     """One-shot — full dashboard payload in a single JSON. The
     `recommendations` block is computed last because it derives from the
     rest of the stats."""
-    trades = build_trades()
-    trades = apply_filters(trades, filters)
+    opens, closes = load_open_entries(), load_close_entries()
+    trades = apply_filters(build_trades(opens, closes), filters)     # one per opening order, for questions about decisions
+    whole = whole_trades(trades, opens, closes)                      # for how many, how much and when
     payload = {
-        "n_trades": len(trades),
+        "n_trades": len(whole),
+        "n_decisions": len(trades),
         "filter_applied": filters or {},
-        "kpi": kpi_hero(trades),
-        "equity_curve": equity_curve(trades),
+        "kpi": kpi_hero(whole),
+        "equity_curve": equity_curve(whole),
         "r_distribution": r_distribution(trades),
         "by_holdtime": by_holdtime(trades),
         "by_dte_at_open": by_dte_at_open(trades),
         "by_strategy": by_strategy(trades),
         "by_direction": by_direction(trades),
-        "by_ticker": by_ticker(trades),
+        "by_ticker": by_ticker(whole),
         "by_dow": by_dow(trades),
         "by_hour": by_hour(trades),
-        "calendar": calendar_heatmap(trades),
+        "calendar": calendar_heatmap(whole),
         # Tier 2 — behavioral / decision-quality (uses user-filled fields)
         "quadrant": quadrant_breakdown(trades),
         "confidence_calibration": confidence_calibration(trades),
         "emotion_correlation": emotion_correlation(trades),
         "mistakes": mistake_aggregation(trades),
         "followed_plan": followed_plan_pnl(trades),
-        "guardrails": consecutive_loss_state(trades),
+        "guardrails": consecutive_loss_state(whole),
         # Tier 3 — edge mining + earnings sub-dashboard
         "edge_finder": edge_finder(trades),
         "max_loss_frequency": max_loss_frequency(trades),
         "earnings": earnings_subdashboard(trades),
         # Tier 4 — narrative layer
         "lessons": lessons_aggregation(trades),
-        "weekly": weekly_comparison(trades),
-        "monthly_progress": monthly_progress(trades, (filters or {}).get("targets")),
+        "weekly": weekly_comparison(whole),
+        "monthly_progress": monthly_progress(whole, (filters or {}).get("targets")),
     }
     # Recommendations + narratives look at the rest of the payload, so compute last
     payload["recommendations"] = recommendations(trades, payload)

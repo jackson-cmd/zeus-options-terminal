@@ -30,8 +30,8 @@ NODE = shutil.which("node")
 # every page script that is served with zeus_lang.js in its <head>
 PAGE_SOURCES = [
     "options_analyzer/optionstrat_analyzer.py", "options_analyzer/optionstrat_server.py",
-    "heatmap/heatmap.py", "options_analyzer/journal_review_page.py", "ta_screener/page.py",
-    "trade_journal/dashboard.html",
+    "heatmap/heatmap.py", "options_analyzer/journal_review_page.py", "options_analyzer/paper_page/page.js",
+    "ta_screener/page.py", "trade_journal/dashboard.html", "sec_filings/sec_filings.py", "benzinga_market_events/market_events.py",
 ]
 # where the interface text comes from: page templates, server-built text, research data
 TEXT_SOURCES = [p for p in ROOT.rglob("*") if p.suffix in (".py", ".js", ".json", ".html")
@@ -68,14 +68,14 @@ WHOLE_SENTENCES = [
     ("options_analyzer/checkup/risk_radar_reference.json", "④ 暴跌隔夜砸(≤-5% 日均开盘 gap -5.5%)— 止损无效,只有事前现金能防"),
     ("options_analyzer/optionstrat_analyzer.py", "今日无明显风险话题在烧 · 新闻面平静"),
     ("options_analyzer/optionstrat_analyzer.py", "雷达 = 高危窗口提示(lift 1.2–3.3)，非预测哪天跌 · 来自 research/drop_events 实证"),
-    ("options_analyzer/optionstrat_analyzer.py", "🟢 好成交 · 🟡 偏(宽/OI薄/低量) · 🔴 差(单边/极宽,mid难成交) · ★ 该行最佳成交周 · 点格子看真实 bid/ask 区间"),
-    ("options_analyzer/optionstrat_analyzer.py", "→ 提前到软档就强制。100% 死等每段都最差,借方价差不止损。仅交易日。"),
+    ("options_analyzer/optionstrat_analyzer.py", "本来想付钱买价差，结果开成了收钱的价差，方向就反了。新开的两腿价差如果是收钱的，会马上推送，让你检查一遍。"),
+    ("options_analyzer/optionstrat_analyzer.py", "超过这条线 10 个点就是强制止盈。VIX 到 22 也按震荡算。剩余不到 20 天时，到线就是强制止盈。这里没有止损提醒，因为借方价差的亏损本来就有上限。"),
     ("options_analyzer/optionstrat_server.py", "IV 百分位 = 坏消息已经被定价了多少"),
-    ("options_analyzer/optionstrat_server.py", "只看清单内 ticker 的新闻(= heatmap 手维护 ~160 票 universe, 默认开; 今天/日历/历史 同一 toggle)"),
+    ("options_analyzer/optionstrat_server.py", "只看清单里股票的新闻（清单 = 热力图里的那些股票），大的宏观新闻照样留着。今天和日历共用这个开关"),
     ("options_analyzer/journal_review_page.py", "数据: journal_review/ · 只读本地日记/缓存,不发起新的实时行情请求"),
     ("heatmap/heatmap.py", "高波动 · 跟盘紧 (高β放大器 ⚠)"),
     ("ta_screener/scanner.py", "还没扫描过 — 点「跑扫描」"),
-    ("ta_screener/page.py", "▶ 跑第一次扫描(约 2-4 分钟)"),
+    ("ta_screener/page.py", "MACD 线在信号线上方 15 分。"),
 ]
 
 
@@ -189,16 +189,16 @@ def test_english_templates_are_english():
 
 
 def test_reported_sentences_have_english_templates():
-    # Events → 📡 Risk Radar
-    assert "zt(`⚠️ 最挤一周 ${f.busiest_week_count} 个事件扎堆`, `⚠️ ${f.busiest_week_count} events crowd into one week`)" in ANALYZER
+    # Events → Risk Radar
+    assert "zt(`最挤一周 ${f.busiest_week_count} 个事件扎堆`, `${f.busiest_week_count} events crowd into one week`)" in ANALYZER
     assert "zt('近期≥2%跌', 'recent ≥2% drops')" in ANALYZER
-    assert "Crashes <b style=\"color:#e6edf3\">gap down overnight</b>" in ANALYZER
+    assert "Crashes <b>gap down overnight</b>" in ANALYZER
     # Digest status line
-    assert "' · Benzinga not connected (paste a cookie in Settings ⚙)'" in SERVER
+    assert "zt('未连接 Benzinga', 'Benzinga not connected')" in SERVER
     assert "zt('一般', 'other')" in ANALYZER
     # Exit advice and the risk view
     assert "label_en:'Hold'" in ANALYZER and "of max profit; ${rgEn}: hold to ${zone}, then exit" in ANALYZER
-    assert "'Beta-weighted, your whole book is <b style=" in ANALYZER
+    assert "`The account acts like ${long ? 'owning' : 'being short'}" in ANALYZER
 
 
 def test_page_scripts_get_the_language_before_they_run():
@@ -206,7 +206,7 @@ def test_page_scripts_get_the_language_before_they_run():
     assert "window.zt = function (zh, en)" in lang and "window.ztt = function (zh, en)" in lang
     assert "localStorage.getItem('zeusLang')" in lang and "localStorage.getItem('zeusLang')" in ZEUS_JS
     head = SERVER.split('pwa_head = """', 1)[1].split('"""', 1)[0]
-    assert head.index('<script src="/static/zeus_lang.js"></script>') < head.index("dl_time_fmt.js")
+    assert head.index('<script src="/static/zeus_lang.js"></script>') < head.index("market_chart.js")
     assert '_ZEUS_HEAD = \'<head><script src="/static/zeus_lang.js"></script>\'' in SERVER
     assert SERVER.count('.replace("<head>", _ZEUS_HEAD, 1)') == 2
     assert "privacy_inject + '<script src=\"/static/zeus_lang.js\"></script></head>'" in SERVER
@@ -275,7 +275,7 @@ def test_trade_journal_cards_come_in_english_too(monkeypatch):
 
     stats = {
         "quadrant": {"cells": {"bad_dec_bad_res": {"share": 0.2, "n": 2, "net_pnl": -300},
-                               "good_dec_good_res": {"share": 0.5}}},
+                               "good_dec_good_res": {"share": 0.5, "n": 5}}},
         "kpi": {"win_rate": 0.76, "profit_factor": 2.75, "expectancy_dollar": 104, "avg_winner": 217, "avg_loser": -244},
         "mistakes": [{"mistake": "FOMO", "n": 3, "net_pnl": -500, "avg_pnl": -166}],
         "edge_finder": {"top_edges": [{"label": "direction=BULL", "n": 9, "win_rate": 0.89, "net_pnl": 2196, "expectancy": 244}],
@@ -300,7 +300,7 @@ def test_trade_journal_cards_come_in_english_too(monkeypatch):
             if c.get(field):
                 assert c.get(field + "_en") and not CJK.search(c[field + "_en"]), (c["key"], field)
     health = cards[0]
-    assert health["headline_en"] == "41 closed trades, win rate 76%, expectancy $104 per trade, profit factor 2.75."
+    assert health["headline_en"] == "You rated 7; 2 were a bad decision with a bad result, -$300 in all."
     assert cards[2]["headline_en"] == "Your strongest edge is direction=BULL: it makes $244 per trade on average."
 
 
@@ -358,8 +358,8 @@ def test_lookup_finds_whole_sentences_on_the_real_dictionary():
         "📭 还没扫描过 — 点「跑扫描」": '📭 No scan yet. Click "Run scan"',
         "数据: journal_review/ · 只读本地日记/缓存,不发起新的实时行情请求":
             "Data: journal_review/ · reads only your local journal and cache; makes no new market-data requests",
-        "偏斜 = 25Δ put IV 减 25Δ call IV, 正值越大说明下跌保护被抢得越凶。\n      本页只陈述\"贵不贵/偏不偏\", 不给方向标签 —— 高 put 量可能是看空, 也可能是持股买保险或卖 put 收钱, 成交量本身分不出来。":
-            EN["偏斜 = 25Δ put IV 减 25Δ call IV, 正值越大说明下跌保护被抢得越凶。 本页只陈述\"贵不贵/偏不偏\", 不给方向标签 —— 高 put 量可能是看空, 也可能是持股买保险或卖 put 收钱, 成交量本身分不出来。"],
+        "K线图墙:每只票一张自绘 candle + S/R + EMA +\n      评分(炒 TA / 抄底用)。配合「大盘≥100B」最好看。":
+            EN["K线图墙:每只票一张自绘 candle + S/R + EMA + 评分(炒 TA / 抄底用)。配合「大盘≥100B」最好看。"],
         "⚠️ 你的持仓 · 个股财报:只影响这一仓(对大盘/板块无溢出)":
             "⚠️ " + EN["你的持仓"] + " · Single-stock earnings: affects only this position (no spillover to the index or sector)",
     }

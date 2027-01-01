@@ -20,10 +20,10 @@ ANALYZER = (ROOT / "options_analyzer" / "optionstrat_analyzer.py").read_text(enc
 # the page sources the cards point into
 PAGES = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in (
     "options_analyzer/optionstrat_server.py", "options_analyzer/optionstrat_analyzer.py",
-    "options_analyzer/paper_trade.py", "options_analyzer/pretrade_checkup_page.py",
+    "options_analyzer/paper_page/page.js", "options_analyzer/pretrade_checkup_page.py",
     "options_analyzer/journal_review_page.py", "heatmap/heatmap.py", "ta_screener/page.py",
     "trade_journal/dashboard.html", "options_analyzer/static/zeus.js", "options_analyzer/static/zeus_help.js",
-    "options_analyzer/static/ta_filters.js"))
+    "options_analyzer/static/ta_filters.js", "zeus_backtest_routes.py"))
 CJK = re.compile(r"[㐀-鿿]")
 
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -230,4 +230,4 @@ def test_positions_header_and_summary_are_not_rewritten_when_unchanged():
     assert "if (th._head !== head) { th._head = head; th.innerHTML = head; }" in ANALYZER
     summary = ANALYZER.split("function updateDashSummary() {", 1)[1].split("\n}\n", 1)[0]
     assert summary.count("innerHTML") == 1
-    assert "if (el._html !== html) { el._html = html; el.innerHTML = html; }" in summary
+    assert "if (n._html !== html) { n._html = html; n.innerHTML = html; }" in summary   # the figures; labels are never rewritten

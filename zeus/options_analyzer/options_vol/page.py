@@ -30,8 +30,8 @@ _PAGE_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Options 量稳定性</title>
 <style>
-:root { --bg:#0d1117; --bg2:#161b22; --bg3:#21262d; --text:#e6edf3; --text2:#8b949e;
-        --border:#30363d; --red:#f85149; --green:#3fb950; --blue:#58a6ff;
+:root { --bg:#080a1e; --bg2:#0f1230; --bg3:#1b1f40; --text:#f2f4fa; --text2:#a6acc4;
+        --border:#343a63; --red:#f85149; --green:#3fb950; --blue:#4db5f5;
         --gold:#e3b341; --silver:#a8b3c2; --orange:#d8943a; }
 * { box-sizing:border-box; }
 html { overscroll-behavior-x:none; }
@@ -49,7 +49,7 @@ button { background:var(--bg3); color:var(--text); border:1px solid var(--border
 button:hover { border-color:var(--blue); }
 button.primary { background:#238636; border-color:#238636; color:#fff; font-weight:600; }
 button.chip { padding:3px 10px; border-radius:12px; font-size:11px; color:var(--text2); }
-button.chip.on { background:#1f6feb; border-color:#1f6feb; color:#fff; }
+button.chip.on { background:#1478be; border-color:#1478be; color:#fff; }
 /* 状态条 */
 #statusBar { display:flex; gap:10px; align-items:center; flex-wrap:wrap;
              background:var(--bg2); border:1px solid var(--border); border-radius:8px;
@@ -79,14 +79,14 @@ th { text-align:right; font-size:11px; color:var(--text2); padding:6px 8px;
 th:first-child, td:first-child { text-align:left; }
 th:hover { color:var(--blue); }
 th .arr { font-size:9px; margin-left:2px; }
-td { padding:6px 8px; border-bottom:1px solid #1c2128; white-space:nowrap;
+td { padding:6px 8px; border-bottom:1px solid #181c40; white-space:nowrap;
      vertical-align:middle; font-variant-numeric:tabular-nums; text-align:right; }
 tr.row { cursor:pointer; }
-tr.row:hover { background:#161b2280; }
-tr.row.sel { background:#1f6feb22; }
+tr.row:hover { background:#0f123080; }
+tr.row.sel { background:#1478be22; }
 tr.row.sel td { border-bottom-color:transparent; }
 /* 展开行:整宽单元格,无 hover 高亮、不可点收起(点行头那一行才收) */
-tr.expand > td { padding:0 8px; background:#0d1117; border-bottom:1px solid var(--border); }
+tr.expand > td { padding:0 8px; background:#080a1e; border-bottom:1px solid var(--border); }
 .sym { font-weight:700; color:var(--blue); }
 .badge { display:inline-block; padding:1px 7px; border-radius:9px; font-size:10px; font-weight:700; }
 .b-gold { background:rgba(227,179,65,.16); color:var(--gold); border:1px solid rgba(227,179,65,.45); }
@@ -171,13 +171,13 @@ function el(tag, attrs){
 }
 function drawLine(svg, points, opts){
   opts = opts || {};
-  var color = opts.color || "#58a6ff";
+  var color = opts.color || "#4db5f5";
   var yfmt = opts.yfmt || function(v){ return humanInt(v); };
   while (svg.firstChild) svg.removeChild(svg.firstChild);
   var W = 400, H = 130, padL = 4, padR = 40, padT = 10, padB = 16;
   var vals = points.filter(function(v){ return v !== null && v !== undefined && !isNaN(v); });
   if (!vals.length){
-    svg.appendChild(el("text", {x:W/2, y:H/2, fill:"#8b949e", "font-size":"11",
+    svg.appendChild(el("text", {x:W/2, y:H/2, fill:"#a6acc4", "font-size":"11",
       "text-anchor":"middle"})).textContent = "无数据";
     return;
   }
@@ -190,7 +190,7 @@ function drawLine(svg, points, opts){
 
   // 横向基线(底)
   svg.appendChild(el("line", {x1:padL, y1:padT+plotH, x2:padL+plotW, y2:padT+plotH,
-    stroke:"#21262d", "stroke-width":"1"}));
+    stroke:"#1b1f40", "stroke-width":"1"}));
 
   // 折线(遇 null 断开 → 多段 polyline)
   var seg = [], lastPt = null, lastVal = null;
@@ -223,10 +223,10 @@ function drawLine(svg, points, opts){
     svg.appendChild(lt);
   }
   // y 轴 max(左上)/ min(左下)标签
-  var tmax = el("text", {x:padL, y:padT+3, fill:"#8b949e", "font-size":"9", "text-anchor":"start"});
+  var tmax = el("text", {x:padL, y:padT+3, fill:"#a6acc4", "font-size":"9", "text-anchor":"start"});
   tmax.textContent = yfmt(mx);
   svg.appendChild(tmax);
-  var tmin = el("text", {x:padL, y:padT+plotH, fill:"#8b949e", "font-size":"9", "text-anchor":"start"});
+  var tmin = el("text", {x:padL, y:padT+plotH, fill:"#a6acc4", "font-size":"9", "text-anchor":"start"});
   tmin.textContent = yfmt(mn);
   svg.appendChild(tmin);
 }
@@ -350,7 +350,7 @@ function renderExpandCharts(){
   var vol = pts.map(function(p){ return p.vol; });
   var oi  = pts.map(function(p){ return p.oi; });
   var iv  = pts.map(function(p){ return (p.iv==null?null:p.iv); });
-  drawLine(svgVol, vol, {color:"#58a6ff", yfmt:humanInt});
+  drawLine(svgVol, vol, {color:"#4db5f5", yfmt:humanInt});
   drawLine(svgOi,  oi,  {color:"#3fb950", yfmt:humanInt});
   drawLine(svgIv,  iv,  {color:"#e3b341", yfmt:function(v){return fmtIv(v);}});
   function lastOf(arr, fmt){ for (var i=arr.length-1;i>=0;i--){

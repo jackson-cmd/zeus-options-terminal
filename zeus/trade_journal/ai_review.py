@@ -6,6 +6,8 @@ from __future__ import annotations
 import json, os, shutil, subprocess, tempfile, datetime, hashlib
 from pathlib import Path
 
+import journal_stats
+
 DATA = Path(__file__).resolve().parent / "data"
 CACHE_F = DATA / "ai_review_cache.json"
 CLAUDE = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "/usr/local/bin/claude"
@@ -29,21 +31,33 @@ def _load(name):
     p = DATA / name
     out = []
     if p.exists():
-        for ln in p.read_text().splitlines():
+        for ln in p.read_text(encoding="utf-8", errors="replace").split("\n"):
             ln = ln.strip()
             if not ln:
                 continue
             try:
-                out.append(json.loads(ln))
-            except Exception:
-                pass
+                row = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                out.append(row)
     return out
+
+
+def _whole(opens, closes):
+    """The trades among the last CAP closes, counted as on the Overview: all of one ticker from flat to flat is one
+    trade, and a position that is still held in part is none yet."""
+    trades = journal_stats.whole_trades(journal_stats.build_trades(opens, closes), opens, closes)
+    since = journal_stats._closed_at(closes[-CAP]) if len(closes) > CAP else ""
+    return [t for t in trades if (t.get("close_at") or "") >= since]
 
 
 def _build_user(opens, closes):
     o_by_id = {o.get("id"): o for o in opens}
-    rows = []
-    for c in closes:
+    whole = _whole(opens, closes)
+    over = {i for t in whole for i in t.get("trade_ids") or [t["trade_id"]]}
+    rows, held = [], []
+    for c in closes[-CAP:]:
         o = o_by_id.get(c.get("open_entry_id"), {})
         rows.append({
             "tk": c.get("ticker"), "strat": c.get("strategy"), "dir": c.get("direction"),
@@ -55,12 +69,15 @@ def _build_user(opens, closes):
             "pscore": c.get("process_score"), "quad": c.get("quadrant"),
             "mistakes": c.get("mistakes_made"), "lesson": (c.get("lesson_learned") or "")[:120],
         })
-    rows = rows[-CAP:]
-    n = len(rows)
-    wins = sum(1 for r in rows if (r["pnl"] or 0) > 0)
-    tot = sum(r["pnl"] or 0 for r in rows)
-    head = (f"共 {n} 笔已平仓, 盈利 {wins} 笔(胜率 {round(100*wins/n) if n else 0}%), "
-            f"合计净盈亏 ${round(tot)}.\n\n逐笔(紧凑 JSON, 每行一笔):\n")
+        if c.get("trade_id") not in over:
+            rows[-1]["held"] = True
+            held.append(float(c.get("net_pnl") or 0))
+    k = journal_stats.kpi_hero(whole)
+    n, wins, lost = k["total_trades"], k["wins"], k["losses"]
+    head = (f"共 {n} 笔已平仓, 盈利 {wins} 笔, 亏损 {lost} 笔, 打平 {n - wins - lost} 笔(胜率 {round(100 * k['win_rate'])}%, 打平不算), "
+            f"合计净盈亏 ${round(k['total_pnl'])}. 所有盈亏都已扣手续费. 同一代码从开仓到全部平掉算一笔.\n"
+            + (f"另有 {len(held)} 次平仓属于还没平完的交易(held=true), 已平部分合计 ${round(sum(held))}, 不计入上面的数.\n" if held else "")
+            + "\n逐次平仓(紧凑 JSON, 每行一次; 一笔交易分几次平就有几行):\n")
     return head + "\n".join(json.dumps(r, ensure_ascii=False) for r in rows), n
 
 
@@ -98,7 +115,9 @@ def _invoke(user_text):
 
 
 def _closes():
-    return [c for c in _load("entries_close.jsonl") if c.get("net_pnl") is not None]
+    # oldest first: the prompt takes the last CAP of them
+    return sorted((c for c in _load("entries_close.jsonl") if c.get("net_pnl") is not None),
+                  key=lambda c: c.get("cluster_close_at") or c.get("close_date") or "")
 
 
 def _fingerprint(closes):
@@ -119,7 +138,7 @@ def load_cached():
         return None
     closes = _closes()
     d["stale"] = (d.get("fp") != _fingerprint(closes))
-    d["n_now"] = len(closes)
+    d["n_now"] = len(_whole(_load("entries_open.jsonl"), closes))
     return d
 
 

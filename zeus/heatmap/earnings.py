@@ -22,6 +22,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import zeus_shutdown
 
@@ -56,6 +57,14 @@ def normalize_time(raw) -> str:
     if s.startswith("A"):        # AMC 之类
         return "pm"
     return ""
+
+
+def _today() -> _dt.date:
+    """Today in New York: report dates are US dates, and this computer may be a day ahead or behind."""
+    try:
+        return _dt.datetime.now(ZoneInfo("America/New_York")).date()
+    except Exception:
+        return _dt.date.today()
 
 
 def days_until(date_str: str, today: str) -> int | None:
@@ -198,7 +207,9 @@ def parse_calendar_cache(payload) -> dict:
         d = str((e or {}).get("date") or "")[:10]
         if not t or not d:
             continue
-        out[t] = {"date": d, "time": normalize_time(e.get("session")), "src": "nasdaq"}
+        if e.get("kept") and e.get("other_date"):      # Nasdaq 这次没回应, 留着的旧日期又和 Yahoo 对不上: 不当权威源
+            continue
+        out[t] = {"date": d, "time": normalize_time(e.get("session")), "src": str(e.get("source") or "nasdaq").lower()}
     return out
 
 
@@ -246,7 +257,9 @@ def pick_future_ts(stamps, today: str):
     best = None
     for ts in stamps:
         try:
-            dt = _dt.datetime.fromtimestamp(int(ts))
+            # 纽约时间: 用本机时区的话, 收盘后 16:00 在芝加哥读成 15:00(判不出盘后),
+            # 在上海读成第二天 05:00(日期错一天, 还变成盘前)。
+            dt = _dt.datetime.fromtimestamp(int(ts), ZoneInfo("America/New_York"))
         except Exception:
             continue
         iso = dt.date().isoformat()
@@ -264,7 +277,7 @@ def _fetch_yfinance(tickers: list, log=print) -> dict:
         import yfinance as yf
     except Exception:
         return out
-    today = _dt.date.today().isoformat()
+    today = _today().isoformat()
     for t in tickers:
         if zeus_shutdown.stopping():
             break
@@ -290,7 +303,7 @@ def _fetch_finviz(tickers: list, log=print) -> dict:
         import finviz
     except Exception:
         return out
-    today = _dt.date.today()
+    today = _today()
     for t in tickers:
         if zeus_shutdown.stopping():
             break
@@ -313,7 +326,7 @@ def _fetch_finviz(tickers: list, log=print) -> dict:
 
 def refresh(tickers, etfs=None, force: bool = False, log=print) -> dict:
     """按需刷新并落盘, 返回全量 records。ETF 直接跳过(没有财报)。"""
-    today = _dt.date.today().isoformat()
+    today = _today().isoformat()
     recs = load()
     skip = set(etfs or ()) | NO_EARNINGS
     cands = [t for t in (tickers or ()) if t not in skip]
@@ -331,7 +344,9 @@ def refresh(tickers, etfs=None, force: bool = False, log=print) -> dict:
     _last_seen = {}      # {ticker: 源给出的最近一次「已过去」的财报日}
     chain = (
         ("tastytrade", lambda ts: _fetch_tastytrade(ts, log)),
-        ("nasdaq", lambda ts: {t: dict(cal[t]) for t in ts if t in cal}),
+        # 只认真的来自 Nasdaq 的行: Nasdaq 拒绝时日历用的就是本库的日期, 再抄回来等于自己证明自己,
+        # 公司改期后永远停在旧日期
+        ("nasdaq", lambda ts: {t: dict(cal[t]) for t in ts if t in cal and cal[t]["src"] == "nasdaq"}),
         ("yfinance", lambda ts: _fetch_yfinance(ts, log)),
         ("finviz", lambda ts: _fetch_finviz(ts, log)),
     )
@@ -387,7 +402,7 @@ def refresh(tickers, etfs=None, force: bool = False, log=print) -> dict:
 
 def get_map(tickers=None, today: str = None) -> dict:
     """{ticker: {date, time, days}} —— 只读, 给 _build_response 用。"""
-    today = today or _dt.date.today().isoformat()
+    today = today or _today().isoformat()
     recs = load()
     keys = tickers if tickers is not None else recs.keys()
     out = {}

@@ -265,6 +265,29 @@ def _origin_ok(headers: dict) -> bool:
     return oh in LOCAL_HOSTS or oh in {_host_only(headers.get(h, "")) for h in ("host", "x-forwarded-host")} - {""}
 
 
+# A browser extension the user installed (the bilingual news one pushes to /api/bilingual/sync). A web
+# page cannot send an Origin of this kind.
+_EXTENSION = ("chrome-extension", "moz-extension", "safari-web-extension")
+
+
+def _write_ok(method: str, headers: dict) -> bool:
+    """A page of another site may not change anything. CORS does not stop it: the browser sends a plain
+    POST at once and only hides the answer, so the page could switch alerts off or start paid AI work."""
+    if method in ("GET", "HEAD", "OPTIONS") or _origin_ok(headers):
+        return True
+    return urlparse(headers["origin"]).scheme in _EXTENSION
+
+
+def _read_ok(path: str, headers: dict) -> bool:
+    """Nor may it start work through a GET: <img src=".../api/stock_selector?refresh=true"> runs paid AI,
+    and such a request carries no Origin. The browser says where it came from in Sec-Fetch-Site; the
+    pages of ZEUS send "same-origin", the address bar "none" and programs nothing. Only /api/ is closed:
+    a link to a page of ZEUS still works from anywhere."""
+    if not path.startswith("/api/") or headers.get("sec-fetch-site") not in ("cross-site", "same-site"):
+        return True
+    return "origin" in headers and _write_ok("POST", headers)
+
+
 def _under(path: str, prefixes) -> bool:
     return any(path == p or path.startswith(p + "/") for p in prefixes)
 
@@ -289,9 +312,9 @@ def _wants_page(method: str, headers: dict) -> bool:
 
 # --------------------------------------------------------------------------- the gate
 _ONLY_HERE = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-              "<title>ZEUS</title><body style='background:#0d1117;color:#e6edf3;font:15px/1.6 -apple-system,"
+              "<title>ZEUS</title><body style='background:#080a1e;color:#f2f4fa;font:15px/1.6 -apple-system,"
               "BlinkMacSystemFont,sans-serif;padding:24px'><h3>🔒 设置只能在运行 ZEUS 的电脑上打开</h3>"
-              "<p>Settings open only on the computer that runs ZEUS.</p><p><a style='color:#58a6ff' href='/'>"
+              "<p>Settings open only on the computer that runs ZEUS.</p><p><a style='color:#4db5f5' href='/'>"
               "← 返回终端 · Back to the terminal</a></p>")
 
 
@@ -299,6 +322,17 @@ async def _refuse_ws(receive, send) -> None:
     msg = await receive()
     if msg.get("type") == "websocket.connect":
         await send({"type": "websocket.close", "code": 1008})
+
+
+def _no_framing(send):
+    """Another site must not show ZEUS inside its own page and steer the clicks. ZEUS frames its own pages."""
+    async def wrapped(message):
+        if message.get("type") == "http.response.start":
+            have = list(message.get("headers") or [])
+            if not any(k.lower() == b"x-frame-options" for k, _ in have):
+                message = {**message, "headers": have + [(b"x-frame-options", b"SAMEORIGIN")]}
+        await send(message)
+    return wrapped
 
 
 class AccessMiddleware:
@@ -311,11 +345,16 @@ class AccessMiddleware:
         kind = scope.get("type")
         if kind not in ("http", "websocket"):
             return await self.app(scope, receive, send)
+        if kind == "http":
+            send = _no_framing(send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
         client = (scope.get("client") or ("",))[0] or ""
         path = scope.get("path") or "/"
         if kind == "websocket" and not _origin_ok(headers):
             return await _refuse_ws(receive, send)
+        if kind == "http" and not (_write_ok(scope.get("method", "GET"), headers) and _read_ok(path, headers)):
+            return await JSONResponse({"error": "a page of another site cannot use ZEUS"},
+                                      status_code=403)(scope, receive, send)
         if is_local(client, headers):
             return await self.app(scope, receive, send)
         if not enabled():
@@ -622,7 +661,7 @@ def _require_local(request: Request, write: bool = False) -> None:
 def _port(request: Request) -> int:
     """The port this browser uses, which is also what `tailscale serve` must forward to
     (in Docker: the port published with -p, not the one inside the container)."""
-    return request.url.port or int(os.environ.get("PORT") or hc.get("port") or 8765)
+    return request.url.port or int(os.environ.get("PORT") or hc.listen_port())
 
 
 @router.get("/api/remote/status")

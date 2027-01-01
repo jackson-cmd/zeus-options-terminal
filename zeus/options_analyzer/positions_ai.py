@@ -122,49 +122,47 @@ def _invoke_one(ticker: str, user_text: str) -> dict:
         return {"ticker": ticker, "error": "解析失败", "raw": p.stdout[:500]}
 
 
-def _build_prompt(strat: dict, narr: dict | None) -> str:
+def _leaning(an: dict, legs: list) -> str:
+    """Which way the position leans, from its delta. The name does not say: a Bear Call Spread has "call" in it
+    and a Short Put is a bet on a rise."""
+    delta = an["greeks"]["delta"]
+    size = sum(abs(l.get("qty") or 0) * (l.get("mult") or 100) for l in legs)
+    if delta is None or not size:
+        return "未知"
+    return "中性" if abs(delta) < 0.05 * size else "看多" if delta > 0 else "看空"
+
+
+def _position_lines(strat: dict) -> list:
+    """What the page shows about one position, so that the AI and the page speak of the same numbers."""
+    import zeus_payoff as pf
+    legs = strat.get("legs") or []
+    an = pf.analyze(strat)
+    pnl, top = an["unrealized_pnl"], an["max_profit"]
+    out = [f"策略: {strat.get('name', '')}",
+           "合约: " + " / ".join(f"{'买' if (l.get('qty') or 0) > 0 else '卖'}{abs(l.get('qty') or 0)} {l.get('type', '?')}{l.get('strike', 0):g}" for l in legs),
+           f"到期: {strat.get('expiration', '')} (剩 {strat.get('dte')} 天)",
+           f"方向: {_leaning(an, legs)}",
+           "当前盈亏: 没有报价, 未知" if pnl is None else f"当前盈亏: ${pnl:.0f} ({an['unrealized_pct']:+.1f}%)"]
+    if pnl is not None and pnl > 0 and 0 < top < pf.UNLIMITED:
+        out.append(f"已赚到最大盈利的 {pnl / top * 100:.0f}%")
+    return out
+
+
+def _build_prompt(strats: list, narr: dict | None) -> str:
+    """One question per ticker, about all of its positions."""
+    strat = strats[0]
     tk = strat["underlying"]
-    legs = strat.get("legs", [])
-    direction = strat.get("name", "")
-    dte = strat.get("dte")
-    exp = strat.get("expiration", "")
-
-    net_price = 0
-    for lg in legs:
-        net_price += (lg.get("entry") or 0) * (lg.get("qty") or 0) * (lg.get("mult") or 100)
-
-    current_val = 0
-    for lg in legs:
-        current_val += (lg.get("mid") or lg.get("mark") or lg.get("current") or 0) * (lg.get("qty") or 0) * (lg.get("mult") or 100)
-
-    pnl = current_val - net_price if net_price != 0 else 0
-    pnl_pct = (pnl / abs(net_price) * 100) if net_price != 0 else 0
-
-    strikes = [f"{lg.get('type','?')}{lg.get('strike',0)}" for lg in legs]
-    is_bull = "bull" in direction.lower() or "call" in direction.lower()
+    lines = [f"## 仓位: {tk}"]
+    for i, one in enumerate(strats, 1):
+        lines += ([f"### 第 {i} 个仓位"] if len(strats) > 1 else []) + _position_lines(one)
 
     # underlying spot + 今日 %(caller 塞 _prev_close 进 strat dict)
-    # 格式: underlying: NVDA($200.00, +2.00% today)
     spot = strat.get("current_price") or 0
     pc = strat.get("_prev_close") or 0
-    spot_line = ""
-    if spot and pc:
-        pct = ((spot - pc) / pc) * 100 if pc else 0
-        sign = "+" if pct >= 0 else ""
-        spot_line = f"underlying: {tk}(${spot:.2f}, {sign}{pct:.2f}% today)"
-    elif spot:
-        spot_line = f"underlying: {tk}(${spot:.2f})"
-
-    lines = [
-        f"## 仓位: {tk}",
-        f"策略: {direction}",
-        f"行权价: {' / '.join(strikes)}",
-        f"到期: {exp} (DTE={dte})",
-        f"方向: {'看多' if is_bull else '看空'}",
-        f"当前盈亏: ${pnl:.0f} ({pnl_pct:+.1f}%)",
-    ]
-    if spot_line:
-        lines.append(spot_line)
+    if spot > 0 and pc > 0:
+        lines.append(f"正股: {tk} ${spot:.2f}, 今天 {(spot - pc) / pc * 100:+.2f}%")
+    elif spot > 0:
+        lines.append(f"正股: {tk} ${spot:.2f}")
 
     if narr and not narr.get("empty"):
         bull = narr.get("bull") or []
@@ -213,35 +211,15 @@ def analyze_positions(strategies: list) -> dict:
             if tk:
                 narr_all[tk] = e
 
-    tasks = []
+    by_ticker: dict = {}                       # the second position of a ticker was left out without a word
     for strat in strategies:
-        tk = strat["underlying"]
-        narr = narr_all.get(tk)
-        prompt = _build_prompt(strat, narr)
-        tasks.append((tk, prompt))
-
-    seen = set()
-    deduped = []
-    for tk, prompt in tasks:
-        if tk not in seen:
-            seen.add(tk)
-            deduped.append((tk, prompt))
-        else:
-            for t, p in reversed(tasks):
-                if t == tk:
-                    prompt = p
-                    break
-            found = False
-            for i, (t2, _) in enumerate(deduped):
-                if t2 == tk:
-                    found = True
-                    break
-            if not found:
-                deduped.append((tk, prompt))
+        if strat.get("underlying"):
+            by_ticker.setdefault(strat["underlying"], []).append(strat)
+    tasks = [(tk, _build_prompt(strats, narr_all.get(tk.upper()))) for tk, strats in by_ticker.items()]
 
     results = []
-    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(deduped))) as pool:
-        futs = {pool.submit(_invoke_one, tk, prompt): tk for tk, prompt in deduped}
+    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(tasks))) as pool:
+        futs = {pool.submit(_invoke_one, tk, prompt): tk for tk, prompt in tasks}
         for fut in as_completed(futs):
             try:
                 results.append(fut.result())

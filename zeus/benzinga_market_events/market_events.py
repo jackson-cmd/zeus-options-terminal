@@ -1,57 +1,57 @@
-"""Embedded HTML + JS for the Market Events pane (lives as a Benzinga sub-tab).
+"""Embedded HTML + JS for the corporate events pane (Events → Corporate events).
 
-Sub-nav switches among 5 REST event types; each renders its own column set.
-Mirrors heatmap.py / sec_filings.py / squawk.py (Python r-strings spliced in).
+meCorpStart() draws mergers, IPOs, offerings and splits in one table. The older per-kind views
+(meSubTab, unusual options) keep their code but have no button: the kind buttons stay hidden.
+Mirrors heatmap.py / sec_filings.py (Python r-strings spliced in). Colors, buttons and the .ev-*
+rules come from zeus_ui.css and the server page.
 """
 
 ME_PANE_HTML = r"""
-<div id="mePane" style="display:flex;flex-direction:column;height:100%;min-height:0;gap:10px">
-  <div class="me-subnav" style="display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid #21262d;padding-bottom:8px">
-    <button data-me="option_activity" onclick="meSubTab('option_activity')" class="me-pill">⚡ 异动期权</button>
-    <button data-me="ma" onclick="meSubTab('ma')" class="me-pill">🤝 M&amp;A</button>
-    <button data-me="ipos" onclick="meSubTab('ipos')" class="me-pill">🆕 IPO</button>
-    <button data-me="offerings" onclick="meSubTab('offerings')" class="me-pill">📤 增发</button>
-    <button data-me="splits" onclick="meSubTab('splits')" class="me-pill">✂️ 拆股</button>
-    <input id="meTickers" type="text" placeholder="过滤 ticker(逗号;留空=全部)"
-      onkeydown="if(event.key==='Enter')meReload()"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 10px;font-size:12px;width:170px;text-transform:uppercase;margin-left:auto">
-    <input id="meOaPrem" type="text" placeholder="min premium 如 100k/1m" title="只看单笔 premium ≥ 此值(支持 100k / 1m / 数字; 留空=不限)"
-      onkeydown="if(event.key==='Enter')meOaApplyFilter()"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 8px;font-size:11px;width:140px;display:none">
-    <input id="meOaDte" type="number" min="0" value="60" placeholder="≤天到期" title="只看 DTE ≤ 此值的逐笔(默认 60; 留空=不限)"
-      onchange="meOaApplyFilter()" onkeydown="if(event.key==='Enter')meOaApplyFilter()"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 8px;font-size:11px;width:88px;display:none">
-    <select id="meRange" onchange="meReload()" title="时间范围"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 6px;font-size:11px">
+<div id="mePane" class="ev-pane" style="height:100%">
+  <div class="me-subnav" hidden>
+    <button data-me="option_activity" onclick="meSubTab('option_activity')" class="me-pill zb">异动期权</button>
+    <button data-me="ma" onclick="meSubTab('ma')" class="me-pill zb">M&amp;A</button>
+    <button data-me="ipos" onclick="meSubTab('ipos')" class="me-pill zb">IPO</button>
+    <button data-me="offerings" onclick="meSubTab('offerings')" class="me-pill zb">增发</button>
+    <button data-me="splits" onclick="meSubTab('splits')" class="me-pill zb">拆股</button>
+  </div>
+  <div class="ztool">
+    <input id="meTickers" class="zin" type="text" placeholder="过滤 ticker(逗号;留空=全部)"
+      onkeydown="if(event.key==='Enter')meReload()">
+    <input id="meOaPrem" class="zin" type="text" placeholder="min premium 如 100k/1m" title="只看单笔 premium ≥ 此值(支持 100k / 1m / 数字; 留空=不限)"
+      onkeydown="if(event.key==='Enter')meOaApplyFilter()" style="width:140px;display:none">
+    <input id="meOaDte" class="zin" type="number" min="0" value="60" placeholder="≤天到期" title="只看 DTE ≤ 此值的逐笔(默认 60; 留空=不限)"
+      onchange="meOaApplyFilter()" onkeydown="if(event.key==='Enter')meOaApplyFilter()" style="width:88px;display:none">
+    <select id="meRange" class="zin" onchange="meReload()" title="时间范围">
       <option value="7">最近1周</option>
       <option value="31" selected>最近1月</option>
       <option value="92">最近3月</option>
       <option value="365">最近1年</option>
       <option value="7000">全部</option>
     </select>
-    <select id="meSort" onchange="meReload()" title="排序"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 6px;font-size:11px">
+    <select id="meSort" class="zin" onchange="meReload()" title="排序">
       <option value="">默认排序</option>
       <option value="date_desc">时间 新→旧</option>
       <option value="date_asc">时间 旧→新</option>
       <option value="value_desc">规模/市值 高→低</option>
     </select>
-    <button onclick="meReload(true)" style="background:#1f6feb;color:#fff;border:none;border-radius:4px;padding:5px 12px;cursor:pointer;font-size:11px;font-weight:600">刷新</button>
+    <span id="meFacetBar"></span>
+    <span id="meStatus" class="ev-status"></span>
+    <button class="zb" onclick="meReload(true)"><i class="zi zi-refresh"></i>刷新</button>
   </div>
-  <div style="display:flex;align-items:center;gap:8px">
-    <span id="meStatus" style="color:#8b949e;font-size:11px"></span>
-  </div>
-  <div id="meBody" style="flex:1;min-height:0;overflow:auto;border:1px solid #21262d;border-radius:6px;background:#0d1117">
-    <div style="padding:16px;color:#6e7681;font-size:12px">加载中…</div>
-  </div>
+  <div id="meBody" class="ev-scroll"></div>
   <style>
-    .me-pill{background:transparent;color:#8b949e;border:1px solid #30363d;padding:6px 14px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600}
-    .me-pill.active{background:#1f6feb;color:#fff;border-color:#1f6feb}
     /* the box upper-cases typed tickers; its hint stays in normal case, or the English one is cut off */
+    #meTickers{width:190px;text-transform:uppercase}
     #meTickers::placeholder{text-transform:none}
+    #meFacetBar{display:inline-flex;flex-wrap:wrap;gap:6px}
+    #meFacetBar:empty{display:none}
+    #meFacetBar .n{color:var(--text3);font-variant-numeric:tabular-nums}
+    #meStatus{text-align:right}
+    #meBody{display:flex;flex-direction:column}
     #meTable{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
-    #meTable th{position:sticky;top:0;background:#161b22;color:#8b949e;text-align:left;padding:8px 10px;border-bottom:1px solid #30363d;white-space:nowrap}
-    #meTable td{padding:6px 10px;border-bottom:1px solid #161b22;color:#c9d1d9}
+    #meTable th{position:sticky;top:0;background:#0f1230;color:#a6acc4;text-align:left;padding:8px 10px;border-bottom:1px solid #343a63;white-space:nowrap}
+    #meTable td{padding:6px 10px;border-bottom:1px solid #0f1230;color:#d6daea}
     #meTable.compact th{padding:3px 8px;font-size:11px}
     #meTable.compact td{padding:2px 8px;font-size:11px}
   </style>
@@ -137,7 +137,7 @@ ME_JS = r"""
     return String(n);
   }
   function _sent(v){ var t=(v||'').toUpperCase();
-    var c = t.indexOf('BULL')>=0?'#3fb950':(t.indexOf('BEAR')>=0?'#f85149':'#8b949e');
+    var c = t.indexOf('BULL')>=0?'#3fb950':(t.indexOf('BEAR')>=0?'#f85149':'#a6acc4');
     return '<span style="color:'+c+';font-weight:600">'+_esc(v||'—')+'</span>'; }
 
   // column config per kind: [label, field, renderer?]
@@ -170,7 +170,7 @@ ME_JS = r"""
 
   function _cell(row, col){
     var v = row[col[1]];
-    if (col[2]==='tk')   return '<span style="color:#58a6ff;font-weight:700">'+_esc(v||'—')+'</span>';
+    if (col[2]==='tk')   return '<span style="color:#4db5f5;font-weight:700">'+_esc(v||'—')+'</span>';
     if (col[2]==='num')  return _num(v);
     if (col[2]==='sent') return _sent(v);
     return _esc(v==null||v===''?'—':v);
@@ -201,22 +201,22 @@ ME_JS = r"""
       var sel=window.meFacets[field]||{};
       var chips=order.map(function(v){ var on=!!sel[v];
         return '<button data-v="'+_esc(v)+'" onclick="meFacetToggle(\''+field+'\',this.dataset.v)" '
-          +'style="background:'+(on?'#1f6feb':'#161b22')+';color:'+(on?'#fff':'#8b949e')+';border:1px solid '+(on?'#1f6feb':'#30363d')+';border-radius:12px;padding:2px 9px;font-size:11px;cursor:pointer;margin:2px 4px 2px 0">'+_esc(v)+' '+vals[v]+'</button>';
+          +'style="background:'+(on?'#1478be':'#0f1230')+';color:'+(on?'#fff':'#a6acc4')+';border:1px solid '+(on?'#1478be':'#343a63')+';border-radius:12px;padding:2px 9px;font-size:11px;cursor:pointer;margin:2px 4px 2px 0">'+_esc(v)+' '+vals[v]+'</button>';
       }).join('');
-      return '<div style="display:flex;align-items:center;flex-wrap:wrap"><span style="color:#6e7681;font-size:11px;margin-right:4px">'+_esc(label)+':</span>'+chips+'</div>';
+      return '<div style="display:flex;align-items:center;flex-wrap:wrap"><span style="color:#8088a6;font-size:11px;margin-right:4px">'+_esc(label)+':</span>'+chips+'</div>';
     }).filter(Boolean).join('');
-    var inp='background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:2px 6px;font-size:11px;width:66px';
+    var inp='background:#080a1e;color:#f2f4fa;border:1px solid #343a63;border-radius:4px;padding:2px 6px;font-size:11px;width:66px';
     var rng=rdefs.map(function(d){
       var label=d[0], field=d[1], g=(window.meRanges||{})[field]||{};
-      return '<div style="display:flex;align-items:center;gap:3px"><span style="color:#6e7681;font-size:11px">'+_esc(label)+':</span>'
+      return '<div style="display:flex;align-items:center;gap:3px"><span style="color:#8088a6;font-size:11px">'+_esc(label)+':</span>'
         +'<input type="number" placeholder="min" value="'+(g.min!=null?g.min:'')+'" onchange="meRangeSet(\''+field+'\',\'min\',this.value)" style="'+inp+'">'
-        +'<span style="color:#6e7681">–</span>'
+        +'<span style="color:#8088a6">–</span>'
         +'<input type="number" placeholder="max" value="'+(g.max!=null?g.max:'')+'" onchange="meRangeSet(\''+field+'\',\'max\',this.value)" style="'+inp+'"></div>';
     }).join('');
     var active=Object.keys(window.meFacets||{}).length || Object.keys(window.meRanges||{}).length;
-    var clr=active?'<button onclick="meFacetClear()" style="background:#21262d;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:2px 10px;font-size:11px;cursor:pointer">清除筛选</button>':'';
+    var clr=active?'<button onclick="meFacetClear()" style="background:#1b1f40;color:#a6acc4;border:1px solid #343a63;border-radius:4px;padding:2px 10px;font-size:11px;cursor:pointer">清除筛选</button>':'';
     if(!groups && !rng) return '';
-    return '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #21262d">'+groups+rng+clr+'</div>';
+    return '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #1b1f40">'+groups+rng+clr+'</div>';
   }
 
   window.meFacetToggle = function(field, val){
@@ -244,7 +244,7 @@ ME_JS = r"""
   function _renderGenericTable(){
     var cols=COLS[meKind], body=document.getElementById('meBody'); if(!body) return;
     var rows=_applyFacets(meRows), bar=_facetBar(meRows, meKind);
-    if(!rows.length){ body.innerHTML=bar+'<div style="padding:16px;color:#6e7681;font-size:12px">无结果(盘外/该过滤无数据)。</div>'; return; }
+    if(!rows.length){ body.innerHTML=bar+'<div style="padding:16px;color:#8088a6;font-size:12px">无结果(盘外/该过滤无数据)。</div>'; return; }
     var head='<tr>'+cols.map(function(c){return '<th>'+_esc(c[0])+'</th>';}).join('')+'</tr>';
     var trs=rows.map(function(r){return '<tr>'+cols.map(function(c){return '<td>'+_cell(r,c)+'</td>';}).join('')+'</tr>';}).join('');
     body.innerHTML=bar+'<table id="meTable"><thead>'+head+'</thead><tbody>'+trs+'</tbody></table>';
@@ -269,8 +269,8 @@ ME_JS = r"""
       if (Date.now() - c.t < ME_CACHE_TTL) return;       // 还新 → 不再请求
     } else {
       var body = document.getElementById('meBody');
-      if (body) body.innerHTML = '<div style="padding:16px;color:#6e7681;font-size:12px">加载中…</div>';
-      if (st) { st.textContent = '加载中…'; st.style.color = '#8b949e'; }
+      if (body) body.innerHTML = '<div style="padding:16px;color:#8088a6;font-size:12px">加载中…</div>';
+      if (st) { st.textContent = '加载中…'; st.style.color = '#a6acc4'; }
     }
     fetch(url).then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.detail||r.statusText); return j; }); })
       .then(function(data){
@@ -292,7 +292,7 @@ ME_JS = r"""
     return meOaSummary(force);
   };
   function meOaRefresh(){
-    var st=document.getElementById('meStatus'); if(st){st.textContent='刷新中(分批拉完整, 约15s)…';st.style.color='#8b949e';}
+    var st=document.getElementById('meStatus'); if(st){st.textContent='刷新中(分批拉完整, 约15s)…';st.style.color='#a6acc4';}
     fetch('/api/market-events/option_activity/refresh',{method:'POST'})
       .then(function(r){return r.json();}).then(function(){ var pre='oa|'+(_meOaDate||_today())+'|'; Object.keys(_meCache).forEach(function(k){ if(k.indexOf(pre)===0) delete _meCache[k]; }); meOaSummary(true); })
       .catch(function(){ meOaSummary(true); });
@@ -315,19 +315,19 @@ ME_JS = r"""
       var trs=rows.map(function(r){
         var prem=isBull?r.bull_prem:r.bear_prem;
         return '<tr style="cursor:pointer" onclick="meOaDrill(\''+_esc(r.ticker)+'\')">'
-          +'<td style="color:#58a6ff;font-weight:700">'+_esc(r.ticker)+'</td>'
+          +'<td style="color:#4db5f5;font-weight:700">'+_esc(r.ticker)+'</td>'
           +'<td style="font-weight:600;color:'+(isBull?'#3fb950':'#f85149')+'">'+_num(prem)+'</td>'
-          +'<td>'+r.count+'</td><td style="color:#8b949e">'+r.calls+'C/'+r.puts+'P</td></tr>';
+          +'<td>'+r.count+'</td><td style="color:#a6acc4">'+r.calls+'C/'+r.puts+'P</td></tr>';
       }).join('');
       return rows.length ? ('<table id="meTable">'+head+'<tbody>'+trs+'</tbody></table>')
-                         : '<div style="color:#6e7681;padding:12px;font-size:12px">无</div>';
+                         : '<div style="color:#8088a6;padding:12px;font-size:12px">无</div>';
     }
     var picker='<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;flex-wrap:wrap">'
-      +'<span style="color:#8b949e">日期:</span>'
-      +'<input type="date" value="'+date+'" min="'+_daysAgo(7)+'" max="'+_today()+'" onchange="meOaPick(this.value)" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 8px;font-size:12px">'
-      +'<button onclick="meOaPick(\''+_today()+'\')" style="background:'+(isToday?'#1f6feb':'#21262d')+';color:'+(isToday?'#fff':'#8b949e')+';border:1px solid #30363d;border-radius:4px;padding:3px 12px;cursor:pointer;font-size:11px">今天</button>'
-      +'<span style="color:#6e7681">'+(isToday?'· 实时(全市场~5000笔采样)':'· 归档(watchlist · 仅近一周完整)')+'</span></div>';
-    var COLH='max-height:calc(100vh - 295px);overflow:auto;border:1px solid #21262d;border-radius:6px';
+      +'<span style="color:#a6acc4">日期:</span>'
+      +'<input type="date" value="'+date+'" min="'+_daysAgo(7)+'" max="'+_today()+'" onchange="meOaPick(this.value)" style="background:#080a1e;color:#f2f4fa;border:1px solid #343a63;border-radius:4px;padding:3px 8px;font-size:12px">'
+      +'<button onclick="meOaPick(\''+_today()+'\')" style="background:'+(isToday?'#1478be':'#1b1f40')+';color:'+(isToday?'#fff':'#a6acc4')+';border:1px solid #343a63;border-radius:4px;padding:3px 12px;cursor:pointer;font-size:11px">今天</button>'
+      +'<span style="color:#8088a6">'+(isToday?'· 实时(全市场~5000笔采样)':'· 归档(watchlist · 仅近一周完整)')+'</span></div>';
+    var COLH='max-height:calc(100vh - 295px);overflow:auto;border:1px solid #1b1f40;border-radius:6px';
     var _sl=(document.getElementById('meOaColL')||{}).scrollTop||0, _sr=(document.getElementById('meOaColR')||{}).scrollTop||0;
     body.innerHTML=picker+'<div style="display:flex;gap:12px;align-items:flex-start">'
       +'<div style="flex:1;min-width:0"><div style="color:#3fb950;font-weight:700;font-size:13px;margin-bottom:6px">🟢 Bull Flow（看多 · 按 premium）</div><div id="meOaColL" style="'+COLH+'">'+col(bull,true)+'</div></div>'
@@ -350,8 +350,8 @@ ME_JS = r"""
       if (Date.now() - c.t < ME_CACHE_TTL) return;
     } else if (!document.getElementById('meOaColL')) {   // 仅冷加载显「加载中」; 后台刷新静默(保留滚动, 不清屏)
       var body=document.getElementById('meBody');
-      if (body) body.innerHTML='<div style="padding:16px;color:#6e7681;font-size:12px">加载中…</div>';
-      if(st){st.textContent='加载中…';st.style.color='#8b949e';}
+      if (body) body.innerHTML='<div style="padding:16px;color:#8088a6;font-size:12px">加载中…</div>';
+      if(st){st.textContent='加载中…';st.style.color='#a6acc4';}
     }
     var _qs=(isToday?'':('date='+encodeURIComponent(date)));
     var _fq=_meOaFilterQS().replace(/^&/,'');   // 去掉前导& 以便和 date 拼
@@ -373,8 +373,8 @@ ME_JS = r"""
       : '<span style="color:#f85149">'+opts.lTag+' '+_num(leftVal)+'</span>';
     var click=opts.onclick?(' onclick="'+opts.onclick+'" title="'+(opts.title||'')+'" style="cursor:pointer;'):'  style="';
     return '<div'+click+'display:flex;align-items:center;gap:6px;font-size:11px;height:15px;border-radius:3px;padding:0 3px"'
-      +(opts.onclick?' onmouseover="this.style.background=\'#161b22\'" onmouseout="this.style.background=\'transparent\'"':'')+'>'
-      +'<span style="width:82px;color:#8b949e;text-align:right;flex-shrink:0;white-space:nowrap;overflow:hidden">'+_esc(label)+'</span>'
+      +(opts.onclick?' onmouseover="this.style.background=\'#0f1230\'" onmouseout="this.style.background=\'transparent\'"':'')+'>'
+      +'<span style="width:82px;color:#a6acc4;text-align:right;flex-shrink:0;white-space:nowrap;overflow:hidden">'+_esc(label)+'</span>'
       +'<div style="flex:1;display:flex;justify-content:flex-end"><div title="'+opts.lTag+' '+_num(leftVal)+' · '+n+'笔" style="height:10px;width:'+lw+'%;min-width:'+(leftVal>0?'2px':'0')+';background:#f85149;border-radius:2px 0 0 2px"></div></div>'
       +'<div style="width:1px;height:11px;background:#484f58;flex-shrink:0"></div>'
       +'<div style="flex:1;display:flex"><div title="'+opts.rTag+' '+_num(rightVal)+' · '+n+'笔" style="height:10px;width:'+rw+'%;min-width:'+(rightVal>0?'2px':'0')+';background:#3fb950;border-radius:0 2px 2px 0"></div></div>'
@@ -383,7 +383,7 @@ ME_JS = r"""
 
   // L1 图: 各到期日 看多/看空(紧凑柱, 容器大 → 一次看很多个到期日; 点柱进入该到期日)
   function _oaChartByExp(orders){
-    if(!orders.length) return '<div style="color:#6e7681;padding:12px;font-size:12px">无数据</div>';
+    if(!orders.length) return '<div style="color:#8088a6;padding:12px;font-size:12px">无数据</div>';
     var agg={};
     orders.forEach(function(o){
       var e=o.date_expiration||'?', cb=Math.max(0,+o.cost_basis||0), s=(o.sentiment||'').toUpperCase();
@@ -392,7 +392,7 @@ ME_JS = r"""
     });
     var arr=Object.keys(agg).map(function(k){return agg[k];}).sort(function(x,y){return (x.k||'').localeCompare(y.k||'');});
     var mx=Math.max.apply(null, arr.map(function(a){return Math.max(a.bull,a.bear);}).concat([1]));
-    var hint='<div style="color:#8b949e;font-size:11px;margin-bottom:6px">'+_esc(meOaTicker)+' 各到期日多空力量(按 premium) · <span style="color:#f85149">←看空</span> | <span style="color:#3fb950">看多→</span> · 点柱进入该到期日看各行权价</div>';
+    var hint='<div style="color:#a6acc4;font-size:11px;margin-bottom:6px">'+_esc(meOaTicker)+' 各到期日多空力量(按 premium) · <span style="color:#f85149">←看空</span> | <span style="color:#3fb950">看多→</span> · 点柱进入该到期日看各行权价</div>';
     return hint+arr.map(function(a){
       return _oaBarRow(a.k, a.bear, a.bull, mx, a.n,
         {lTag:'空', rTag:'多', onclick:"meOaExpPick('"+_esc(a.k)+"')", title:'进入 '+_esc(a.k)});
@@ -401,7 +401,7 @@ ME_JS = r"""
 
   // L2 图: 单个到期日 各行权价 call/put(按 premium)
   function _oaChartByStrike(orders){
-    if(!orders.length) return '<div style="color:#6e7681;padding:12px;font-size:12px">无数据</div>';
+    if(!orders.length) return '<div style="color:#8088a6;padding:12px;font-size:12px">无数据</div>';
     var agg={};
     orders.forEach(function(o){
       var k=(o.strike_price==null||o.strike_price==='')?'?':o.strike_price, cb=Math.max(0,+o.cost_basis||0);
@@ -410,7 +410,7 @@ ME_JS = r"""
     });
     var arr=Object.keys(agg).map(function(k){return agg[k];}).sort(function(x,y){return (parseFloat(x.k)||0)-(parseFloat(y.k)||0);});
     var mx=Math.max.apply(null, arr.map(function(a){return Math.max(a.call,a.put);}).concat([1]));
-    var hint='<div style="color:#8b949e;font-size:11px;margin-bottom:6px">'+_esc(meOaTicker)+' · '+_esc(meOaExp)+' 各行权价 call/put(按 premium) · <span style="color:#f85149">←Put</span> | <span style="color:#3fb950">Call→</span></div>';
+    var hint='<div style="color:#a6acc4;font-size:11px;margin-bottom:6px">'+_esc(meOaTicker)+' · '+_esc(meOaExp)+' 各行权价 call/put(按 premium) · <span style="color:#f85149">←Put</span> | <span style="color:#3fb950">Call→</span></div>';
     return hint+arr.map(function(a){
       return _oaBarRow(a.k, a.put, a.call, mx, a.n, {lTag:'P', rTag:'C'});
     }).join('');
@@ -423,7 +423,7 @@ ME_JS = r"""
   window.meOaDrill = function(ticker){
     _meOaPollStop();           // 下钻单票 → 停实时刷新(返回汇总再开)
     meOaTicker=ticker; meOaExp=null; window.meFacets={}; window.meRanges={}; window.meOaSort=null; meOaView='chart';
-    var st=document.getElementById('meStatus'); if(st){st.textContent=ticker+' 加载中…';st.style.color='#8b949e';}
+    var st=document.getElementById('meStatus'); if(st){st.textContent=ticker+' 加载中…';st.style.color='#a6acc4';}
     var dt=_meOaDate||_today();
     fetch('/api/market-events/option_activity/ticker?ticker='+encodeURIComponent(ticker)+'&date='+encodeURIComponent(dt)+_meOaFilterQS())
       .then(function(r){return r.json();}).then(function(d){
@@ -449,23 +449,23 @@ ME_JS = r"""
     var trs=rows.map(function(r){return '<tr>'+cols.map(function(c){return '<td>'+_cell(r,c)+'</td>';}).join('')+'</tr>';}).join('');
     // 图/表 视图切换 → 只看一个, 占据更大空间
     function vbtn(v,lbl){ var on=meOaView===v;
-      return '<button onclick="meOaSetView(\''+v+'\')" style="background:'+(on?'#1f6feb':'transparent')+';color:'+(on?'#fff':'#8b949e')+';border:none;padding:3px 12px;font-size:11px;cursor:pointer;font-weight:600">'+lbl+'</button>'; }
-    var vt='<span style="display:inline-flex;border:1px solid #30363d;border-radius:5px;overflow:hidden;margin-left:10px">'+vbtn('chart','📊 图')+vbtn('table','📋 表')+'</span>';
+      return '<button onclick="meOaSetView(\''+v+'\')" style="background:'+(on?'#1478be':'transparent')+';color:'+(on?'#fff':'#a6acc4')+';border:none;padding:3px 12px;font-size:11px;cursor:pointer;font-weight:600">'+lbl+'</button>'; }
+    var vt='<span style="display:inline-flex;border:1px solid #343a63;border-radius:5px;overflow:hidden;margin-left:10px">'+vbtn('chart','📊 图')+vbtn('table','📋 表')+'</span>';
     // 面包屑: 标的 [› 到期日 ← 全部到期日]
-    var crumb='<button onclick="meOaBack()" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:4px 12px;cursor:pointer;font-size:12px">← 返回标的</button>'
-      +'<strong style="color:#58a6ff;margin-left:4px">'+_esc(meOaTicker)+'</strong>';
-    if(meOaExp){ crumb+='<span style="color:#8b949e">›</span><strong style="color:#58a6ff">'+_esc(meOaExp)+'</strong>'
-      +'<button onclick="meOaExpClear()" style="background:#21262d;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:11px;margin-left:2px">← 全部到期日</button>'; }
-    crumb+='<span style="color:#8b949e;font-size:11px">'+rows.length+'/'+scope.length+' 笔</span>'+vt;
+    var crumb='<button onclick="meOaBack()" style="background:#1b1f40;color:#f2f4fa;border:1px solid #343a63;border-radius:4px;padding:4px 12px;cursor:pointer;font-size:12px">← 返回标的</button>'
+      +'<strong style="color:#4db5f5;margin-left:4px">'+_esc(meOaTicker)+'</strong>';
+    if(meOaExp){ crumb+='<span style="color:#a6acc4">›</span><strong style="color:#4db5f5">'+_esc(meOaExp)+'</strong>'
+      +'<button onclick="meOaExpClear()" style="background:#1b1f40;color:#a6acc4;border:1px solid #343a63;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:11px;margin-left:2px">← 全部到期日</button>'; }
+    crumb+='<span style="color:#a6acc4;font-size:11px">'+rows.length+'/'+scope.length+' 笔</span>'+vt;
     var header='<div style="margin-bottom:6px;display:flex;align-items:center;flex-wrap:wrap;gap:6px">'+crumb+'</div>';
     var facet=_facetBar(scope,'option_activity');
     if(meOaView==='chart'){
       var chartHtml = meOaExp ? _oaChartByStrike(_applyFacets(scope)) : _oaChartByExp(_applyFacets(meOaRows));
-      body.innerHTML=header+facet+'<div id="meOaChart" style="background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:8px 10px;max-height:calc(100vh - 290px);overflow:auto">'+chartHtml+'</div>';
+      body.innerHTML=header+facet+'<div id="meOaChart" style="background:#080a1e;border:1px solid #1b1f40;border-radius:6px;padding:8px 10px;max-height:calc(100vh - 290px);overflow:auto">'+chartHtml+'</div>';
     } else {
       var _st=(document.getElementById('meOaTbl')||{}).scrollTop||0;
       body.innerHTML=header+facet
-        +'<div id="meOaTbl" style="max-height:calc(100vh - 290px);overflow:auto;border:1px solid #21262d;border-radius:6px"><table id="meTable" class="compact"><thead>'+head+'</thead><tbody>'+trs+'</tbody></table></div>';
+        +'<div id="meOaTbl" style="max-height:calc(100vh - 290px);overflow:auto;border:1px solid #1b1f40;border-radius:6px"><table id="meTable" class="compact"><thead>'+head+'</thead><tbody>'+trs+'</tbody></table></div>';
       var _e=document.getElementById('meOaTbl'); if(_e)_e.scrollTop=_st;
     }
   }
@@ -495,75 +495,61 @@ ME_JS = r"""
 
   // ===== 合并企业事件(M&A/IPO/增发/拆股) 统一表 =====
   var _corpRows = [];
-  var _corpCache = null;   // {rows, t}
-  var _corpFacets = {};
+  var _corpCache = null;   // {key, rows, t}: one answer for a minute, for these filters only
+  var _corpTypes = {};     // the types switched on, none = all
   var _corpSort = null;
 
-  var CORP_COLS = [
-    ['类型','_type_label'],
-    ['日期','_sort_date'],
-    ['代码','_ticker','tk'],
-    ['名称','_name'],
-    ['详情','_detail'],
-    ['规模/金额','_value','num'],
-    ['状态','_status'],
-  ];
+  function _corpType(t){
+    return t==='ma' ? zt('并购','M&A') : t==='ipos' ? 'IPO' : t==='offerings' ? zt('增发','Offering') : t==='splits' ? zt('拆股','Split') : t;
+  }
+  // [header, field, kind]; num = right-aligned dollars
+  function _corpCols(){
+    return [
+      [zt('日期','Date'),'_sort_date'], [zt('类型','Type'),'_type_name'], [zt('代码','Ticker'),'_ticker','tk'], [zt('公司','Company'),'_name'],
+      [zt('详情','Details'),'_detail','dim'], [zt('状态','Status'),'_status','dim'], [zt('规模','Size'),'_value','num'],
+    ];
+  }
 
   function _corpNormalize(rows){
+    var join=function(a){ return a.filter(Boolean).join(zt('，',', ')); };
     return rows.map(function(r){
       var t=r._type||'';
       var row = Object.assign({}, r);
+      row._type_name = _corpType(t);
+      row._sort_date = String(r._sort_date||'').slice(0,10);
       if(t==='ma'){
         row._ticker = r.target_ticker||'';
         row._name = r.target_name||'';
-        row._detail = (r.acquirer_name?'收购方: '+r.acquirer_name:'')+(r.deal_type?' · '+r.deal_type:'');
+        row._detail = join([r.acquirer_name?zt('收购方 '+r.acquirer_name,'Buyer: '+r.acquirer_name):'', r.deal_type]);
         row._value = r.deal_size||'';
         row._status = r.deal_status||'';
-      } else if(t==='ipos'){
+      } else {
         row._ticker = r.ticker||'';
         row._name = r.company_name||r.name||'';
-        row._detail = r.exchange||'';
-        row._value = r.market_cap_at_offer||r.offering_value||'';
-        row._status = r.deal_status||'';
-      } else if(t==='offerings'){
-        row._ticker = r.ticker||'';
-        row._name = r.company_name||r.name||'';
-        row._detail = r.offering_type||'';
-        row._value = r.proceeds||'';
-        row._status = r.deal_status||'';
-      } else if(t==='splits'){
-        row._ticker = r.ticker||'';
-        row._name = r.company_name||r.name||'';
-        row._detail = (r.ratio?'比例 '+r.ratio:'')+(r.split_type?' · '+r.split_type:'');
-        row._value = '';
-        row._status = '';
+        row._detail = t==='ipos' ? (r.exchange||'') : t==='offerings' ? (r.offering_type||'')
+          : join([r.ratio?zt('比例 '+r.ratio,'Ratio '+r.ratio):'', r.split_type]);
+        row._value = t==='ipos' ? (r.market_cap_at_offer||r.offering_value||'') : t==='offerings' ? (r.proceeds||'') : '';
+        row._status = t==='splits' ? '' : (r.deal_status||'');
       }
       return row;
     });
   }
 
-  function _corpFacetBar(rows){
-    if(!rows.length) return '';
+  function _corpFacetBar(){
+    var el=document.getElementById('meFacetBar'); if(!el) return;
     var vals={};
-    rows.forEach(function(r){ var v=r._type_label||''; if(v) vals[v]=(vals[v]||0)+1; });
+    _corpRows.forEach(function(r){ if(r._type) vals[r._type]=(vals[r._type]||0)+1; });
     var order=Object.keys(vals).sort(function(a,b){return vals[b]-vals[a];});
-    var sel=_corpFacets['_type_label']||{};
-    var chips=order.map(function(v){ var on=!!sel[v];
-      return '<button data-v="'+_esc(v)+'" onclick="corpFacetToggle(this.dataset.v)" '
-        +'style="background:'+(on?'#1f6feb':'#161b22')+';color:'+(on?'#fff':'#8b949e')+';border:1px solid '+(on?'#1f6feb':'#30363d')+';border-radius:12px;padding:2px 9px;font-size:11px;cursor:pointer;margin:2px 4px 2px 0">'+_esc(v)+' '+vals[v]+'</button>';
-    }).join('');
-    var active=Object.keys(_corpFacets).length;
-    var clr=active?'<button onclick="corpFacetClear()" style="background:#21262d;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:2px 10px;font-size:11px;cursor:pointer">清除</button>':'';
-    return '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #21262d"><span style="color:#6e7681;font-size:11px;margin-right:4px">类型:</span>'+chips+clr+'</div>';
+    el.innerHTML=order.map(function(v){
+      return '<button class="zb" aria-pressed="'+(!!_corpTypes[v])+'" data-v="'+_esc(v)+'" onclick="corpFacetToggle(this.dataset.v)">'+_esc(_corpType(v))+' <span class="n">'+vals[v]+'</span></button>';
+    }).join('')+(Object.keys(_corpTypes).length?'<button class="zb quiet" onclick="corpFacetClear()">'+zt('清除','Clear')+'</button>':'');
   }
 
   window.corpFacetToggle = function(val){
-    var f=_corpFacets['_type_label']||({}); if(!_corpFacets['_type_label']) _corpFacets['_type_label']=f;
-    if(f[val]) delete f[val]; else f[val]=true;
-    if(!Object.keys(f).length) delete _corpFacets['_type_label'];
+    if(_corpTypes[val]) delete _corpTypes[val]; else _corpTypes[val]=true;
     _renderCorpTable();
   };
-  window.corpFacetClear = function(){ _corpFacets={}; _renderCorpTable(); };
+  window.corpFacetClear = function(){ _corpTypes={}; _renderCorpTable(); };
 
   window.corpSortBy = function(field){
     var s=_corpSort||{};
@@ -571,60 +557,105 @@ ME_JS = r"""
     _renderCorpTable();
   };
 
+  // what the list leaves out (market_events_api.py: importance 5, _MIN_MCAP)
+  function _corpScope(){
+    return zt('只列 Benzinga 标为最重要的并购、增发和拆股，以及市值 20 亿美元以上的 IPO。','Only the mergers, offerings and splits that Benzinga marks most important, and IPOs of $2B or more.');
+  }
+  function _corpStatus(msg, err){
+    var st=document.getElementById('meStatus');
+    if(st){ st.textContent=msg; st.title=msg ? msg+zt('。','. ')+_corpScope() : ''; st.style.color=''; st.classList.toggle('err', !!err); }
+  }
+  function _corpEmpty(text, button){
+    var body=document.getElementById('meBody');
+    if(body) body.innerHTML='<div class="zempty"><i class="zi zi-briefcase l"></i><div>'+_esc(text)+'</div>'+(button||'')+'</div>';
+  }
+  function _corpSettings(text){
+    _corpEmpty(text, '<button class="zb" onclick="window.zeusOpenSettings&&zeusOpenSettings(\'news\')"><i class="zi zi-sliders"></i>'+zt('打开设置','Open Settings')+'</button>');
+  }
+  // No rows at all: either Benzinga is not connected, or nothing happened in this range. Say which.
+  function _corpNone(key){
+    fetch('/api/zeus/status').then(function(r){return r.json();}).catch(function(){return {};}).then(function(z){
+      if(meKind!=='corp' || !_corpCache || _corpCache.key!==key || _corpRows.length) return;
+      if(z.benzinga===false) _corpSettings(zt('企业事件来自 Benzinga Pro：在设置的「新闻源」里粘贴 cookie，这里就会列出并购、IPO、增发和拆股。',
+          'Corporate events come from Benzinga Pro: paste its cookies under Settings, News sources, and mergers, IPOs, offerings and splits are listed here.'));
+      else _corpEmpty(zt('这段时间没有符合条件的事件。把时间范围放长一点，或清空代码过滤。','Nothing matches in this period. Choose a longer time range or clear the ticker filter. ')+_corpScope());
+    });
+  }
+
   function _renderCorpTable(){
     var body=document.getElementById('meBody'); if(!body) return;
-    var rows=_corpRows.slice();
-    var fk=Object.keys(_corpFacets);
-    if(fk.length){ rows=rows.filter(function(r){ for(var i=0;i<fk.length;i++){ var f=fk[i]; if(!_corpFacets[f][String(r[f]||'')]) return false; } return true; }); }
+    _corpFacetBar();
+    var on=Object.keys(_corpTypes).length;
+    var rows=_corpRows.filter(function(r){ return !on || _corpTypes[r._type]; });
     var so=_corpSort;
-    if(so && so.field){ var f=so.field, dir=(so.dir==='asc')?1:-1;
-      rows=rows.slice().sort(function(a,b){ var nx=parseFloat(a[f]), ny=parseFloat(b[f]);
-        if(!isNaN(nx)&&!isNaN(ny)) return (nx-ny)*dir;
+    if(so){ var f=so.field, dir=(so.dir==='asc')?1:-1, num=f==='_value';
+      rows.sort(function(a,b){
+        if(num){ var x=parseFloat(a[f]), y=parseFloat(b[f]);      // rows without a size stay at the end
+          if(isNaN(x)||isNaN(y)) return (isNaN(x)?1:0)-(isNaN(y)?1:0);
+          return (x-y)*dir; }
         return String(a[f]==null?'':a[f]).localeCompare(String(b[f]==null?'':b[f]))*dir; }); }
-    var bar=_corpFacetBar(_corpRows);
-    if(!rows.length){ body.innerHTML=bar+'<div style="padding:16px;color:#6e7681;font-size:12px">无结果。</div>'; return; }
-    var head='<tr>'+CORP_COLS.map(function(c){
-      var act=so&&so.field===c[1], ar=act?(so.dir==='asc'?' ▲':' ▼'):'';
-      return '<th onclick="corpSortBy(\''+c[1]+'\')" style="cursor:pointer;user-select:none">'+_esc(c[0])+ar+'</th>';
+    if(!rows.length){ _corpStatus(''); _corpEmpty(zt('选中的类型没有事件，点「清除」看全部。','No events of the chosen types; press Clear to see all.')); return; }
+    var held={}, mine=typeof RAW_DATA!=='undefined' ? RAW_DATA : {};
+    var hk=function(t){ return String(t||'').toUpperCase().replace(/[./ ]/g,'-'); };   // BRK.B and BRK/B are one stock
+    (mine.strategies||[]).forEach(function(s){ held[hk(s.underlying)]=true; });
+    (mine.equities||[]).forEach(function(e){ if(e.quantity!==0) held[hk(e.symbol)]=true; });
+    var cols=_corpCols();
+    var head='<tr>'+cols.map(function(c){
+      var ar=so&&so.field===c[1] ? '<i class="zi '+(so.dir==='asc'?'zi-up':'zi-down')+'"></i>' : '';
+      return '<th'+(c[2]==='num'?' class="znum"':'')+' onclick="corpSortBy(\''+c[1]+'\')">'+_esc(c[0])+ar+'</th>';
     }).join('')+'</tr>';
-    var TYPE_COLORS = {'🤝 M&A':'#d2a8ff','🆕 IPO':'#7ee787','📤 增发':'#f0883e','✂️ 拆股':'#79c0ff'};
     var trs=rows.map(function(r){
-      return '<tr>'+CORP_COLS.map(function(c){
-        var v=r[c[1]];
-        if(c[1]==='_type_label'){ var clr=TYPE_COLORS[v]||'#8b949e'; return '<td><span style="color:'+clr+';font-weight:600;font-size:11px;white-space:nowrap">'+_esc(v||'—')+'</span></td>'; }
-        if(c[2]==='tk')  return '<td><span style="color:#58a6ff;font-weight:700">'+_esc(v||'—')+'</span></td>';
-        if(c[2]==='num') return '<td>'+_num(v)+'</td>';
-        return '<td>'+_esc(v==null||v===''?'—':v)+'</td>';
+      return '<tr>'+cols.map(function(c){
+        var v=r[c[1]], none=v==null||v==='';
+        if(c[2]==='tk')  return '<td>'+(none?'—':'<span class="tk'+(held[hk(v)]?' ev-earn ev-held':'')+'" data-ta-tk="'+_esc(v)+'">'+_esc(v)+'</span>')+'</td>';
+        if(c[2]==='num') return '<td class="znum">'+(none||isNaN(parseFloat(v))?'—':'$'+_num(v))+'</td>';
+        return '<td'+(c[2]?' class="'+c[2]+'"':'')+'>'+_esc(none?'—':v)+'</td>';
       }).join('')+'</tr>';
     }).join('');
-    body.innerHTML=bar+'<table id="meTable"><thead>'+head+'</thead><tbody>'+trs+'</tbody></table>';
-    var st=document.getElementById('meStatus'); if(st) st.textContent=rows.length+'/'+_corpRows.length+' 条';
+    body.innerHTML='<table class="ev-table"><thead>'+head+'</thead><tbody>'+trs+'</tbody></table>';
+    var n = rows.length===_corpRows.length ? zt(rows.length+' 条重要事件', rows.length+' major events') : zt(rows.length+' / '+_corpRows.length+' 条重要事件', rows.length+' of '+_corpRows.length+' major events');
+    var c = _corpCache||{}, lost = Object.keys(c.failed||{}).map(_corpType).join(zt('、',', '));
+    if(lost) n += c.login ? zt('；没取到'+lost+'，Benzinga 的 cookie 要在设置里重新粘贴','; '+lost+' failed, paste fresh Benzinga cookies in Settings')
+                          : zt('；没取到'+lost+'，点「刷新」','; '+lost+' failed, press Refresh');
+    if(c.more) n += zt('；还有更多没列出','; more exist than are listed');
+    _corpStatus(n, !!lost);
   }
 
   window.meCorpStart = function(){
-    meKind='corp'; meOaTicker=null; _corpFacets={}; _corpSort=null;
+    meKind='corp'; meOaTicker=null;
     var tk=((document.getElementById('meTickers')||{}).value||'').trim().toUpperCase();
     var days=(document.getElementById('meRange')||{}).value||'31';
     var sort=(document.getElementById('meSort')||{}).value||'';
     // 显示 range/sort、隐藏 OA 专属控件
     ['meRange','meSort'].forEach(function(id){ var el=document.getElementById(id); if(el) el.style.display=''; });
     ['meOaPrem','meOaDte'].forEach(function(id){ var el=document.getElementById(id); if(el) el.style.display='none'; });
-    var st=document.getElementById('meStatus');
-    var body=document.getElementById('meBody');
-    if(_corpCache && (Date.now()-_corpCache.t)<60000){
-      _corpRows=_corpCache.rows; _renderCorpTable(); return;
+    // The answer is kept for a minute, but only for the same filters: it used to be kept for any, so a
+    // new range or ticker changed nothing until the minute was over.
+    var key=days+'|'+sort+'|'+tk;
+    if(_corpCache && _corpCache.key===key && (Date.now()-_corpCache.t)<60000){
+      if(_corpCache.rows.length){ _corpRows=_corpCache.rows; _renderCorpTable(); }
+      return;
     }
-    if(body) body.innerHTML='<div style="padding:16px;color:#6e7681;font-size:12px">加载中…</div>';
-    if(st){st.textContent='加载中…';st.style.color='#8b949e';}
+    _corpTypes={};
+    _corpSort = sort==='value_desc' ? {field:'_value', dir:'desc'} : null;   // the server orders this list by date only
+    _corpEmpty(zt('正在取企业事件…','Fetching corporate events…'));
+    _corpStatus('');
     var url='/api/market-events/corp/all?limit=500&days_back='+encodeURIComponent(days)
       +(sort?'&sort='+encodeURIComponent(sort):'')
       +(tk?'&tickers='+encodeURIComponent(tk):'');
-    fetch(url).then(function(r){return r.json();}).then(function(d){
+    _corpCache={key:key, rows:[], t:0};
+    fetch(url).then(function(r){return r.json().then(function(j){ if(!r.ok) throw Object.assign(new Error(j.detail||r.statusText), {login: r.status===503}); return j; });}).then(function(d){
+      if(!_corpCache || _corpCache.key!==key) return;            // the filters changed while this ran
       _corpRows=_corpNormalize(d.events||[]);
-      _corpCache={rows:_corpRows, t:Date.now()};
-      _renderCorpTable();
-      if(st) st.textContent=_corpRows.length+' 条 · '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-    }).catch(function(e){ if(st){st.textContent='失败: '+e.message;st.style.color='#f85149';} });
+      _corpCache={key:key, rows:_corpRows, t:Date.now(), more:d.more, failed:d.failed, login:d.login};
+      if(_corpRows.length) _renderCorpTable(); else { _corpFacetBar(); _corpNone(key); }
+    }).catch(function(e){
+      if(!_corpCache || _corpCache.key!==key) return;
+      _corpRows=[]; _corpCache=null; _corpFacetBar();
+      if(e.login) _corpSettings(zt('Benzinga 不接受保存的登录 cookie，多半是过期了。在设置的「新闻源」里重新粘贴，再回来点「刷新」。',
+          'Benzinga does not accept the saved cookies; they have probably expired. Paste fresh ones under Settings, News sources, then press Refresh here.'));
+      else _corpEmpty(zt('没取到企业事件（'+e.message+'），点「刷新」再试。','Could not fetch corporate events ('+e.message+'); press Refresh to try again.'));
+    });
   };
 })();
 """

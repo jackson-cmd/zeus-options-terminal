@@ -133,11 +133,12 @@ def load_daily():
     for tk, sub in df.groupby("ticker"):
         last[tk] = str(sub.date.iloc[-1])
         cur = sub.iloc[-1]
-        today[tk] = {k: (float(cur[k]) if k in sub.columns and cur[k] == cur[k] else None)
+        # a source without Greeks (Yahoo) leaves skew25 empty for everybody: the column then holds None, not NaN
+        today[tk] = {k: (float(cur[k]) if k in sub.columns and not pd.isna(cur[k]) else None)
                      for k in keys}
         # 历史**不含今天** —— 含了会把今天的极端值稀释进自己的基准, 百分位偏低
         prev = sub.iloc[:-1]
-        hist[tk] = {k: [float(x) for x in prev[k] if x == x] if k in prev.columns else []
+        hist[tk] = {k: [float(x) for x in prev[k] if not pd.isna(x)] if k in prev.columns else []
                     for k in keys}
     return today, hist, last, asof
 

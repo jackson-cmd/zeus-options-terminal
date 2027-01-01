@@ -33,7 +33,9 @@ Trades file: ~/.zeus-terminal/trades.json (outside the repository).
 from __future__ import annotations
 
 import csv
+import heapq
 import io
+import itertools
 import json
 import math
 import os
@@ -42,12 +44,14 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import zeus_config as hc
+import zeus_payoff
 import zeus_yf
 
 ACCOUNT = "MANUAL"
@@ -56,6 +60,31 @@ _lock = threading.RLock()
 
 class LocalModeError(RuntimeError):
     """Raised for calls that only a real broker can serve (e.g. streaming)."""
+
+
+class TradesDamaged(RuntimeError):
+    """trades.json is there but cannot be read: nothing may be written over it."""
+
+
+def _ny_now() -> datetime:
+    """The clock in New York, without a time zone attached. The computer's own date is already tomorrow
+    in Asia while New York still trades, so "expired" and "today" are decided here."""
+    try:
+        return datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+    except Exception:                  # no time-zone database (some Windows installs): EDT is close enough
+        return datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=4)
+
+
+def _ny_today() -> date:
+    return _ny_now().date()
+
+
+def _to_ny(dt: datetime) -> datetime:
+    """A time with a zone → New York wall clock (UTC-5 in winter, UTC-4 in summer)."""
+    try:
+        return dt.astimezone(ZoneInfo("America/New_York")).replace(tzinfo=None)
+    except Exception:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None) - timedelta(hours=4)
 
 
 def _account_broker():
@@ -179,21 +208,53 @@ def trades_path() -> Path:
     return hc.home() / "trades.json"
 
 
-def load_trades() -> list[dict]:
+def _read_trades() -> list[dict]:
+    """The trades on disk; TradesDamaged when the file is there but is not a list of trades."""
     with _lock:
         p = trades_path()
-        if not p.exists():
-            return []
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except Exception:
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError) as e:
+            raise TradesDamaged(f"{p} cannot be read ({type(e).__name__}). Nothing was changed. "
+                                "Repair the file, or move it away to start again.") from e
+        if not isinstance(data, list):
+            raise TradesDamaged(f"{p} does not hold a list of trades. Nothing was changed. "
+                                "Repair the file, or move it away to start again.")
+        return data
+
+
+def load_trades() -> list[dict]:
+    """For showing. Code that writes the list back uses _read_trades(), which refuses a damaged file.
+    A trade with a number that is none (an older version took "nan" from a CSV) comes with
+    "damaged": [the fields] and nothing in them: it is listed, so that it can be deleted, and not counted."""
+    try:
+        data = _read_trades()
+    except TradesDamaged:
+        return []
+    out = []
+    for t in data:
+        bad = [k for k in ("qty", "price", "fees", "strike", "multiplier")
+               if isinstance(t.get(k), float) and not math.isfinite(t[k])]
+        out.append({**t, **dict.fromkeys(bad), "damaged": bad} if bad else t)
+    return out
+
+
+def store_error() -> str | None:
+    """What is wrong with trades.json, or None."""
+    try:
+        _read_trades()
+    except TradesDamaged as e:
+        return str(e)
+    return None
 
 
 def save_trades(trades: list[dict]) -> None:
     with _lock:
         p = trades_path()
+        if store_error():              # "replace all" and "clear" may go on, but the damaged file is kept
+            p.replace(p.with_name(f"trades.damaged-{datetime.now():%Y%m%d-%H%M%S}.json"))
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(trades, indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(p)
@@ -212,14 +273,25 @@ def _num(v, default=0.0) -> float:
         x = float(s)
     except ValueError:
         return default
+    if not math.isfinite(x):
+        return default
     return -x if neg else x
 
 
+def _typed(raw: dict, key: str) -> float | None:
+    """A number somebody typed or exported: None when it is missing, an error when it cannot be read.
+    Counting an unreadable price as 0 turned a gain into a loss without a word."""
+    try:
+        return hc.number(raw.get(key))
+    except ValueError:
+        raise ValueError(f"{key} is not a number: {raw.get(key)!r}") from None
+
+
 def _norm_date(v) -> str:
-    """→ ISO 'YYYY-MM-DDTHH:MM:SS' (local market time assumed)."""
+    """→ ISO 'YYYY-MM-DDTHH:MM:SS' in New York time (also assumed when the text names no zone)."""
     s = str(v or "").strip()
     if not s:
-        return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        return _ny_now().strftime("%Y-%m-%dT%H:%M:%S")
     s = s.replace("Z", "+00:00")
     for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
                 "%Y-%m-%d %H:%M", "%Y-%m-%d", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y",
@@ -227,16 +299,17 @@ def _norm_date(v) -> str:
         try:
             dt = datetime.strptime(s, fmt)
             if dt.tzinfo is not None:
-                dt = dt.astimezone(timezone.utc).replace(tzinfo=None) - timedelta(hours=4)
+                dt = _to_ny(dt)
             if fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%Y/%m/%d", "%d.%m.%Y", "%b %d, %Y", "%B %d, %Y"):
                 dt = dt.replace(hour=10, minute=0)
             return dt.strftime("%Y-%m-%dT%H:%M:%S")
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(s).strftime("%Y-%m-%dT%H:%M:%S")
+        dt = datetime.fromisoformat(s)
     except ValueError:
         raise ValueError(f"unrecognised date: {v!r}")
+    return (_to_ny(dt) if dt.tzinfo is not None else dt).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def normalize_trade(raw: dict) -> dict:
@@ -244,9 +317,14 @@ def normalize_trade(raw: dict) -> dict:
     t: dict[str, Any] = {}
     sym_text = str(raw.get("symbol") or "").strip()
     asset = str(raw.get("asset") or "").strip().lower()
+    # A row that says how an option ended: Assigned, Expired, Exercised; at Robinhood OASGN, OEXP, OEXCS
+    how = f"{raw.get('side')} {raw.get('effect')}"
+    ended = (re.search(r"assign|expir|exerc|\bo(asgn|exp|excs)\b", how, re.I)
+             or re.search(r"\b(assigned|expired|exercised)\b", str(raw.get("note") or ""), re.I))
     opt = None
     if raw.get("option_symbol"):
-        opt = parse_option_symbol(str(raw["option_symbol"]))
+        name = str(raw["option_symbol"])
+        opt = parse_option_symbol(re.sub(r"^\s*option \w+ (for|of) ", "", name, flags=re.I) if ended else name)
     if not opt and sym_text and (asset.startswith("opt") or len(sym_text) > 8 or " " in sym_text):
         opt = parse_option_symbol(sym_text)
     if opt:
@@ -257,16 +335,21 @@ def normalize_trade(raw: dict) -> dict:
         if not asset:
             asset = "option" if raw.get("strike") not in (None, "") else "stock"
         asset = "option" if asset.startswith(("opt", "equity option")) else "stock"
-        t["symbol"] = sym_text.upper().split()[0] if sym_text else ""
+        name = re.sub(r"^(\S+) ([AB])$", r"\1.\2", " ".join(sym_text.upper().split()))      # BRK B is BRK.B, not BRK
+        t["symbol"] = name.split()[0] if name else ""
         if asset == "option":
             cp = str(raw.get("option_type") or "").strip().upper()[:1]
             if cp not in ("C", "P"):
                 raise ValueError("option_type must be C or P")
             t["option_type"] = cp
-            t["strike"] = _num(raw.get("strike"))
+            t["strike"] = _typed(raw, "strike")
+            if not t["strike"] or t["strike"] < 0:
+                raise ValueError("strike must be > 0")
             t["expiration"] = _norm_date(raw.get("expiration"))[:10]
     if not t["symbol"]:
         raise ValueError("symbol is required")
+    if not re.fullmatch(r"[\^/]?[A-Z0-9][A-Z0-9.\-/=]{0,14}", t["symbol"]):
+        raise ValueError(f"symbol is not a ticker: {t['symbol'][:20]}")
     t["asset"] = asset
     side = str(raw.get("side") or "").strip().lower()
     effect = str(raw.get("effect") or "").strip().lower()
@@ -284,7 +367,10 @@ def normalize_trade(raw: dict) -> dict:
         side = "buy"
     elif a.startswith("s"):
         side = "sell"
-    qty = _num(raw.get("qty") if raw.get("qty") not in (None, "") else raw.get("quantity"))
+    at = "qty" if raw.get("qty") not in (None, "") else "quantity"
+    if ended and opt:                  # Robinhood marks a short that expired: 1S
+        raw = {**raw, at: re.sub(r"(?<=\d)[SL]$", "", str(raw.get(at) or "").strip())}
+    qty = _typed(raw, at) or 0.0
     if side not in ("buy", "sell"):
         # a signed quantity is also accepted
         if qty == 0:
@@ -295,13 +381,22 @@ def normalize_trade(raw: dict) -> dict:
     t.update(side=side, effect=effect, qty=abs(qty))
     if t["qty"] <= 0:
         raise ValueError("quantity must be > 0")
-    t["price"] = abs(_num(raw.get("price")))
-    t["fees"] = abs(_num(raw.get("fees")))
+    price = _typed(raw, "price")
+    if not price and ended and asset == "option" and t["effect"] != "open":
+        price, t["effect"] = 0.0, "close"                      # the shares come in a row of their own, at the strike
+        t["ends"] = ("Assignment" if re.search("assign|asgn", ended[0], re.I) else
+                     "Exercise" if re.search("exerc|excs", ended[0], re.I) else "Expiration")
+    if price is None:
+        raise ValueError("price is missing (write 0 if there was none)")
+    t["price"] = abs(price)
+    t["fees"] = abs(_typed(raw, "fees") or 0.0)
     t["date"] = _norm_date(raw.get("date"))
-    mult = _num(raw.get("multiplier"), 0)
+    mult = _typed(raw, "multiplier") or 0.0
     t["multiplier"] = mult if mult > 0 else (100.0 if asset == "option" else 1.0)
     t["order_id"] = str(raw.get("order_id") or "").strip()
     t["note"] = str(raw.get("note") or "").strip()[:300]
+    if raw.get("delivered") is True:   # shares that an assignment or an exercise brought
+        t["delivered"] = True
     t["id"] = str(raw.get("id") or uuid.uuid4().hex[:12])
     return t
 
@@ -362,22 +457,30 @@ def parse_csv(text: str) -> tuple[list[dict], list[str]]:
             if is_tastytrade:
                 ttype = r[header.index("type")] if "type" in header else ""
                 sub = r[header.index("subtype")] if "subtype" in header else ""
-                if ttype.strip() not in ("Trade",) and "Expir" not in sub:
-                    continue  # money movements, dividends… not trades
-                if "Expir" in sub:
-                    continue  # recomputed by the engine
                 raw["asset"] = r[header.index("instrumenttype")]
+                # Besides trades: an option that was assigned or exercised, and the shares that came or went for it.
+                # Money movements and dividends are no trades; expirations and splits are worked out here.
+                ends = re.search(r"^(assignment|exercise)$", sub.strip(), re.I)
+                shares = re.search(r"^(buy|sell) to (open|close)$", sub.strip(), re.I) and "option" not in raw["asset"].lower()
+                if ttype.strip() != "Trade" and not (ttype.strip() == "Receive Deliver" and (ends or shares)):
+                    continue
+                if ends:
+                    raw.update(side="sell", effect=sub.strip())     # which side it was follows from what is held
+                elif ttype.strip() != "Trade":
+                    raw.update(side=sub.strip(), delivered=True)
                 if "symbol" in colmap:
                     raw["option_symbol"] = r[colmap["symbol"]]
                 if "underlyingsymbol" in header:
                     raw["symbol"] = r[header.index("underlyingsymbol")]
                 if "averageprice" in header:
-                    mult = _num(r[header.index("multiplier")]) if "multiplier" in header else 1
-                    raw["price"] = abs(_num(r[header.index("averageprice")])) / (mult or 1)
+                    raw["price"] = r[header.index("averageprice")]
+                    price, mult = (None if str(raw.get(x) or "").strip() in ("", "--") else _typed(raw, x)
+                                   for x in ("price", "multiplier"))
+                    raw["price"] = None if price is None else abs(price) / (mult or 1)
                 fees = 0.0
                 for name in ("commissions", "fees"):
                     if name in header:
-                        fees += abs(_num(r[header.index(name)]))
+                        fees += abs(_typed({name: r[header.index(name)]}, name) or 0.0)
                 raw["fees"] = fees
             if raw.get("asset", "").strip().lower() in ("cash", "money movement", "dividend"):
                 continue
@@ -400,24 +503,28 @@ def template_csv() -> str:
 
 def add_trades(new: list[dict], replace: bool = False) -> dict:
     with _lock:
-        cur = [] if replace else load_trades()
-        seen = {_fingerprint(t) for t in cur}
+        cur = [] if replace else _read_trades()
+        # Importing the same file again adds nothing, but two equal fills inside one file are two fills.
+        have = Counter(_fingerprint(t) for t in cur)
+        if len(new) > 1 and new[0].get("date", "") > new[-1].get("date", ""):
+            new = list(reversed(new))  # newest first (Robinhood): keep the order in which they happened
+        seen: Counter = Counter()
         added = 0
         for t in new:
             fp = _fingerprint(t)
-            if fp in seen:
+            seen[fp] += 1
+            if seen[fp] <= have[fp]:
                 continue
-            seen.add(fp)
             cur.append(t)
             added += 1
-        cur.sort(key=lambda t: (t.get("date", ""), t.get("id", "")))
+        cur.sort(key=lambda t: t.get("date", ""))
         save_trades(cur)
         return {"added": added, "total": len(cur), "duplicates": len(new) - added}
 
 
 def delete_trade(trade_id: str) -> bool:
     with _lock:
-        cur = load_trades()
+        cur = _read_trades()
         nxt = [t for t in cur if t.get("id") != trade_id]
         if len(nxt) == len(cur):
             return False
@@ -433,7 +540,8 @@ def _fingerprint(t: dict) -> tuple:
 # ---------------------------------------------------------------------------
 # Replay engine
 # ---------------------------------------------------------------------------
-_state_cache: dict = {"key": None, "value": None}
+_state_cache: dict = {"key": None, "value": None, "until": 0.0}
+_adjusted_contracts: dict[str, dict] = {}     # held contracts that no source quotes: option_quote() works them out
 
 
 def _invalidate():
@@ -450,7 +558,6 @@ def _iso_tt(local_iso: str) -> str:
     """'2026-03-03T11:02:00' (US/Eastern wall clock) → tastytrade style UTC string."""
     dt = datetime.fromisoformat(local_iso)
     try:
-        from zoneinfo import ZoneInfo
         utc = dt.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc).replace(tzinfo=None)
     except Exception:                  # no time-zone database (some Windows installs): EDT is close enough
         utc = dt + timedelta(hours=4)
@@ -460,7 +567,7 @@ def _iso_tt(local_iso: str) -> str:
 def replay(today: date | None = None) -> dict:
     """→ {'transactions': [...], 'positions': {key: info}, 'cash': float, …} for the account source:
     uploaded trades, or the fills of the Alpaca / Public account."""
-    today = today or date.today()
+    today = today or _ny_today()
     b = _account_broker()
     if b is not None:
         try:
@@ -471,18 +578,41 @@ def replay(today: date | None = None) -> dict:
         key = (b.name, len(trades), trades[-1]["id"] if trades else "", today.isoformat())
         return replay_trades(trades, key, today, label=b.account_label)
     key = ("manual", trades_path().stat().st_mtime if trades_path().exists() else 0, today.isoformat())
-    return replay_trades(load_trades(), key, today)
+    return replay_trades([t for t in load_trades() if not t.get("damaged")], key, today)
+
+
+def _in_order(fills: list[dict], held: float) -> list[dict]:
+    """Fills of one contract with the same time stamp, in an order that can have happened. Exports with
+    dates but no times give a whole day one stamp, and a close read before its open would find nothing
+    to close. `held` is the signed quantity before them: first a close that fits what is held, then the
+    next opening fill, and last the closes that never fit."""
+    todo, out = list(fills), []
+    while todo:
+        signed = [t["qty"] if t["side"] == "buy" else -t["qty"] for t in todo]
+        i = next((i for i, t in enumerate(todo) if t["effect"] == "close" and held * signed[i] < 0
+                  and abs(signed[i]) <= abs(held) + 1e-9), None)
+        if i is None:
+            i = next((i for i, t in enumerate(todo) if t["effect"] != "close"), None)
+        if i is None:
+            return out + todo
+        held += signed[i]
+        out.append(todo.pop(i))
+    return out
 
 
 def replay_trades(trades: list[dict], key, today: date | None = None, label: str = ACCOUNT) -> dict:
-    today = today or date.today()
+    today = today or _ny_today()
     with _lock:
-        if _state_cache["key"] == key and _state_cache["value"] is not None:
+        if (_state_cache["key"] == key and _state_cache["value"] is not None
+                and time.time() < _state_cache["until"]):
             return _state_cache["value"]
-    lots: dict[str, deque] = defaultdict(deque)  # key -> deque[[signed_qty, price, open_iso, order_id]]
+    # key -> deque[[signed_qty, price, open_iso, order_id]]
+    lots: dict[str, deque] = defaultdict(deque)
     meta: dict[str, dict] = {}
     txns: list[dict] = []
     orphans: list[dict] = []
+    estimated: list[str] = []          # expired after a spin-off: what was left of it is not known exactly
+    unsettled: list[str] = []          # expired, but the closing price or the splits could not be fetched
     cash = 0.0
     realized = 0.0
     txn_id = 1
@@ -499,28 +629,248 @@ def replay_trades(trades: list[dict], key, today: date | None = None, label: str
             auto_orders[k] = order_seq[0]
         return auto_orders[k]
 
-    events: list[tuple] = [(t["date"], 0, t) for t in trades]
-    # synthetic expirations are inserted when an option's expiry passes
-    expiries = {}
-    for t in trades:
-        if t["asset"] == "option":
-            expiries[_inst_key(t)] = t
-    for k, t in expiries.items():
-        exp = t["expiration"]
-        if date.fromisoformat(exp) < today:
-            events.append((exp + "T16:00:00", 1, {"_expire": k, **t}))
-    events.sort(key=lambda e: (e[0], e[1]))
+    same_time: dict[tuple, list[int]] = defaultdict(list)
+    trades = sorted(trades, key=lambda t: t["date"])
+    for i, t in enumerate(trades):
+        same_time[(t["date"], _inst_key(t))].append(i)
+    held: dict[str, float] = defaultdict(float)
+    for (_, k), at in same_time.items():
+        fills = [trades[i] for i in at]
+        if len(at) > 1 and len({t["effect"] for t in fills}) > 1:
+            for i, t in zip(at, _in_order(fills, held[k])):
+                trades[i] = t
+        held[k] += sum(t["qty"] if t["side"] == "buy" else -t["qty"] for t in fills)
 
-    for when, kind, t in events:
-        k = t.get("_expire") or _inst_key(t)
-        mult = float(t.get("multiplier") or (100 if t["asset"] == "option" else 1))
-        meta.setdefault(k, {"asset": t["asset"], "symbol": t["symbol"], "option_type": t.get("option_type"),
-                            "strike": t.get("strike"), "expiration": t.get("expiration"), "multiplier": mult})
-        if kind == 1:  # expiration of whatever is still open
-            q = sum(l[0] for l in lots[k])
+    splits, no_splits_yet = _splits_for(_held_spans(trades, today))
+    by_contract: dict[str, list] = defaultdict(list)
+    for t in trades if splits else ():
+        by_contract[_inst_key(t)].append(t)
+    # (stock, expiry, C or P, a strike it is known by, to the cent) -> {changed contract: (rank, price per new share)}
+    same_contract: dict[tuple, dict[str, tuple[int, float]]] = defaultdict(dict)
+    BROKERS, PER_SHARE, OLD = 0, 1, 2          # which strike that is: the broker's comes first
+    adjusted: list[dict] = []                  # holdings that a split or a spin-off made unusual: Settings names them
+    FILL, EXPIRY, SPLIT = 0, 1, 2
+    events: list[tuple] = []           # a heap: (when it counts, number, time stamp, kind, trade or split)
+    number = itertools.count()
+    expiries: set[str] = set()
+
+    def add_event(when: str, kind: int, t) -> None:
+        # A split comes before the fills of its day. Settlement comes after every fill of that day:
+        # some options trade until 16:15.
+        at = (when[:10] + "T99", 1) if kind == EXPIRY else (when, -1 if kind == SPLIT else 0)
+        heapq.heappush(events, (at, next(number), when, kind, t))
+
+    def expires(k: str) -> None:
+        """An option whose expiry has passed is settled on that day."""
+        if k not in expiries and date.fromisoformat(meta[k]["expiration"]) < today:
+            expiries.add(k)
+            add_event(meta[k]["expiration"] + "T16:00:00", EXPIRY, k)
+
+    def closes_of(names: list[str], q: float, day: str, held: tuple[float, float]) -> list[dict]:
+        """The fills since a split that closed, under one of these names, contracts opened before it.
+        `held`: how many are held under these names anyway, on the side of q and on the other side."""
+        (new, other), out = held, []
+        for t in sorted((t for k in names for t in by_contract[k]), key=lambda t: t["date"]):
+            x = t["qty"] if t["side"] == "buy" else -t["qty"]
+            if t["date"][:10] < day:
+                continue
+            if t.get("ends"):          # how an option ended has no side: in a spread it can be the other leg
+                if abs(x) > new + other + 1e-9:
+                    out.append(t)
+                new, other = max(new - max(abs(x) - other, 0.0), 0.0), max(other - abs(x), 0.0)
+                continue
+            if t["effect"] == "open" or x * q > 0:
+                new, other = (new + abs(x), other) if x * q > 0 else (new, other + abs(x))
+                continue
+            if abs(x) > new + 1e-9:
+                out.append(t)
+            new = max(new - abs(x), 0.0)
+        return out
+
+    def sides(names: list[str], q: float, times: float = 1) -> tuple[float, float]:
+        """How many contracts are held under these names, on the side of q and on the other side."""
+        held = [l[0] * times for name in names for l in lots[name]]
+        return sum(abs(x) for x in held if x * q > 0), sum(abs(x) for x in held if x * q < 0)
+
+    def means_changed(t: dict, strike: float) -> bool:
+        """A fill under the old name and the old strike of a contract that a split changed: does its price
+        belong to the changed contract (120 call at 25 with the stock at 108) or to an ordinary one?"""
+        stock = _stock_on(splits.get(re.sub(r"\d$", "", t["symbol"])), t["date"][:10])
+        if not stock:
+            return False
+        usual = _usual_vol(splits[re.sub(r"\d$", "", t["symbol"])], t["date"][:10])
+        plain, changed = (_odd({**t, "strike": k}, t["price"], stock, t["date"][:10], usual) for k in (t["strike"], strike))
+        return changed + _SURE < plain
+
+    def typed_after(k: str, m: dict, q: float, day: str, ratio: float, uneven: bool) -> bool | None:
+        """Were contracts held through a split typed in later, in the terms after it? What closed them tells:
+        True or False, None when nothing did and only the prices can tell."""
+        if m.get("root"):
+            return False               # an earlier split has already told
+        strike = float(m["strike"])
+        new = _cents(strike / ratio)
+        if ratio > 1:
+            # Of a 100 and a 200 call through 2 for 1, a 100 call sold later is the former 200 call
+            above = [k2 for k2, m2 in meta.items() if k2 != k and not m2.get("root")
+                     and all(m2[x] == m[x] for x in ("symbol", "expiration", "option_type")) and abs(m2["strike"] / ratio - strike) < 0.011]
+            old_way = closes_of([k], q, day, sides(above, q, 1 if uneven else ratio))
+            if uneven:                 # without a price it does not tell which of the two it was
+                old_way = [t for t in old_way if not t.get("ends")]
+            if old_way:
+                return not (uneven and all(means_changed(t, new) for t in old_way))
+        names = [_inst_key({**m, "symbol": root, "strike": x}) for root, x in
+                 ((m["symbol"], new), (m["symbol"][:5] + "1", new), (m["symbol"][:5] + "1", strike))]
+        return False if closes_of(names, q, day, sides(names, q)) else None
+
+    def changed_contract(m: dict, ratio: float, real: float | None, seen: str = "") -> tuple[str, dict]:
+        """What an uneven split, a reverse split or a spin-off makes of a contract, in terms of the new share."""
+        strike, per = m.get("broker") or (float(m["strike"]), 1.0)     # what the broker shows, its price per new share
+        if real and ratio > 1:         # only a real split upwards changes the strike at the broker
+            new = {**m, "strike": _cents(float(m["strike"]) / ratio), "broker": (_cents(strike / ratio), per)}
+        else:
+            new = {**m, "strike": round(float(m["strike"]) / ratio, 3), "broker": (strike, per * ratio)}
+        new.update(multiplier=round(m["multiplier"] * ratio, 4), estimate=m.get("estimate") or not real)
+        for digit in "123456789":      # AAA1; AAA2 when that is a contract with other terms
+            new["root"] = seen or m["symbol"][:5] + digit
+            nk = _inst_key({**new, "symbol": new["root"]})
+            if seen or nk not in meta or all(meta[nk].get(x) == new[x] for x in ("multiplier", "broker")):
+                break
+        return nk, new
+
+    def known_as(nk: str, new: dict) -> None:
+        at = (new["symbol"], new["expiration"], new["option_type"])
+        same_contract[(*at, _cents(new["broker"][0]))][nk] = (BROKERS, new["broker"][1])
+        same_contract[(*at, _cents(new["strike"]))].setdefault(nk, (PER_SHARE, 1.0))
+
+    def contract_of(t: dict, signed: float) -> tuple[str, float]:
+        """(the changed contract that a fill belongs to, its price per new share), ("", 1.0) for an ordinary one.
+        Brokers write AAA1; people also write the old name, with the new strike or with the old one."""
+        root = t["symbol"]
+        named = re.sub(r"\d$", "", root)
+        at = (named, t["expiration"], t["option_type"])
+        found = next((x for off in (0, 0.01, -0.01) if (x := same_contract.get((*at, _cents(t["strike"] + off))))), {})
+        found = dict(sorted(found.items(), key=lambda x: (x[1][0], meta[x[0]]["root"] != root)))
+        closes = [nk for nk in found if (sum(l[0] for l in lots[nk]) * signed < 0 if not t.get("ends") else lots[nk])]
+        if named == root:
+            if lots[_inst_key(t)] or t["effect"] == "open":
+                return "", 1.0
+            # the old strike: an explicit close can mean nothing else, without that word the price has to say so
+            closes = [nk for nk in closes if found[nk][0] != OLD or t["effect"] == "close" or means_changed(t, meta[nk]["strike"])]
+            return (closes[0], found[closes[0]][1]) if closes else ("", 1.0)
+        for nk in (*closes, *found):
+            return nk, found[nk][1]
+        # First seen after the split: the last uneven one before this day says what it delivers
+        m = {"asset": "option", "symbol": named, "option_type": t["option_type"], "strike": float(t["strike"]),
+             "expiration": t["expiration"], "multiplier": 100.0}
+        for day, ratio in reversed((splits.get(named) or {}).get("splits") or []):
+            real = _plain_ratio(ratio)
+            if day <= t["date"][:10] and not (real and real >= 2 and real == int(real)) and abs(ratio - 1) > 1e-3:
+                ratio = real or ratio
+                before = {**m, "strike": m["strike"] * ratio} if real and ratio > 1 else m
+                nk, new = changed_contract(before, ratio, real, root)
+                if real and ratio > 1:
+                    new.update(strike=m["strike"], broker=(m["strike"], 1.0))
+                adjusted.append({"symbol": named, "day": day, "ratio": ratio, "key": nk, "was": _inst_key(t)})
+                break
+        else:
+            nk, new = _inst_key(t), {**m, "multiplier": float(t.get("multiplier") or 100), "root": root,
+                                     "broker": (m["strike"], 1.0), "estimate": True}
+            adjusted.append({"symbol": named, "day": t["date"][:10], "ratio": None, "key": nk, "was": nk,
+                             "shares": new["multiplier"]})
+        meta.setdefault(nk, new)
+        known_as(nk, new)
+        return nk, new["broker"][1]
+
+    def split(sym: str, day: str, ratio: float, later: float, e: dict) -> None:
+        """A split changes what is held: 10 for 1 makes one call struck at 900 ten calls struck at 90. Any
+        other ratio makes it a contract of its own (brokers write AAA1), kept here in terms of the new share:
+        3 for 2 turns a 120 call into an 80 call on 150 shares, 1 for 10 a 5 call into a 50 call on 10.
+        What Yahoo lists for a spin-off is no split: the shares stay, and a contract follows the price."""
+        nonlocal txn_id
+        if abs(ratio - 1) < 1e-3:
+            return
+        real = _plain_ratio(ratio)
+        ratio = real or ratio
+        whole = int(ratio) if ratio >= 2 and ratio == int(ratio) else 1
+        moves: list[tuple[str, deque, list]] = []
+        for k in [k for k, m in meta.items() if m["symbol"] == sym and lots[k]]:
+            m = meta[k]
+            is_opt = m["asset"] == "option"
+            if is_opt and m["expiration"] < day:
+                continue
+            if not is_opt and not real:
+                adjusted.append({"symbol": sym, "day": day, "ratio": ratio, "key": k})
+                continue
+            stay, move = deque(), []
+            after = typed_after(k, m, sum(l[0] for l in lots[k]), day, ratio, whole == 1) if is_opt and real else None
+            for lot in lots[k]:
+                on = lot[2][:10]
+                close = _stock_on(e, on, adjusted=True)
+                later_on = after if after is not None else _in_new_terms(
+                    m, lot[1], close * later, close * later / ratio, on, _usual_vol(e, on) if is_opt else 0.5)
+                (stay if later_on else move).append(lot)
+            if move:
+                moves.append((k, stay, move))
+        for k, stay, _ in moves:
+            lots[k] = stay
+        for k, _, move in sorted(moves, key=lambda x: float(meta[x[0]].get("strike") or 0)):      # 100 to 50 before 200 to 100
+            m = meta[k]
+            is_opt = m["asset"] == "option"
+            n = whole if is_opt else ratio          # how many there are now for each one before
+            nk, new = k, m
+            if is_opt:
+                if whole == 1:
+                    nk, new = changed_contract(m, ratio, real)
+                else:
+                    new = {**m, "strike": _cents(float(m["strike"]) / ratio)}
+                    if m.get("root"):
+                        new["broker"] = (_cents(m["broker"][0] / ratio), m["broker"][1])
+                    nk = _inst_key({**new, "symbol": new.get("root") or sym})
+                if new.get("root"):
+                    known_as(nk, new)
+                    same_contract[(sym, m["expiration"], m["option_type"], _cents(m["strike"]))].setdefault(nk, (OLD, 1.0))
+                    adjusted.append({"symbol": sym, "day": day, "ratio": ratio, "key": nk, "was": k})
+            meta.setdefault(nk, new)
+            q = sum(l[0] for l in move)
+            px = sum(abs(l[0]) * l[1] for l in move) / abs(q)
+            value = px * abs(q) * m["multiplier"]
+            # the same two rows a broker reports: the journal reads them as one position that goes on
+            for key, qty, p, act in ((k, abs(q), px, "Close"), (nk, abs(q) * n, px * abs(q) * m["multiplier"]
+                                                                / (abs(q) * n * new["multiplier"]), "Open")):
+                sells = (q > 0) == (act == "Close")
+                txns.append(_txn(label, txn_id, key, meta[key], "Receive Deliver", "Forward Split",
+                                 ("Sell" if sells else "Buy") + " to " + act, qty, p, value,
+                                 "Credit" if sells else "Debit", 0.0, day + "T00:00:00", None,
+                                 _split_words(sym, ratio)))
+                txn_id += 1
+            for lot in move:
+                lot[0], lot[1] = lot[0] * n, lot[1] / ratio
+            lots[nk] = deque(sorted([*lots[nk], *move], key=lambda l: l[2]))
+            if is_opt:
+                expires(nk)
+
+    for t in trades:                   # brokers write "Assigned" a day or two after the expiry it belongs to
+        late = t["asset"] == "option" and t["date"][:10] > t["expiration"]
+        add_event(t["expiration"] + "T16:00:00" if late else t["date"], FILL, t)
+    for sym, e in splits.items():
+        for i, (day, ratio) in enumerate(e["splits"]):
+            add_event(day + "T00:00:00", SPLIT, (sym, day, ratio, math.prod(r for _, r in e["splits"][i:]), e))
+
+    while events:
+        _, _, when, kind, t = heapq.heappop(events)
+        if kind == SPLIT:
+            split(*t)
+            continue
+        if kind == EXPIRY:             # whatever is still open
+            k, m = t, meta[t]
+            q, mult = sum(l[0] for l in lots[k]), m["multiplier"]
             if abs(q) < 1e-9:
                 continue
-            intrinsic = _intrinsic_at_expiry(t["symbol"], t["option_type"], float(t["strike"]), t["expiration"])
+            intrinsic = None if m["symbol"] in no_splits_yet else \
+                _intrinsic_at_expiry(m["symbol"], m["option_type"], float(m["strike"]), m["expiration"])
+            if intrinsic is None:      # the price source did not answer: leave it open and ask again later
+                unsettled.append(k)
+                continue
             value = intrinsic * abs(q) * mult
             # long position receives intrinsic, short pays it
             signed_cash = value if q > 0 else -value
@@ -531,12 +881,25 @@ def replay_trades(trades: list[dict], key, today: date | None = None, label: str
             txns.append(_txn(label, txn_id, k, meta[k], "Receive Deliver", "Expiration",
                              "Sell to Close" if q > 0 else "Buy to Close", abs(q), intrinsic, value,
                              "Credit" if signed_cash >= 0 else "Debit", 0.0, when, None,
-                             f"Expired {t['symbol']} {t['expiration']} {t['strike']}{t['option_type']} "
+                             f"Expired {m.get('root') or m['symbol']} {m['expiration']} {m['strike']}{m['option_type']} "
                              f"(settled at estimated intrinsic {intrinsic:.2f})"))
             txn_id += 1
+            if m.get("estimate"):      # after a spin-off nobody here knows what the other company's shares were worth
+                estimated.append(_inst_key({**m, "symbol": m["root"], "strike": m["broker"][0]}))      # the broker's name for it
             continue
+        k = _inst_key(t)
+        mult = float(t.get("multiplier") or (100 if t["asset"] == "option" else 1))
         signed = t["qty"] if t["side"] == "buy" else -t["qty"]
+        nk, per = contract_of(t, signed) if t["asset"] == "option" else ("", 1.0)
+        if nk:                         # a contract that a split changed, as the broker names it
+            k, mult, t = nk, meta[nk]["multiplier"], {**t, "symbol": meta[nk]["symbol"], "price": t["price"] / per}
+        meta.setdefault(k, {"asset": t["asset"], "symbol": t["symbol"], "option_type": t.get("option_type"),
+                            "strike": t.get("strike"), "expiration": t.get("expiration"), "multiplier": mult})
+        if t["asset"] == "option":
+            expires(k)
         cur = sum(l[0] for l in lots[k])
+        if t.get("ends") and cur * signed > 0:
+            signed = -signed           # "Expired" or "Assigned" with a quantity that has no sign
         eff = t["effect"]
         if eff == "auto":
             eff = "close" if (cur != 0 and (cur > 0) != (signed > 0)) else "open"
@@ -564,7 +927,8 @@ def replay_trades(trades: list[dict], key, today: date | None = None, label: str
             else:
                 lots[k].append([remaining, t["price"], t["date"], oid])
         action = ("Buy" if signed > 0 else "Sell") + (" to Open" if eff == "open" else " to Close")
-        txns.append(_txn(label, txn_id, k, meta[k], "Trade", action, action, t["qty"], t["price"],
+        txns.append(_txn(label, txn_id, k, meta[k], "Receive Deliver" if t.get("ends") or t.get("delivered") else "Trade",
+                         t.get("ends") or action, action, t["qty"], t["price"],
                          t["qty"] * t["price"] * mult, "Debit" if signed > 0 else "Credit", t["fees"],
                          t["date"], oid, t.get("note") or ""))
         txn_id += 1
@@ -577,24 +941,233 @@ def replay_trades(trades: list[dict], key, today: date | None = None, label: str
         cost = sum(abs(l[0]) * l[1] for l in dq)
         positions[k] = {**meta[k], "qty": q, "avg": cost / max(abs(q), 1e-9),
                         "opened": min(l[2] for l in dq), "order_id": dq[-1][3]}
-    starting = hc.get("manual_starting_cash")
     try:
-        starting_cash = float(starting) if str(starting).strip() not in ("", "0", "0.0") else None
+        starting_cash = hc.number(hc.get("manual_starting_cash")) or None
     except ValueError:
         starting_cash = None
     if starting_cash is None:
         # smallest account that could have funded these trades
         running, low = 0.0, 0.0
         for tx in txns:
+            if tx["transaction-sub-type"] == "Forward Split":
+                continue               # no money moves
             v = float(tx["net-value"]) * (1 if tx["net-value-effect"] == "Credit" else -1)
             running += v
             low = min(low, running)
-        starting_cash = -low
+        starting_cash = 0.0 - low
     value = {"transactions": txns, "positions": positions, "cash": starting_cash + cash,
-             "starting_cash": starting_cash, "realized": realized, "orphan_closes": orphans}
+             "starting_cash": starting_cash, "realized": realized, "orphan_closes": orphans,
+             "unsettled": unsettled, "estimated": estimated, "adjusted": [a for a in adjusted if a["key"] in positions]}
     with _lock:
-        _state_cache["key"], _state_cache["value"] = key, value
+        _adjusted_contracts.clear()
+        _adjusted_contracts.update({k: p for k, p in positions.items() if p.get("root")})
+        if not unsettled:
+            _state_cache.update(key=key, value=value, until=time.time() + (60 if no_splits_yet else _SPLITS_FRESH))
     return value
+
+
+# ---------------------------------------------------------------------------
+# Stock splits. Fills keep the price and the strike of their day; what is held changes with a split.
+# ---------------------------------------------------------------------------
+_SPLITS_FRESH = 4 * 3600               # a stock that is still held is asked about again after this
+_SPLITS_REST = 600                     # after an answer that failed
+WAIT_FOR_SPLITS = False                # True in a short-lived process (fetch_trades.py): it has no later
+_splits_busy = threading.Lock()
+_splits_failed: dict[str, float] = {}
+
+
+def _held_spans(trades: list[dict], today: date) -> dict[str, tuple[str, str]]:
+    """Stock -> the first and the last day on which a position in it was held overnight."""
+    held: dict[str, float] = defaultdict(float)
+    since: dict[str, tuple] = {}
+    spans: dict[str, tuple[str, str]] = {}
+
+    def add(sym: str, start: str, end: str) -> None:
+        if end > start:
+            a, b = spans.get(sym, (start, end))
+            spans[sym] = (min(a, start), max(b, end))
+
+    for t in trades:
+        if _is_index(t["symbol"]):
+            continue
+        k, day, sym = _inst_key(t), t["date"][:10], t["symbol"]
+        since_day = day
+        if t["asset"] == "option" and sym[-1:].isdigit():      # AAA1: a split before it was bought says what it delivers
+            sym, since_day = sym[:-1], (date.fromisoformat(day) - timedelta(days=1100)).isoformat()
+        signed = t["qty"] if t["side"] == "buy" else -t["qty"]
+        now = held[k] + signed
+        if t["effect"] == "close" and (held[k] * signed >= 0 or now * held[k] < 0):
+            now = held[k] if held[k] * signed >= 0 else 0.0
+        if abs(held[k]) < 1e-9 < abs(now):
+            since[k] = (sym, since_day, t.get("expiration") or "9999")
+        elif abs(now) < 1e-9 and k in since:
+            add(sym, since.pop(k)[1], day)
+        held[k] = now
+    for sym, start, exp in since.values():
+        add(sym, start, min(exp, today.isoformat()))
+    return spans
+
+
+def _plain_ratio(r: float) -> float | None:
+    """The split behind Yahoo's number: 10.0, 1.5, 1/30 for 0.0333. None for a spin-off, which Yahoo lists as
+    a split too (IBM 1.046 for Kyndryl, GE 1.281) although nobody got more IBM shares for it."""
+    x = max(r, 1 / r)
+    near = next((n / q for q in (1, 2, 3, 4) for n in [round(x * q)] if abs(x - n / q) < 5e-4 * (1 if r > 1 else x)), None)
+    if r > 1:
+        return near
+    return 1 / (near or x)             # fewer shares than before is never a spin-off
+
+
+def _split_words(sym: str, r: float) -> str:
+    plain = _plain_ratio(r)
+    if not plain:
+        return f"{sym} {r:g}: a spin-off or a stock dividend"
+    x = max(plain, 1 / plain)
+    q = next((q for q in (1, 2, 3, 4) if abs(x * q - round(x * q)) < 1e-6), 1)
+    return f"{round(x * q)} for {q} split of {sym}" if r > 1 else f"{q} for {x * q:g} reverse split of {sym}"
+
+
+_SURE = 0.35                           # how much less odd the unusual reading has to be (a factor of 1.4 in volatility)
+
+
+def _cents(x: float) -> float:
+    """A strike after a split, as OCC rounds it: 125 through 3 for 2 is 83.33 (memo 49242)."""
+    return math.floor(x * 100 + 0.5) / 100
+
+
+def _stock_on(e: dict | None, day: str, adjusted: bool = False) -> float:
+    """What the stock cost at the close of a day, or of the last one before it; 0 when not known. Yahoo
+    divides its prices by every later split: `adjusted` leaves them like that."""
+    prices = (e or {}).get("prices") or {}
+    d = max((d for d in prices if d <= day), default=None)
+    return 0.0 if d is None else prices[d] * (1.0 if adjusted else math.prod(r for on, r in e["splits"] if on > day))
+
+
+def _usual_vol(e: dict, day: str) -> float:
+    """The stock's own volatility in the three months around a day, 50 % when there are too few prices."""
+    days = sorted(e.get("prices") or {})
+    at = sum(d <= day for d in days)
+    px = [e["prices"][d] for d in days[max(at - 45, 0):at + 15]]
+    moves = [math.log(b / a) for a, b in zip(px, px[1:]) if a > 0 and b > 0]
+    if len(moves) < 15:
+        return 0.5
+    return min(max(math.sqrt(sum(x * x for x in moves) / len(moves) * 252), 0.12), 2.0)
+
+
+def _odd(m: dict, price: float, stock: float, day: str, usual: float) -> float:
+    """How unusual a price is for an option with the stock at `stock`: the distance between its implied and
+    the usual volatility, as a logarithm. Infinite for a price that the option cannot have."""
+    k, call = float(m["strike"]), m["option_type"] == "C"
+    worth = max(stock - k if call else k - stock, 0.0)
+    if not 0.8 * worth <= price <= (stock if call else k):
+        return math.inf
+    years = max((date.fromisoformat(m["expiration"]) - date.fromisoformat(day)).days, 1) / 365
+    off = math.log(zeus_payoff.implied_vol(stock, k, years, 0.04, price, m["option_type"]) / usual)
+    if not worth:
+        return abs(off)
+    # In the money it can be little more than its worth now. Less than that is odd: the stock only moved a bit since.
+    return max(off, 0.0) + 5 * max(math.log(worth / price), 0.0)
+
+
+def _in_new_terms(m: dict, price: float, old: float, new: float, day: str, usual: float = 0.5) -> bool:
+    """Was a fill from before a split typed in later, in the terms after it? `old` and `new` are the stock's
+    price on that day before and after the split; 0 when the day is not known. An 85 put for 2.00 is usual
+    with the stock at 95 (volatility 45 %) and absurd at 948 (280 %). A broker's file is always in the old
+    terms, so the new ones have to fit clearly better."""
+    if not old or not price or 1 / 1.3 < old / new < 1.3:
+        return False
+    if m["asset"] != "option":
+        return abs(math.log(price / new)) < abs(math.log(price / old))
+    return _odd(m, price, new, day, usual) + _SURE < _odd(m, price, old, day, usual)
+
+
+def _splits_path() -> Path:
+    return hc.home() / "splits.json"
+
+
+def _read_splits() -> dict:
+    try:
+        data = json.loads(_splits_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _splits_for(spans: dict[str, tuple[str, str]]) -> tuple[dict, set]:
+    """({stock: {"splits": [[day, new per old]], "prices": {day: close}}}, the stocks not known yet).
+    Reads what is stored and asks Yahoo for the rest in the background, so no page waits for it."""
+    if not spans:
+        return {}, set()
+    out, waiting, ask = _stored_splits(spans)
+    if ask and _splits_busy.acquire(blocking=False):
+        if WAIT_FOR_SPLITS:
+            _ask_splits(ask)
+            return _stored_splits(spans)[:2]
+        threading.Thread(target=_ask_splits, args=(ask,), daemon=True, name="zeus-splits").start()
+    return out, waiting
+
+
+def _stored_splits(spans: dict[str, tuple[str, str]]) -> tuple[dict, set, dict]:
+    """What splits.json says: (known, not known yet, to be asked: {stock: since})."""
+    known, now = _read_splits(), time.time()
+    out, waiting, ask = {}, set(), {}
+    for sym, (start, end) in spans.items():
+        e = known.get(sym)
+        if e and e["from"] <= start and ("prices" in e or not e["splits"]):
+            out[sym] = {**e, "splits": [x for x in e["splits"] if x[0] > start]}
+            if e["to"] > end or now - e["asked"] < _SPLITS_FRESH:
+                continue
+        else:
+            waiting.add(sym)
+        if now - _splits_failed.get(sym, 0) > _SPLITS_REST:
+            ask[sym] = start
+    return out, waiting, ask
+
+
+def _ask_splits(ask: dict[str, str]) -> None:
+    """One short question to Yahoo per stock. Runs with _splits_busy held and lets go of it."""
+    try:
+        new = {}
+        for sym, start in ask.items():
+            try:
+                new[sym] = _fetch_splits(sym, start)
+                _splits_failed.pop(sym, None)
+            except Exception:
+                _splits_failed[sym] = time.time()
+        if not new:
+            return
+        with _lock:
+            p, data = _splits_path(), _read_splits()
+            changed = any((data.get(k) or {}).get("splits") != e["splits"] for k, e in new.items())
+            data.update(new)
+            tmp = p.with_suffix(f".{os.getpid()}.tmp")     # the journal's process writes it too
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(p)
+            if changed:
+                _invalidate()
+    finally:
+        _splits_busy.release()
+
+
+def _fetch_splits(sym: str, start: str) -> dict:
+    """The splits since `start` and, when there are any, the closes (Yahoo divides them by every later split)."""
+    today = _ny_today()
+    e = {"from": start, "to": today.isoformat(), "asked": time.time(), "splits": [], "prices": {}}
+    try:
+        h = _yf().Ticker(_ysym(sym)).history(start=(date.fromisoformat(start) - timedelta(days=90)).isoformat(),
+                                             end=(today + timedelta(days=1)).isoformat(), auto_adjust=False,
+                                             raise_errors=True)
+    except Exception as err:
+        if any(c.__name__ == "YFTickerMissingError" for c in type(err).__mro__):
+            return e                   # Yahoo has no such stock
+        raise
+    if "Stock Splits" not in h:
+        return e
+    rows = [(when.date().isoformat(), float(px), float(r)) for when, px, r in zip(h.index, h["Close"], h["Stock Splits"])]
+    e["splits"] = [[d, r] for d, _, r in rows if r > 0 and r != 1]
+    if e["splits"]:
+        e["prices"] = {d: round(px, 4) for d, px, _ in rows if px == px and px > 0}
+    return e
 
 
 def _txn(label, tid, key, meta, ttype, subtype, action, qty, price, value, effect, fees, when, oid, desc):
@@ -627,7 +1200,8 @@ _INDEX_MAP = {"VIX": "^VIX", "SPX": "^GSPC", "NDX": "^NDX", "RUT": "^RUT", "DJX"
               "VVIX": "^VVIX", "TNX": "^TNX", "XSP": "^XSP"}
 
 
-def _cached(key, ttl, fn):
+def _cached(key, ttl, fn, complete=None):
+    """fn() kept for ttl seconds. An answer that is not `complete` (a source that refused) is asked for again after a minute."""
     now = time.time()
     with _lock:
         hit = _cache.get(key)
@@ -635,7 +1209,7 @@ def _cached(key, ttl, fn):
             return hit[1]
     val = fn()
     with _lock:
-        _cache[key] = (now, val)
+        _cache[key] = (now if complete is None or complete(val) else now - ttl + 60, val)
     return val
 
 
@@ -838,7 +1412,7 @@ def _yahoo_book(und: str) -> dict | None:
     spot = _free_equity_quote(u).get("last") or 0
     if not spot:
         return None
-    today = date.today()
+    today = _ny_today()
     rows = {}
     window = [e for e in expirations(u) if 15 <= (date.fromisoformat(e) - today).days <= 110]
     picks = []
@@ -884,7 +1458,7 @@ def _cboe_strikes(und: str) -> dict:
     if not book:
         return {}
     roots = set(_cboe_roots(und))
-    today = date.today().strftime("%y%m%d")
+    today = _ny_today().strftime("%y%m%d")
     out: dict = defaultdict(set)
     for (root, ymd, _cp, k) in book["rows"]:
         if root in roots and ymd >= today:
@@ -907,7 +1481,7 @@ def _broker_strikes(und: str) -> dict:
     if b is None or _is_index(und):
         return {}
     try:
-        return {e: k for e, k in b.strikes(und).items() if e >= date.today().isoformat()}
+        return {e: k for e, k in b.strikes(und).items() if e >= _ny_today().isoformat()}
     except Exception as e:
         _broker_failed(b, e)
         return {}
@@ -922,7 +1496,7 @@ def expirations(und: str) -> list[str]:
             return list(_yf().Ticker(_ysym(und)).options or [])
         except Exception:
             return []
-    return _cached(("exps", und.upper()), 3600, fetch)
+    return _cached(("exps", und.upper()), 3600, fetch, bool)
 
 
 def _clean_iv(iv: float) -> float:
@@ -955,15 +1529,48 @@ def option_quote(occ: str) -> dict:
     if not p:
         return {}
     key = occ_symbol(p["underlying"], p["expiration"], p["type"], p["strike"])
-    out = _option_quote_now(p, key)
+    held = _adjusted_contracts.get(key)
+    out = _adjusted_quote(held) if held else _option_quote_now(p, key)
     now = time.time()
-    if out.get("bid") or out.get("ask") or out.get("last"):
+    if out.get("bid") or out.get("ask") or out.get("last") or (held and out):       # an estimate of 0 is a price
         with _lock:
             _last_option_quote[key] = (now, dict(out))
         return out
     with _lock:
         kept = _last_option_quote.get(key)
     return dict(kept[1]) if kept and now - kept[0] < _KEEP_OPTION_QUOTE else out
+
+
+def _adjusted_quote(m: dict) -> dict:
+    """A contract that a 3 for 2 split, a reverse split or a spin-off made different: nobody quotes it for
+    free, so it is priced from the stock and the volatility of the ordinary contract with the nearest strike."""
+    stock = equity_quote(m["symbol"])
+    spot, before = stock.get("last") or 0, stock.get("prev_close") or 0
+    if not spot:
+        return {}
+    k, cp, iv, gap = float(m["strike"]), m["option_type"], 0.0, 0.0
+    years = max((date.fromisoformat(m["expiration"]) - _ny_today()).days, 0.5) / 365
+    try:
+        calls, puts = _chain(m["symbol"], m["expiration"])
+        df = calls if cp == "C" else puts
+        if df is not None and not df.empty:
+            near = float(df.iloc[(df["strike"] - k).abs().argsort()[:1]]["strike"].iloc[0])
+            q = _option_quote_now({"underlying": m["symbol"], "expiration": m["expiration"], "type": cp, "strike": near},
+                                  occ_symbol(m["symbol"], m["expiration"], cp, near))
+            iv = q.get("iv") or 0.0
+            iv = iv if 0.01 < iv < 5 else 0.4
+            if q.get("bid") and q.get("ask"):      # dividends, interest, early exercise: what the formula leaves out
+                gap = (q["bid"] + q["ask"]) / 2 - zeus_payoff.bsm_price(spot, near, years, 0.04, iv, cp)
+    except Exception:
+        pass
+    iv = iv or 0.4
+
+    def worth(stock: float, years: float) -> float:
+        return round(max(zeus_payoff.bsm_price(stock, k, years, 0.04, iv, cp) + gap, stock - k if cp == "C" else k - stock, 0.0), 4)
+    g = zeus_payoff.bsm_greeks(spot, k, years, 0.04, iv, cp)
+    return {"bid": 0.0, "ask": 0.0, "last": worth(spot, years), "iv": iv, "volume": 0, "oi": 0,
+            "prev_close": worth(before or spot, years + 1 / 365),
+            **{x: g[x] for x in ("delta", "gamma", "theta", "vega")}}
 
 
 def _option_quote_now(p: dict, key: str) -> dict:
@@ -1013,19 +1620,48 @@ def _option_quote_now(p: dict, key: str) -> dict:
     return out
 
 
-def _intrinsic_at_expiry(und: str, cp: str, strike: float, exp: str) -> float:
-    def fetch():
+def _close_at_expiry(und: str, exp: str) -> float | None:
+    """What the stock really closed at on `exp`; 0.0 when Yahoo knows no such stock. Yahoo divides old
+    prices by every later split (NVDA closed 2024-06-07 at 1208.88 and reads 120.89 since the 10:1 split
+    of 06-10), while the strike is still the old one, so the later splits are multiplied back."""
+    d = date.fromisoformat(exp)
+    try:
+        h = _yf().Ticker(_ysym(und)).history(start=(d - timedelta(days=6)).isoformat(), auto_adjust=False,
+                                             end=(_ny_today() + timedelta(days=1)).isoformat(),
+                                             raise_errors=True)
+    except Exception as e:
+        # A stock that no longer exists is an answer. Anything else is a source that is down.
+        if any(c.__name__ == "YFTickerMissingError" for c in type(e).__mro__):
+            return 0.0
+        raise
+    close, factor = None, 1.0
+    splits = h["Stock Splits"] if "Stock Splits" in h else [0.0] * len(h)
+    for when, px, split in zip(h.index, h["Close"], splits):
+        day = when.date() if hasattr(when, "date") else d
+        if day <= d:
+            close = float(px) if px == px else close
+        elif split and split == split:
+            factor *= float(split)
+    return None if close is None else close * factor
+
+
+def _intrinsic_at_expiry(und: str, cp: str, strike: float, exp: str) -> float | None:
+    """What the option was worth at expiry, or None when the price cannot be fetched now."""
+    key, now = ("expclose", und.upper(), exp), time.time()
+    with _lock:
+        hit = _cache.get(key)
+    if hit and now - hit[0] < (60 if hit[1] is None else 86400 * 30):
+        px = hit[1]
+    else:
         try:
-            d = date.fromisoformat(exp)
-            h = _yf().Ticker(_ysym(und)).history(start=(d - timedelta(days=6)).isoformat(),
-                                                 end=(d + timedelta(days=1)).isoformat(), auto_adjust=False)
-            if h is None or h.empty:
-                return None
-            return float(h["Close"].iloc[-1])
+            px = _close_at_expiry(und, exp)
         except Exception:
-            return None
-    px = _cached(("expclose", und.upper(), exp), 86400 * 30, fetch)
+            px = None
+        with _lock:
+            _cache[key] = (now, px)    # a failure is asked again after a minute, not after 30 days
     if px is None:
+        return None
+    if px <= 0:                        # the stock is gone from Yahoo
         return 0.0
     return max(px - strike, 0.0) if cp == "C" else max(strike - px, 0.0)
 
@@ -1068,7 +1704,7 @@ def _metrics(sym: str) -> dict:
         try:
             exps = [] if "implied-volatility-index" in out else expirations(sym)
             if exps:
-                target = date.today() + timedelta(days=30)
+                target = _ny_today() + timedelta(days=30)
                 exp = min(exps, key=lambda e: abs((date.fromisoformat(e) - target).days))
                 calls, puts = _chain(sym, exp)
                 spot = equity_quote(sym).get("last") or 0
@@ -1099,7 +1735,7 @@ def _metrics(sym: str) -> dict:
                     ed = v
             if ed is not None:
                 ed = ed if isinstance(ed, date) else datetime.fromisoformat(str(ed)[:10]).date()
-                if ed >= date.today() - timedelta(days=1):
+                if ed >= _ny_today() - timedelta(days=1):
                     out["earnings"] = {"expected-report-date": ed.isoformat(), "time-of-day": ""}
         except Exception:
             pass
@@ -1112,7 +1748,7 @@ def _nested_chain(und: str) -> dict:
         by_exp = _cboe_strikes(und) or _broker_strikes(und)
         if not by_exp:                                   # Yahoo: one request per expiration
             for e in expirations(und):
-                if (date.fromisoformat(e) - date.today()).days > 400:
+                if (date.fromisoformat(e) - _ny_today()).days > 400:
                     continue
                 calls, puts = _chain(und, e)
                 by_exp[e] = set(([] if calls is None else list(calls["strike"])) +
@@ -1120,11 +1756,11 @@ def _nested_chain(und: str) -> dict:
         items = []
         for e in sorted(by_exp):
             d = date.fromisoformat(e)
-            if not 0 <= (d - date.today()).days <= 400:
+            if not 0 <= (d - _ny_today()).days <= 400:
                 continue
             strikes = sorted(by_exp[e])
             items.append({
-                "expiration-date": e, "days-to-expiration": (d - date.today()).days,
+                "expiration-date": e, "days-to-expiration": (d - _ny_today()).days,
                 "expiration-type": "Regular" if (d.weekday() == 4 and 15 <= d.day <= 21) else "Weekly",
                 "settlement-type": "PM",
                 "strikes": [{"strike-price": f"{k:.3f}".rstrip("0").rstrip("."),
@@ -1135,7 +1771,11 @@ def _nested_chain(und: str) -> dict:
         return {"data": {"items": [{"underlying-symbol": und.upper(), "root-symbol": und.upper(),
                                     "option-chain-type": "Standard", "shares-per-contract": 100,
                                     "expirations": items}]}}
-    return _cached(("nested", und.upper()), 600, fetch)
+
+    def complete(d: dict) -> bool:
+        exps = d["data"]["items"][0]["expirations"]
+        return bool(exps) and all(e["strikes"] for e in exps)
+    return _cached(("nested", und.upper()), 600, fetch, complete)
 
 
 # ---------------------------------------------------------------------------
@@ -1159,31 +1799,47 @@ def _opened_map(st: dict) -> dict:
     return {k: _iso_tt(p["opened"]) for k, p in (st.get("positions") or {}).items() if p.get("opened")}
 
 
+def _whole(x: float) -> float:
+    return int(x) if float(x).is_integer() else x
+
+
 def positions_payload() -> list[dict]:
+    from zeus_brokers import price_text
     b = _account_broker()
     if b is not None:
         try:
-            opened = _opened_map(replay())
+            st = replay()
         except Exception:
-            opened = {}
-        return b.tt_positions(opened)
+            st = {}
+        items = b.tt_positions(_opened_map(st))
+        for it in items:               # AAPL1: the fills and the split say how many shares it delivers
+            p = (st.get("positions") or {}).get(it["symbol"]) or {}
+            if p.get("root") and p["multiplier"] != it["multiplier"]:
+                if b.name == "public":     # its average price and its close were worked out from amounts for 100 shares
+                    scale = it["multiplier"] / p["multiplier"]
+                    it["average-open-price"] = f"{float(it['average-open-price']) * scale:.4f}"
+                    if it.get("close-price") and it.get("mark"):
+                        now = float(it["mark"])
+                        it["close-price"] = price_text(now - (now - float(it["close-price"])) * scale)
+                it["multiplier"] = _whole(p["multiplier"])
+        return items
     st = replay()
     out = []
     for k, p in st["positions"].items():
         q = p["qty"]
         is_opt = p["asset"] == "option"
-        prev = 0.0
-        if is_opt:
-            oq = option_quote(k)
-            prev = oq.get("prev_close") or _mark(oq.get("bid", 0), oq.get("ask", 0), oq.get("last", 0))
-        else:
-            prev = equity_quote(p["symbol"]).get("prev_close", 0)
+        oq = option_quote(k) if is_opt else equity_quote(p["symbol"])
+        now = _mark(oq.get("bid") or 0, oq.get("ask") or 0, oq.get("last") or 0) if is_opt else oq.get("last")
+        # None: nobody answered. A zero would say that the position has lost all it cost; only an estimate can be
+        # zero. Today's price goes into "mark": as the close it would make today's profit 0.
+        none = 0.0 if p.get("root") and oq else None
+        close, now = oq.get("prev_close") or none, now or none
         opened = _iso_tt(p["opened"])
         item = {
             "account-number": ACCOUNT, "symbol": k, "instrument-type": "Equity Option" if is_opt else "Equity",
             "underlying-symbol": p["symbol"], "quantity": abs(q) if not float(abs(q)).is_integer() else int(abs(q)),
-            "quantity-direction": "Long" if q > 0 else "Short", "close-price": f"{prev:.4f}",
-            "average-open-price": f"{p['avg']:.4f}", "multiplier": int(p["multiplier"]),
+            "quantity-direction": "Long" if q > 0 else "Short", "close-price": price_text(close), "mark": price_text(now),
+            "average-open-price": f"{p['avg']:.4f}", "multiplier": _whole(p["multiplier"]),
             "cost-effect": "Debit" if q > 0 else "Credit", "created-at": opened, "updated-at": opened,
             "is-suppressed": False, "is-frozen": False, "realized-day-gain": "0.0", "realized-today": "0.0",
         }
@@ -1201,13 +1857,16 @@ def balances_payload() -> dict:
     if b is not None:
         return b.tt_balances()
     st = replay()
-    mv = 0.0
+    mv, missing = 0.0, []
     for k, p in st["positions"].items():
         if p["asset"] == "option":
             oq = option_quote(k)
             px = _mark(oq.get("bid", 0), oq.get("ask", 0), oq.get("last", 0))
         else:
             px = equity_quote(p["symbol"]).get("last", 0)
+        if not px and not (p["asset"] == "option" and (oq.get("prev_close") or (p.get("root") and oq))):
+            missing.append(k)          # no quote: count it at cost, which is nearer than nothing
+            px = p["avg"]
         mv += p["qty"] * px * p["multiplier"]
     cash = st["cash"]
     nlv = cash + mv
@@ -1215,7 +1874,7 @@ def balances_payload() -> dict:
             "long-equity-value": f"{max(mv, 0):.2f}", "derivative-buying-power": f"{max(cash, 0):.2f}",
             "equity-buying-power": f"{max(cash, 0):.2f}", "maintenance-requirement": "0.00",
             "day-trading-buying-power": f"{max(cash, 0):.2f}", "realized-profit-loss": f"{st['realized']:.2f}",
-            "starting-cash": f"{st['starting_cash']:.2f}"}
+            "starting-cash": f"{st['starting_cash']:.2f}", "prices-missing": missing}
 
 
 def _warm(equities: list[str], options: list[str]) -> None:
@@ -1311,7 +1970,10 @@ def summary() -> dict:
     st = replay()
     return {"source": "manual", "trades": len(load_trades()), "sample": sample_count(), "open_positions": len(st["positions"]),
             "cash": round(st["cash"], 2), "starting_cash": round(st["starting_cash"], 2),
-            "realized": round(st["realized"], 2), "orphan_closes": len(st.get("orphan_closes") or [])}
+            "realized": round(st["realized"], 2), "orphan_closes": len(st.get("orphan_closes") or []),
+            "unsettled": st.get("unsettled") or [], "adjusted": st.get("adjusted") or [],
+            "estimated": st.get("estimated") or [], "error": store_error(),
+            "damaged": sum(1 for t in load_trades() if t.get("damaged"))}
 
 
 def free_test() -> dict:
@@ -1342,7 +2004,7 @@ SAMPLE_CASH = "50000"
 
 def _sample_contract(book: dict, und: str, cp: str, target: float, dte_lo: int, dte_hi: int, exp: str | None = None):
     """(expiration ISO, strike, mid) of the listed contract nearest `target` in the DTE window, or None."""
-    today = date.today()
+    today = _ny_today()
     best = None
     for (root, ymd, c, k), row in book["rows"].items():
         if root != und or c != cp:
@@ -1369,7 +2031,7 @@ def _sample_contract(book: dict, und: str, cp: str, target: float, dte_lo: int, 
 
 def sample_trades() -> list[dict]:
     """Build the sample portfolio from live free quotes. Raises if the quotes can't be fetched."""
-    today = date.today()
+    today = _ny_today()
 
     def when(days_ago: int, hhmm: str = "10:30") -> str:
         d = today - timedelta(days=days_ago)
@@ -1469,8 +2131,8 @@ def sample_count() -> int:
 def load_sample() -> dict:
     trades = sample_trades()
     with _lock:
-        cur = [t for t in load_trades() if not str(t.get("id", "")).startswith(SAMPLE_PREFIX)]
-        save_trades(sorted(cur + trades, key=lambda t: (t.get("date", ""), t.get("id", ""))))
+        cur = [t for t in _read_trades() if not str(t.get("id", "")).startswith(SAMPLE_PREFIX)]
+        save_trades(sorted(cur + trades, key=lambda t: t.get("date", "")))
     # a round starting balance, so buying power and position sizes look like a real account
     cash_set = False
     if str(hc.get("manual_starting_cash") or "0").strip() in ("", "0", "0.0"):
@@ -1483,7 +2145,7 @@ def load_sample() -> dict:
 
 def remove_sample() -> dict:
     with _lock:
-        cur = load_trades()
+        cur = _read_trades()
         keep = [t for t in cur if not str(t.get("id", "")).startswith(SAMPLE_PREFIX)]
         save_trades(keep)
     marker = hc.home() / "sample_cash"

@@ -3,7 +3,7 @@
 - **Bull Call**(方向=多):35-45 DTE(目标 40),优先月期权(expiration-type=Regular);
   腿型:ATM 长腿 / 短腿 +10%(默认主)或 +5%(可选);默认取更宽的 +10%。
 - **Bear**(方向=空):只提示方向(看空),**不推荐开单**(作者设置);不生成 spread_rec。
-- 方向判定 = 票面证据投票:触支撑/SSP多达标/edge显著多 → bull;
+- 方向判定 = 票面证据投票:触支撑(收盘没跌破)/SSP多达标/edge显著多 → bull;
   触阻力/SSP空达标/edge显著空 → bear;平票不推荐。
 - 财报日落在到期日之前 → ⚠️ earnings_warn(财报横跨持仓期)。
 - 只对排序后 TOP_N 票拉链(REST 有 TTL 缓存);任何失败跳过该票,绝不抛。
@@ -99,7 +99,7 @@ def direction_of(row: dict) -> Optional[str]:
     t = row.get("touch")
     if t:
         if t.get("kind") == "sup":
-            bull += 1
+            bull += not t.get("broke")      # the close fell through it: no vote, as in the score
         elif t.get("kind") in ("res", "inside"):
             bear += 1
     ssp = row.get("ssp") or {}

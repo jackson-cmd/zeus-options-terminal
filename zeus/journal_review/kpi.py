@@ -21,10 +21,15 @@ CASH_FLOOR_PCT = 40.0       # 铁律:现金 ≥40%
 
 
 def _close_by_trade_id(closes: list[dict]) -> dict:
-    """closes 按 trade_id 建索引。已用真实数据核实 entries_open/close 按 trade_id
-    是干净的 1:1(无部分平仓导致的一对多),跟 trade_journal/journal_stats.build_trades
-    的连接口径一致。"""
-    return {c["trade_id"]: c for c in closes if c.get("trade_id")}
+    """已经全部平掉的交易:trade_id → 最后一条平仓记录。分批平仓时一笔交易有好几条平仓记录,
+    还剩一部分没平的(trade_closed 为 False)不算平仓,仍然在场内。口径和
+    trade_journal/journal_stats.build_trades 一致。"""
+    out: dict = {}
+    for c in closes:
+        tid = c.get("trade_id")
+        if tid and c.get("trade_closed", True) and (c.get("close_date") or "") >= (out.get(tid, {}).get("close_date") or ""):
+            out[tid] = c
+    return out
 
 
 def positions_snapshot(opens: list[dict], closes: list[dict]) -> list[dict]:

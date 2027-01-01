@@ -13,9 +13,9 @@ from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, JSONResponse
 
 try:  # 包内相对导入(server 走这);直跑脚本时退回同目录导入
-    from . import external, page, scanner, spreads, backtest
+    from . import engine, external, page, scanner, spreads, backtest
 except ImportError:
-    import external, page, scanner, spreads, backtest  # type: ignore
+    import engine, external, page, scanner, spreads, backtest  # type: ignore
 
 import datetime as _dt
 import json as _json
@@ -122,7 +122,7 @@ def _digest_news(ticker: str, days: int = 6, limit: int = 30) -> list:
 
 
 # The interface-language switch (中文 / 双语 / English) and its bilingual-label styles.
-ZEUS_SHELL = '<link rel="stylesheet" href="/static/zeus.css"><script src="/static/zeus.js"></script>'
+ZEUS_SHELL = '<link rel="stylesheet" href="/static/zeus_ui.css"><link rel="stylesheet" href="/static/zeus.css"><script src="/static/zeus.js"></script>'
 ZEUS_HEAD = '<head><script src="/static/zeus_lang.js"></script>'   # zt / ztt before the page's own scripts
 
 
@@ -131,13 +131,44 @@ def ta_page():
     return HTMLResponse(page.PAGE_HTML.replace("<head>", ZEUS_HEAD, 1).replace("</body>", ZEUS_SHELL + "</body>", 1))
 
 
+def last_close_day() -> str | None:
+    """The latest trading day whose close has passed, US Eastern, holidays and early closes counted.
+    Daily prices that end before it are stale."""
+    try:
+        from heatmap import session
+        d = session.last_rth_close_date()
+        return d.isoformat() if d else None
+    except Exception:
+        return None
+
+
+def _close_ts(day: str) -> float:
+    """When the daily bar of that day is final: 16:15 New York time."""
+    from zoneinfo import ZoneInfo
+    return _dt.datetime.combine(_dt.date.fromisoformat(day), _dt.time(16, 15), ZoneInfo("America/New_York")).timestamp()
+
+
+def _with_price_days(d: dict) -> dict:
+    """Add the day the scan's prices are from (price_date) and the last close there is (due). A stock whose
+    download failed keeps its older prices: its row says which day they are from (price_day)."""
+    day = lambda r: ((r.get("spark") or {}).get("dates") or [None])[-1]
+    newest = max((x for x in map(day, d.get("rows") or []) if x), default=None)
+    rows = [{**r, "price_day": day(r)} if day(r) and day(r) != newest else r for r in d.get("rows") or []]
+    try:
+        final = _dt.datetime.fromisoformat(d["generated_at"]).timestamp() >= _close_ts(newest)
+    except Exception:
+        final = None
+    return {**d, "rows": rows, "price_date": newest, "price_final": final, "due": last_close_day(),
+            "old_rules": bool(d.get("rows")) and (d.get("rules") or 1) < engine.RULES}
+
+
 @router.get("/api/ta/results")
 def ta_results():
     """列表视图:剥掉 spark/zones(占 ~80% 体积),详情按需 /api/ta/detail 取。"""
     d = scanner.load_results()
-    rows = d.get("rows")
-    if rows:
-        slim = [{k: v for k, v in r.items() if k not in ("spark", "zones")} for r in rows]
+    if d.get("rows"):
+        d = _with_price_days(d)
+        slim = [{k: v for k, v in r.items() if k not in ("spark", "zones")} for r in d["rows"]]
         d = {**d, "rows": slim, "slim": True}
     return JSONResponse(d)
 
@@ -171,7 +202,9 @@ def ta_spread(ticker: str):
         client = None
     rec = spreads.recommend_one(row, client, d.get("market"))
     return JSONResponse({"spread_rec": rec} if rec
-                        else {"error": "无可用期权链/报价(盘外或流动性不足)", "dir": spreads.row_direction(row)})
+                        else {"error": "没有能用的期权报价。收盘后或成交很少时会这样，开盘后再试。",
+                              "error_en": "No usable option quotes. This happens after hours and for thinly traded options. Try again while the market is open.",
+                              "dir": spreads.row_direction(row)})
 
 
 @router.post("/api/ta/run")
@@ -185,10 +218,36 @@ def ta_status():
 
 
 _OHLC_MEMO = {"mtime": 0.0, "data": {}}
+_OHLC_LOCK = _threading.Lock()
+
+
+def _scan_ohlc(D, tk: str):
+    """(bars, time the file was written) from the scan's price file, read once per version of the file."""
+    import os
+    mt = os.path.getmtime(D.CACHE_FILE) if D.CACHE_FILE.exists() else 0.0
+    with _OHLC_LOCK:                       # a wall of charts asks for many tickers at once: read the file once
+        if mt != _OHLC_MEMO["mtime"]:
+            _OHLC_MEMO["data"] = D._load_cache()
+            _OHLC_MEMO["mtime"] = mt
+        return _OHLC_MEMO["data"].get(tk), mt
+
+
+def _scan_is_newer(df, alt, written: float) -> bool:
+    """The chart store leaves today out until midnight, so after the close it ends a day before the scan.
+    Use the scan's bars then, but only once their last day is over: no half-formed candle in the chart."""
+    try:
+        last = alt.index[-1].date().isoformat()
+        return len(alt) >= 30 and last > df.index[-1].date().isoformat() and written >= _close_ts(last)
+    except Exception:
+        return False
+
+
 # On-demand fetch cache for tickers OUTSIDE the TA pool parquet (e.g. heatmap
 # 📈 Graph view 的大盘股不在 391 票 TA universe 里)。yfinance 拉到后驻留 + 落盘,
 # 重启不丢;LRU-ish 上限防无界增长。预热(warm_heatmap_ohlc)批量灌进来避免渲染时并发单拉被限流。
 _OHLC_FETCH_MEMO: dict = {}
+_OHLC_FETCH_AT: dict = {}        # ticker -> when its bars were downloaded
+_OHLC_TRIED: dict = {}           # ticker -> when a download was last tried
 _OHLC_FETCH_CAP = 800
 
 
@@ -209,6 +268,7 @@ def _load_persisted_fetch(D) -> None:
         df = pd.read_parquet(f)
         for t, sub in df.groupby("ticker"):
             _OHLC_FETCH_MEMO[str(t)] = sub.drop(columns=["ticker"]).sort_index()
+            _OHLC_FETCH_AT[str(t)] = f.stat().st_mtime
         print(f"[hmOHLC] loaded {len(_OHLC_FETCH_MEMO)} persisted大盘股 OHLC")
     except Exception as e:
         print(f"[hmOHLC] load err: {e}")
@@ -271,6 +331,7 @@ def warm_heatmap_ohlc(min_mcap: float = 100e9) -> dict:
         got = D._download_full(missing, min_bars=30)
         for t, df in got.items():
             _OHLC_FETCH_MEMO[t] = df
+            _OHLC_FETCH_AT[t] = _time.time()
         info["got"] = len(got)
         _persist_fetch(D)
         print(f"[hmOHLC] warm: +{len(got)} 已缓存 (memo={len(_OHLC_FETCH_MEMO)})")
@@ -282,9 +343,13 @@ def warm_heatmap_ohlc(min_mcap: float = 100e9) -> dict:
 def _ohlc_fetch_one(D, tk: str):
     """TA 缓存未命中时按需拉单票(heatmap 大盘股)。失败回 None,不抛。"""
     _load_persisted_fetch(D)   # 首次命中前把落盘缓存读回
-    df = _OHLC_FETCH_MEMO.get(tk)
+    old = df = _OHLC_FETCH_MEMO.get(tk)
     if df is not None and len(df) >= 2:
-        return df
+        # kept until the next close; then downloaded again, at most every half hour if that fails
+        due = last_close_day()
+        if not due or _OHLC_FETCH_AT.get(tk, 0) >= _close_ts(due) or _time.time() - _OHLC_TRIED.get(tk, 0) < 1800:
+            return df
+    _OHLC_TRIED[tk] = _time.time()
     try:
         tmp: dict = {}
         D._fetch_batch([tk], tmp, D.PERIOD, min_bars=2)
@@ -298,7 +363,9 @@ def _ohlc_fetch_one(D, tk: str):
             except StopIteration:
                 pass
         _OHLC_FETCH_MEMO[tk] = df
-    return df
+        _OHLC_FETCH_AT[tk] = _time.time()
+        return df
+    return old
 
 
 @router.get("/api/ta/ohlc/{ticker}")
@@ -310,7 +377,6 @@ def ta_ohlc(ticker: str, days: int = 126):
         from . import data as D, engine as E
     except ImportError:
         import data as D, engine as E  # type: ignore
-    import os
     try:
         tk = ticker.strip().upper().replace(".", "-")
         # 1) 权威本地日线库(DXLink Candle;覆盖 heatmap universe、含最近交易日、不滞后)。
@@ -323,13 +389,10 @@ def ta_ohlc(ticker: str, days: int = 126):
             df = None
         # 2) 退回 TA 池 parquet 缓存(评分引擎复权口径) 3) 池外按需拉
         #    只在新源数据更多时替换(新上市票可能仅几根 bar,别被覆盖成 None)
-        if df is None or len(df) < 30:
-            mt = os.path.getmtime(D.CACHE_FILE) if D.CACHE_FILE.exists() else 0.0
-            if mt != _OHLC_MEMO["mtime"]:
-                _OHLC_MEMO["data"] = D._load_cache()
-                _OHLC_MEMO["mtime"] = mt
-            alt = _OHLC_MEMO["data"].get(tk)
-            if alt is not None and (df is None or len(alt) > len(df)):
+        short, due = df is None or len(df) < 30, last_close_day()
+        if short or (due and df.index[-1].date().isoformat() < due):
+            alt, written = _scan_ohlc(D, tk)
+            if alt is not None and ((short and (df is None or len(alt) > len(df))) or _scan_is_newer(df, alt, written)):
                 df = alt
         if df is None or len(df) < 30:
             alt = _ohlc_fetch_one(D, tk)
@@ -451,7 +514,7 @@ def ta_ticker(sym: str):
     """单票详情聚合:TA 评分/信号/spread/spark/zones + digest 新闻。
     (finviz 技术/基本面由前端另拉 /api/finviz/{sym},因含网络抓取较慢。)"""
     tk = sym.upper()
-    d = scanner.load_results()
+    d = _with_price_days(scanner.load_results())
     row = next((r for r in (d.get("rows") or []) if r.get("ticker") == tk), None)
     # 若批量没算 spread,按需补一发(展开行同款逻辑)
     if row and not row.get("spread_rec"):
@@ -471,6 +534,8 @@ def ta_ticker(sym: str):
     return JSONResponse({
         "ticker": tk, "found": row is not None, "row": row,
         "market": d.get("market"), "generated_at": d.get("generated_at"),
+        "price_date": d.get("price_date"), "price_final": d.get("price_final"), "due": d.get("due"),
+        "old_rules": d.get("old_rules"),
         "news": news,
     })
 
@@ -479,7 +544,7 @@ def ta_ticker(sym: str):
 def ta_eod_crawl_run():
     """「现在盘后爬取」:起子进程爬今天的 EOD 链(累积历史库,后台线程)。
     已有爬取在跑(本按钮起的 或 定时任务起的)→ 不再起第二个,直接让前端挂进度。"""
-    out = _chain_archive().start("ta")
+    out = _chain_archive().start("ta", again=True)      # the button also says "Download again"
     if out.get("attached"):
         out["msg"] = "已有爬取在跑(可能是定时任务),已挂上进度" if out.get("external") else "已有爬取在跑"
     return JSONResponse(out)
@@ -498,4 +563,8 @@ def ta_eod_crawl_status():
                    "pct": int(prog.get("pct") or 0),
                    "done": done, "total": total, "current": prog.get("current"),
                    "msg": f"爬取中(定时任务) {done}/{total} · {prog.get('current') or '…'}"}
+        elif prog and prog.get("phase") in ("done", "skipped", "error") and _eod_progress_fresh(prog, 300) and (
+                out.get("phase") is None or (out.get("finished_at") or float("inf")) < _dt.datetime.fromisoformat(prog["updated_at"]).timestamp()):
+            # Another program ran it. Without this its end read as "stopped", although the chains are in.
+            out = {**prog, "external": True, "pct": 100, "skipped": prog.get("msg") if prog["phase"] == "skipped" else None}
     return JSONResponse(out)
