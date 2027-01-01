@@ -167,6 +167,42 @@ def test_entry_rules_and_sizing(data):
     assert "ValueError" in str(err.value) and "secret" not in str(err.value), "details go to the log, not the reply"
 
 
+def test_a_day_without_a_stock_price_opens_nothing(tmp_path, monkeypatch):
+    """A day file with no underlying and no Greeks: no ATM strike to pick, nothing to settle against."""
+    days = [dt.date(2024, 3, 4) + dt.timedelta(days=k) for k in range(19) if k % 7 < 5]       # 03-04 to 03-22
+    unpriced = {dt.date(2024, 3, 6), dt.date(2024, 3, 15)}                                    # 03-15 is an expiration
+    rows = []
+    for day in days:
+        for r in _chain_rows(day, 500.0) + ([] if day.weekday() != 4 else [
+                {**r, "expiration": day} for r in _chain_rows(day, 500.0) if (r["expiration"] - day).days == 7]):
+            rows.append({**r, "underlying": None, "delta": None} if day in unpriced else r)
+    (tmp_path / "SPY").mkdir()
+    pq.write_table(pa.table({c: [r[c] for r in rows] for c in rows[0]}), tmp_path / "SPY" / "SPY_2024.parquet")
+    monkeypatch.setattr(bt, "data_root", lambda: tmp_path)
+    monkeypatch.setattr(bt, "coverage", lambda t=None: {"SPY": {"first": "2024-03-04", "last": "2024-03-22"}})
+    hold = {"profit_pct": None, "loss_pct": None, "dte": None, "max_days": None}
+    seen = {}
+
+    def signal(ctx):
+        seen[ctx["date"]] = ctx["history"]
+        return True
+    for strike in ({"by": "atm"}, {"by": "pct", "value": -2}):
+        r = bt.run({"legs": [{"side": "sell", "right": "P", "strike": strike}], "dte": {"target": 21, "min": 10, "max": 40},
+                    "entry": {"every": "day", "max_open": 50}, "exit": {**hold, "max_days": 1},
+                    "start": "2024-03-04", "end": "2024-03-22"}, signal=signal)
+        assert {t["opened"] for t in r["trades"]} == {d.isoformat() for d in days[:-1] if d not in unpriced}
+        assert {t["legs"][0]["strike"] for t in r["trades"]} == {500.0 if strike["by"] == "atm" else 490.0}
+        assert [e[0] for e in r["equity"]] == [d.isoformat() for d in days], "the day itself stays in the results"
+    last = seen[max(seen)]
+    assert not unpriced & set(last["date"]) and last["atm_iv"].max() < 0.21, "no made-up IV in the history the rules use"
+
+    # in the money and expiring on the day without a price: not settled at zero
+    r = bt.run({"legs": [{"side": "sell", "right": "P", "strike": {"by": "pct", "value": 4}}], "exit": hold,
+                "dte": {"target": 11, "min": 11, "max": 11}, "start": "2024-03-04", "end": "2024-03-22"})
+    (t,) = [t for t in r["trades"] if t["legs"][0]["expiration"] == "2024-03-15"]
+    assert t["reason"] == "expiration" and t["closed"] == "2024-03-18" and abs(t["exit"]) == 2000
+
+
 def test_saved_strategies(data):
     spec = bt.normalize_spec({"preset": "short_strangle"})
     assert [s["name"] for s in bt.save("My strangle", spec)] == ["My strangle"]
@@ -243,12 +279,18 @@ def test_day_files_count_and_a_checkout_does_not_download(monkeypatch):
     assert isError and "git pull" in text
 
 
-def test_update_tool_folds_last_years_day_files(tmp_path, monkeypatch):
+@pytest.fixture
+def updater(tmp_path, monkeypatch):
     import importlib.util
     spec = importlib.util.spec_from_file_location("update_options_data", bt.CHECKOUT_DATA.parent / "tools" / "update_options_data.py")
     u = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(u)
     monkeypatch.setattr(u, "DATA", tmp_path)
+    return u
+
+
+def test_update_tool_folds_last_years_day_files(updater, tmp_path):
+    u = updater
     (tmp_path / "SPY").mkdir()
     for day in ("2026-12-30", "2026-12-31"):
         rows = _chain_rows(dt.date.fromisoformat(day), 600.0)[:50]
@@ -262,3 +304,82 @@ def test_update_tool_folds_last_years_day_files(tmp_path, monkeypatch):
     u.manifest()
     man = json.loads((tmp_path / "manifest.json").read_text())
     assert man["last_day"] == "2026-12-31" and man["files"]["SPY_2026.parquet"]["first"] == "2026-12-29"
+
+
+class _Yahoo:
+    """What yfinance answers on the evening of 2026-12-16: a chain, and a daily history whose newest row may
+    have no close yet."""
+    DAY = dt.date(2026, 12, 16)
+
+    def __init__(self, closes, quote_price=None, quote_day=DAY, iv=0.2):
+        self.closes, self.iv = closes, iv
+        at = dt.datetime(quote_day.year, quote_day.month, quote_day.day, 21, tzinfo=dt.timezone.utc)     # 16:00 New York
+        self.quote = {"regularMarketPrice": quote_price, "regularMarketTime": int(at.timestamp())}
+        self.options = tuple((self.DAY + dt.timedelta(days=k)).isoformat() for k in (2, 30))
+
+    def Ticker(self, t):                    # noqa: N802  (stands in for the yfinance module)
+        return self
+
+    def history(self, **kw):
+        import pandas as pd
+        days = pd.DatetimeIndex([pd.Timestamp(d, tz="America/New_York") for d in self.closes], name="Date")
+        return pd.DataFrame({"Close": list(self.closes.values()), "Volume": 1}, index=days)
+
+    def option_chain(self, e):
+        import types
+
+        import pandas as pd
+        k = np.arange(550.0, 850.0, 1.0)
+        side = pd.DataFrame({"strike": k, "bid": 1.0, "ask": 1.1, "lastPrice": 1.0, "volume": 5.0, "openInterest": 9,
+                             "impliedVolatility": self.iv})
+        return types.SimpleNamespace(calls=side, puts=side, underlying=self.quote)
+
+
+def test_update_tool_takes_only_the_days_own_close(updater, monkeypatch):
+    import sys
+    nan, day = float("nan"), _Yahoo.DAY
+    monkeypatch.setattr(updater, "from_cboe", lambda t, d: None)
+
+    def fetch(**kw):
+        monkeypatch.setitem(sys.modules, "yfinance", _Yahoo(**kw))
+        table, source = updater.fetch("SPY", day)
+        assert source == "yahoo" and table.num_rows == 1200 and table["delta"].null_count == table["underlying"].null_count == 0
+        return set(table["underlying"].to_pylist())
+    assert fetch(closes={"2026-12-15": 688.5, "2026-12-16": 696.25}) == {696.25}
+    # the day's close is still empty: the quote that came with the chain has it
+    assert fetch(closes={"2026-12-15": 688.5, "2026-12-16": nan}, quote_price=696.25) == {696.25}
+    for bad in (dict(closes={"2026-12-15": 688.5, "2026-12-16": nan}),                                      # no price at all
+                dict(closes={"2026-12-15": 688.5}, quote_price=688.5, quote_day=dt.date(2026, 12, 15)),     # the day before's
+                dict(closes={"2026-12-16": nan}, quote_price=float("inf")),
+                dict(closes={"2026-12-16": 696.25}, iv=nan)):                                               # no IV, no deltas
+        with pytest.raises(SystemExit, match="no source"):
+            fetch(**bad)
+
+
+def test_update_tool_saves_nothing_without_a_price_or_before_the_close(updater, tmp_path, monkeypatch):
+    import sys
+    day = dt.datetime.now(updater.NY).date()
+    monkeypatch.setattr(sys, "argv", ["update_options_data.py"])
+    monkeypatch.setattr(updater, "from_cboe", lambda t, d: None)
+    monkeypatch.setattr(_Yahoo, "DAY", day)
+    monkeypatch.setitem(sys.modules, "yfinance", _Yahoo({day.isoformat(): float("nan")}))
+    monkeypatch.setattr(updater, "market_close", lambda d: dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1))
+    with pytest.raises(SystemExit):
+        updater.main()
+    assert not list(tmp_path.rglob("*.parquet")) and not (tmp_path / "manifest.json").exists()
+    monkeypatch.setitem(sys.modules, "yfinance", _Yahoo({day.isoformat(): 700.0}))
+    monkeypatch.setattr(updater, "market_close", lambda d: dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1))
+    assert updater.main() == 0 and not list(tmp_path.rglob("*.parquet")), "before the close there is no close to save"
+    monkeypatch.setattr(updater, "market_close", lambda d: dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1))
+    assert updater.main() == 0
+    assert {p.name for p in tmp_path.rglob("*.parquet")} == {f"{t}_{day}.parquet" for t in ("SPY", "QQQ")}
+
+
+def test_every_day_file_has_a_price_and_deltas():
+    """The day files the updater added to data/; a day that cannot be had is listed in data/README.md instead."""
+    files = [p for p in bt.CHECKOUT_DATA.glob("*/*.parquet") if len(p.stem) == len("SPY_2026-12-14")]
+    for p in files:
+        t = pq.read_table(p, columns=["underlying", "delta"])
+        und, delta = (t[c].to_numpy() for c in ("underlying", "delta"))
+        assert np.isfinite(und).all() and und.min() > 0, p.name
+        assert np.isfinite(delta).mean() > 0.5, p.name

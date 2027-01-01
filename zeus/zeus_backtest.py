@@ -764,10 +764,12 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
             lo, hi = Y.day_slice(di)
             dday = day.astype("datetime64[D]").astype(dt.date)
             S = float(Y.und[lo])
-            aiv = _atm_iv(Y, lo, hi, day)
-            hist_dates.append(dday)
-            hist_und.append(S)
-            hist_iv.append(aiv)
+            priced = S > 0                       # False on NaN: without a stock price there is no ATM, no
+            aiv = _atm_iv(Y, lo, hi, day) if priced else None      # settlement and no entry that day
+            if priced:
+                hist_dates.append(dday)
+                hist_und.append(S)
+                hist_iv.append(aiv)
             if dday < start:
                 continue
             n_days += 1
@@ -778,7 +780,7 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
                 val = 0.0
                 expiring = False
                 for leg in pos["legs"]:
-                    if leg["exp"] <= day:
+                    if leg["exp"] <= day and priced:
                         leg["px"] = _settle_value(leg, S)
                         leg["settled"] = True
                         expiring = True
@@ -828,7 +830,7 @@ def run(spec: dict, signal: Callable[[dict], bool] | None = None,
             if open_pos:
                 n_days_open += 1
             # ---------------- entry
-            can = len(open_pos) < ent["max_open"] and dday < end
+            can = priced and len(open_pos) < ent["max_open"] and dday < end
             if can and ent["every"] == "week":
                 # the chosen weekday, or the next trading day of that week when it is a holiday
                 can = dday.weekday() >= ent["weekday"] and (
