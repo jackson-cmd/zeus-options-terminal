@@ -81,7 +81,7 @@ def results(tmp_path_factory):
     src = (ROOT / "options_analyzer" / "optionstrat_analyzer.py").read_text(encoding="utf-8")
     script = tmp_path_factory.mktemp("js") / "analyzer_cases.js"
     script.write_text(_extract(src, ["analyzeStrategy"]) + "\n" + CASES, encoding="utf-8")
-    run = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
+    run = subprocess.run([NODE, str(script)], capture_output=True, encoding="utf-8", timeout=60)
     assert run.returncode == 0, run.stderr
     return json.loads(run.stdout)
 

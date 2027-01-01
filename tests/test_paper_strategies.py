@@ -116,7 +116,7 @@ def res(tmp_path_factory):
     script = tmp_path_factory.mktemp("js") / "paper_strategies.js"
     script.write_text("\n".join([_extract(page, ["nyClose"]), *[(ROOT / "paper_page" / f).read_text(encoding="utf-8")
                                                                for f in ("math.js", "strategies.js")], JS]), encoding="utf-8")
-    r = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=120)
+    r = subprocess.run([NODE, str(script)], capture_output=True, encoding="utf-8", timeout=120)
     assert r.returncode == 0, r.stderr[-2000:]
     return json.loads(r.stdout)
 

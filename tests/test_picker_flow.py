@@ -23,7 +23,7 @@ def _stats(*trades):
     src = ("global.window={};global.document={};require(" + json.dumps(str(STATIC / "zeus_payoff.js")) + ");"
            "const n=v=>isFinite(v)?v:String(v);console.log(JSON.stringify(" + json.dumps(list(trades)) + ".map(o=>{"
            "const s=window.zeusPayoff.stats(o);return [n(s.maxProfit),n(s.maxLoss),s.breakevens.map(b=>+b.toFixed(2))]})))")
-    r = subprocess.run(["node", "-e", src], capture_output=True, text=True, timeout=60)
+    r = subprocess.run(["node", "-e", src], capture_output=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
@@ -66,7 +66,7 @@ def test_a_trades_direction_comes_from_its_label():
     fn = re.search(r"function _flTrade\(e\) \{.*?\n\}\n", SERVER, re.S).group(0)
     src = fn + ("console.log(JSON.stringify([['CALL','BULLISH'],['CALL','BEARISH'],['PUT','BULLISH'],['PUT','BEARISH'],['CALL','NEUTRAL']]"
                 ".map(x=>{const t=_flTrade({put_call:x[0],sentiment:x[1]});return [t.sold,t.unsure]})))")
-    r = subprocess.run(["node", "-e", src], capture_output=True, text=True, timeout=60)
+    r = subprocess.run(["node", "-e", src], capture_output=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == [[False, False], [True, False], [True, False], [False, False], [False, True]]
 

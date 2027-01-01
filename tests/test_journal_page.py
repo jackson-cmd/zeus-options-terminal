@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from page_scripts import scripts
 from test_analyzer_js import _extract
 
 ROOT = Path(__file__).resolve().parent.parent / "zeus"   # the code
@@ -232,8 +233,8 @@ def test_every_script_of_the_pages_parses():
     sources = [n.value for n in ast.walk(ast.parse(SERVER)) if isinstance(n, ast.Constant) and isinstance(n.value, str) and "</script>" in n.value and len(n.value) > 2000]
     checked = []
     for html in sources + [JOURNAL, REVIEW]:
-        for attrs, code in re.findall(r"<script(?![^>]*\bsrc=)([^>]*)>(.*?)</script>", html, re.S):
-            if "json" in attrs or not code.strip():
+        for attrs, code in scripts(html):
+            if "json" in (attrs.get("type") or "") or not code.strip():
                 continue
             run = subprocess.run([NODE, "--check", "-"], input=code, capture_output=True, encoding="utf-8", timeout=60)
             assert run.returncode == 0, run.stderr[:600]

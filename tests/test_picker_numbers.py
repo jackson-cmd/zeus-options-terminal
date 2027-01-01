@@ -52,7 +52,7 @@ def _run(source, body, **env):
     if shutil.which("node") is None:
         pytest.skip("node is not installed")
     js = STUBS + source + "\n(async () => { const out = await (async () => {" + body + "})(); console.log(JSON.stringify(out)); })();"
-    r = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, env={**os.environ, **env})
+    r = subprocess.run(["node", "-e", js], capture_output=True, encoding="utf-8", timeout=60, env={**os.environ, **env})
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 

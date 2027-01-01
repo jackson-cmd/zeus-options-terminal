@@ -67,7 +67,7 @@ def test_markup_in_a_headline_stays_text():
     data = {"news": [{"title": "<img src=x onerror=alert(1)>", "url": "javascript:alert(1)", "n": 3},
                      {"title": 'A "B" & C', "url": "https://e.com/?a=1&b=2", "n": None}]}
     out = subprocess.run(["node", "-e", f"var window={{}};{fn}console.log(JSON.stringify(window.zeusSafe({json.dumps(data)})))"],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, encoding="utf-8", check=True).stdout
     a, b = json.loads(out)["news"]
     assert a == {"title": "&lt;img src=x onerror=alert(1)&gt;", "url": "", "n": 3}
     assert b == {"title": "A &quot;B&quot; &amp; C", "url": "https://e.com/?a=1&amp;b=2", "n": None}

@@ -7,7 +7,7 @@ import datetime as dt
 import json
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace as NS
 
 import pytest
@@ -461,6 +461,16 @@ def test_a_private_text_stops_the_file(home, monkeypatch):
             nr.save({**r, "top": [{**r["top"][0], "fact": {"zh": "", "en": bad}}]})
         assert bad not in str(e.value)                                               # nor does the error repeat it
     assert nr.days() == []
+
+
+def test_a_windows_folder_is_private_in_every_spelling(home, monkeypatch):
+    import zeus_config
+    monkeypatch.setattr(nr.Path, "home", lambda: PureWindowsPath(r"C:\Users\Me"))
+    real = zeus_config.get
+    monkeypatch.setattr(zeus_config, "get", lambda k, *a: 'se"cret\\9876' if k == "news_ai_key" else real(k, *a))
+    for bad in (r"C:\Users\Me\x", "c:/users/me/x", 'a se"cret\\9876'):
+        assert nr.private_hits(json.dumps({"en": bad})) and nr.private_hits(bad), bad
+    assert nr.private_hits(json.dumps({"en": r"C:\Users\Other"})) == []
 
 
 def test_the_page_escapes_what_others_wrote_and_opens_alone():

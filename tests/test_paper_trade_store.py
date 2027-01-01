@@ -270,6 +270,8 @@ def clock(monkeypatch, zone):
 @pytest.fixture()
 def travels():
     """After the test the clock is the computer's own again."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("Windows cannot change the time zone of a running program")
     was = os.environ.get("TZ")
     yield
     os.environ.pop("TZ", None) if was is None else os.environ.__setitem__("TZ", was)

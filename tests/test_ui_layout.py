@@ -120,7 +120,7 @@ def test_translation_queue_has_a_timer_when_frames_stop():
 def test_zeus_js_parses():
     js = ROOT / "options_analyzer" / "static" / "zeus.js"
     run = subprocess.run(["node", "-e", "new Function(require('fs').readFileSync(process.argv[1], 'utf8'))", str(js)],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, encoding="utf-8", timeout=30)
     assert run.returncode == 0, run.stderr
 
 

@@ -100,6 +100,7 @@ def test_two_requests_at_once_ask_the_source_once():
     for t in threads:
         t.join()
     assert got == [{"earnings": ["x"]}] * 3 and len(calls) == 1
+    time.sleep(0.05)                                    # the clock of Windows moves in steps of 16 ms
     env["_calendar_refresh_once"]()
     assert len(calls) == 2, "a later press of Refresh fetches again"
 

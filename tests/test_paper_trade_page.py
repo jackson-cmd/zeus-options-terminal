@@ -108,7 +108,7 @@ def run_page(folder, steps, tz=None):
     script = folder / "paper_trade_page.js"
     script.write_text("\n".join([math_js, HARNESS, PAPER_TRADE_JS, steps]),
                       encoding="utf-8")
-    run = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60, env={**os.environ, **({"TZ": tz} if tz else {})})
+    run = subprocess.run([NODE, str(script)], capture_output=True, encoding="utf-8", timeout=60, env={**os.environ, **({"TZ": tz} if tz else {})})
     assert run.returncode == 0, run.stderr[-3000:]
     return json.loads(run.stdout)
 

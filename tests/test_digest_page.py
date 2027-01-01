@@ -46,7 +46,7 @@ def _fn(*names: str) -> str:
 
 
 def _node(script: str, tz: str = "America/Chicago") -> dict:
-    run = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=60, env={**os.environ, "TZ": tz})
+    run = subprocess.run([NODE, "-"], input=script, capture_output=True, encoding="utf-8", timeout=60, env={**os.environ, "TZ": tz})
     assert run.returncode == 0, run.stderr[-800:]
     return json.loads(run.stdout)
 

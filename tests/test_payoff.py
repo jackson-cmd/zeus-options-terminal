@@ -158,7 +158,7 @@ def page(tmp_path_factory):
     script = tmp_path_factory.mktemp("js") / "payoff_cases.js"
     script.write_text(_extract(analyzer, ["analyzeStrategy", "makePnlPricer", "nyClose"]) + "\n" + paper + "\n"
                       + JS_CASES, encoding="utf-8")
-    run = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
+    run = subprocess.run([NODE, str(script)], capture_output=True, encoding="utf-8", timeout=60)
     assert run.returncode == 0, run.stderr
     return json.loads(run.stdout)
 

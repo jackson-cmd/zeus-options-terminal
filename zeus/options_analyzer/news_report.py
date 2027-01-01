@@ -120,10 +120,13 @@ def save(report: dict) -> None:
 def private_hits(text: str) -> list:
     """Names of private things found in a text: this computer's folders, and every secret in the settings."""
     import zeus_config as hc
-    found = [n for n, v in (("home folder", str(Path.home())), ("ZEUS folder", str(hc.home())), ("code folder", str(hc.REPO_ROOT))) if v in text]
+    # JSON writes a backslash twice, and Windows takes either slash and any case
+    plain = lambda s: str(s).replace("\\\\", "\\").replace("\\", "/").casefold()
+    seen = plain(text)
+    found = [n for n, v in (("home folder", Path.home()), ("ZEUS folder", hc.home()), ("code folder", hc.REPO_ROOT)) if plain(v) in seen]
     for key, row in hc.SCHEMA.items():
         v = str(hc.get(key) or "") if row[1] else ""
-        if len(v) >= 8 and v in text:
+        if len(v) >= 8 and (v in text or json.dumps(v, ensure_ascii=False)[1:-1] in text):
             found.append(key)
     return found
 

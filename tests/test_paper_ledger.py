@@ -23,7 +23,7 @@ def js(expr, **data):
     ny = test_analyzer_js._extract((ROOT / "options_analyzer" / "optionstrat_analyzer.py").read_text(encoding="utf-8"), ["nyClose"])
     code = "\n".join([ny, (page / "math.js").read_text(encoding="utf-8"), (page / "ledger.js").read_text(encoding="utf-8"),
                       f"const d={json.dumps(data)};", f"console.log(JSON.stringify({expr}));"])
-    run = subprocess.run([NODE, "-e", code], capture_output=True, text=True, timeout=30)
+    run = subprocess.run([NODE, "-e", code], capture_output=True, encoding="utf-8", timeout=30)
     assert run.returncode == 0, run.stderr[-2000:]
     return json.loads(run.stdout)
 

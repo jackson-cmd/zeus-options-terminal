@@ -77,7 +77,7 @@ def run(roots, script, stubs=""):
         (parts if name in FUNCS else consts).append(text)
         todo += re.findall(r"[A-Za-z_$][\w$]*", text)
     js = "\n".join([BROWSER, stubs, *consts, *parts, script])
-    done = subprocess.run([NODE, "-"], input=js, capture_output=True, text=True, timeout=60)
+    done = subprocess.run([NODE, "-"], input=js, capture_output=True, encoding="utf-8", timeout=60)
     assert done.returncode == 0, done.stderr[-2000:]
     return json.loads(done.stdout.strip().splitlines()[-1])
 

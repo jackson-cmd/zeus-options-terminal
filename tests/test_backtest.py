@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from page_scripts import scripts
 import zeus_backtest as bt
 import zeus_backtest_routes as btr
 import zeus_config as hc
@@ -535,7 +536,7 @@ def test_page_fills_its_panel_and_keeps_its_controls():
     assert {"preset", "runBtn", "stopBtn", "saveBtn", "delBtn", "jsonBtn", "csvBtn", "cmpBtn", "dlBtn", "runList", "trades"} <= set(ids)
     assert not re.search(r"[\u2600-\u27bf\U0001f300-\U0001faff]", page), "icons, no emoji"
     if shutil.which("node"):
-        js = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
+        js = next(code for attrs, code in scripts(page) if not attrs)
         out = subprocess.run(["node", "-e", "new Function(require('fs').readFileSync(0, 'utf8'))"], input=js,
                              capture_output=True, encoding="utf-8", timeout=30)
         assert out.returncode == 0, out.stderr

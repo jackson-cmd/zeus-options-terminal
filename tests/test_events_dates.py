@@ -635,7 +635,7 @@ def test_a_502_in_the_filing_frame_is_not_taken_for_a_sleeping_computer():
       const offline = (r)""" + worker + """
       const ask = async path => { let got = 'browser'; on({request: {mode: 'navigate', url: 'http://localhost:1' + path}, respondWith: p => got = p}); return await got; };
       (async () => console.log(JSON.stringify([await ask('/api/sec/document?cik=1'), await ask('/'), await ask('/settings')])))();"""],
-      capture_output=True, text=True, timeout=30)
+      capture_output=True, encoding="utf-8", timeout=30)
     assert json.loads(out.stdout or "null") == ["browser", "asleep", "asleep"], out.stderr
 
 

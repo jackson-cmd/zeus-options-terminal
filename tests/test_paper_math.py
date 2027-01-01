@@ -69,7 +69,7 @@ def pm(tmp_path_factory):
     script = tmp_path_factory.mktemp("js") / "paper_math.js"
     script.write_text("\n".join([_extract(page, ["nyClose"]), (ROOT / "paper_page" / "math.js").read_text(encoding="utf-8"),
                                  f"const ROWS = {list(OPTIONSTRAT)}, DAYS = {DAYS};", JS]), encoding="utf-8")
-    run = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
+    run = subprocess.run([NODE, str(script)], capture_output=True, encoding="utf-8", timeout=60)
     assert run.returncode == 0, run.stderr[-3000:]
     return json.loads(run.stdout)
 
@@ -157,7 +157,7 @@ const now = Date.parse('2026-03-04T19:00:00Z'), col = x => [PM.iso(x.d), !!x.now
 console.log(JSON.stringify(['2026-03-06', '2026-04-17'].map(e => PM.dates({now, first: PM.ms(e)}, 40)).map(d => [d.intraday, d.cols.map(col)])));"""])
     seen = {}
     for tz in ("America/New_York", "Asia/Shanghai", "Pacific/Auckland", "America/Los_Angeles"):
-        run = subprocess.run([NODE, "-e", code], env={**os.environ, "TZ": tz}, capture_output=True, text=True, timeout=30)
+        run = subprocess.run([NODE, "-e", code], env={**os.environ, "TZ": tz}, capture_output=True, encoding="utf-8", timeout=30)
         assert run.returncode == 0, run.stderr[-2000:]
         seen[tz] = json.loads(run.stdout)
     assert all(v == seen["America/New_York"] for v in seen.values())

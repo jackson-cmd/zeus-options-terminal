@@ -32,7 +32,7 @@ def _run(source, expression):
         pytest.skip("node is not installed")
     stubs = "const zt=(a,b)=>b, ztt=zt, hIcon=()=>'', _mvSentDot=()=>'', _mvChip=t=>hmEsc(t);\n"
     r = subprocess.run(["node", "-e", stubs + source + "\nconsole.log(JSON.stringify(" + expression + "))"],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 

@@ -1,5 +1,8 @@
 """Manual-mode broker: symbol parsing, CSV import, FIFO replay, expirations,
 cash, and the tastytrade-shaped REST answers."""
+import threading
+import types
+
 import pytest
 from pathlib import Path
 
@@ -535,7 +538,7 @@ def _with_splits(monkeypatch, rows):
     class Now:
         def __init__(self, target, args, **kw): self.go = lambda: target(*args)
         def start(self): self.go()
-    monkeypatch.setattr(lb.threading, "Thread", Now)
+    monkeypatch.setattr(lb, "threading", types.SimpleNamespace(**{**vars(threading), "Thread": Now}))   # subprocess keeps the real one
 
 
 def _opt(day, side, effect, strike, qty, price, cp="C"):
