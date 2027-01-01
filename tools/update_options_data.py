@@ -6,10 +6,12 @@
 
 For each ticker it fetches the whole chain once, Cboe's delayed quotes first and Yahoo Finance when Cboe
 does not answer (Greeks then from Black-Scholes on Yahoo's IV), refuses a chain where fewer than 30% of
-contracts have a bid or ask, and writes data/<T>/<T>_<YYYY-MM-DD>.parquet. On the first trading day of a
-year it folds last year's day files into data/<T>/<T>_<YEAR>.parquet. data/manifest.json is rewritten.
+contracts have a bid or ask or where the day's stock close or the deltas are missing, and writes
+data/<T>/<T>_<YYYY-MM-DD>.parquet. On the first trading day of a year it folds last year's day files into
+data/<T>/<T>_<YEAR>.parquet. data/manifest.json is rewritten.
 
-    uv run tools/update_options_data.py            # today (New York); nothing on a holiday or if already saved
+    uv run tools/update_options_data.py            # today (New York); nothing on a holiday, before the close
+                                                   # or if already saved
     uv run tools/update_options_data.py --dry-run  # fetch and report only
 """
 from __future__ import annotations
@@ -47,9 +49,11 @@ def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
-def trading_day(d: dt.date) -> bool:
+def market_close(d: dt.date) -> dt.datetime | None:
+    """When the NYSE closes on `d` (13:00 New York on a half day); None on a weekend or holiday."""
     import pandas_market_calendars as mcal
-    return not mcal.get_calendar("NYSE").schedule(start_date=d, end_date=d).empty
+    s = mcal.get_calendar("NYSE").schedule(start_date=d, end_date=d)
+    return None if s.empty else s["market_close"].iloc[0].to_pydatetime()
 
 
 # ----------------------------------------------------------------- sources
@@ -104,16 +108,42 @@ def _greeks(S, K, T, iv, right):
     return delta, gamma, theta, vega
 
 
+def add_greeks(df: pd.DataFrame, spot: float, day: dt.date) -> pd.DataFrame:
+    """Fill underlying with the day's close, and the Greeks from it and each contract's IV."""
+    T = np.maximum((pd.to_datetime(df["expiration"]) - pd.Timestamp(day)).dt.days.to_numpy(), 0.5) / 365
+    df["underlying"] = spot
+    df["delta"], df["gamma"], df["theta"], df["vega"] = _greeks(spot, df["strike"].to_numpy(float), T,
+                                                                df["iv"].to_numpy(float), df["right"].to_numpy())
+    return df
+
+
+def yahoo_close(tk, day: dt.date, quote: dict) -> float:
+    """The stock's close on `day`, never another day's; NaN when Yahoo has none.
+
+    In the evening (seen between 20:26 and 20:57 New York) the day's row of the daily history has no close
+    yet. `quote`, the stock quote Yahoo sends along with an option chain, is then used if it is from `day`."""
+    try:
+        h = tk.history(period="5d", auto_adjust=False)["Close"].dropna()
+        h = h[[x.date() == day for x in h.index]]
+        if len(h):
+            return float(h.iloc[-1])
+    except Exception as e:              # noqa: BLE001
+        log(f"  yahoo daily history: {type(e).__name__}: {e}")
+    at, price = quote.get("regularMarketTime"), quote.get("regularMarketPrice")
+    if at and price and dt.datetime.fromtimestamp(at, NY).date() == day:
+        return float(price)
+    return math.nan
+
+
 def from_yahoo(t: str, day: dt.date) -> pd.DataFrame | None:
     import yfinance as yf
     tk = yf.Ticker(t)
     try:
-        spot = float(tk.history(period="5d")["Close"].iloc[-1])
         exps = tk.options
     except Exception as e:              # noqa: BLE001
         log(f"  yahoo {t}: {type(e).__name__}: {e}")
         return None
-    parts = []
+    parts, quote = [], {}
     for e in exps:
         for _ in range(3):
             try:
@@ -123,6 +153,7 @@ def from_yahoo(t: str, day: dt.date) -> pd.DataFrame | None:
                 time.sleep(2)
         else:
             continue
+        quote = ch.underlying or quote
         for right, frame in (("C", ch.calls), ("P", ch.puts)):
             x = frame.rename(columns={"lastPrice": "last", "openInterest": "open_interest", "impliedVolatility": "iv"})
             x = x[["strike", "bid", "ask", "last", "volume", "open_interest", "iv"]].copy()
@@ -131,19 +162,29 @@ def from_yahoo(t: str, day: dt.date) -> pd.DataFrame | None:
     if not parts:
         return None
     df = pd.concat(parts, ignore_index=True)
-    df["underlying"] = spot
     df["iv"] = df["iv"].where((df["iv"] > 0.01) & (df["iv"] < 10))
-    T = np.maximum((pd.to_datetime(df["expiration"]) - pd.Timestamp(day)).dt.days.to_numpy(), 0.5) / 365
-    df["delta"], df["gamma"], df["theta"], df["vega"] = _greeks(spot, df["strike"].to_numpy(float), T,
-                                                                df["iv"].to_numpy(float), df["right"].to_numpy())
-    return df
+    return add_greeks(df, yahoo_close(tk, day, quote), day)
+
+
+def problem(df: pd.DataFrame | None) -> str:
+    """Why this chain must not be saved; "" when it may."""
+    if df is None or df.empty:
+        return "no contracts"
+    quoted = float(((df["bid"].fillna(0) > 0) | (df["ask"].fillna(0) > 0)).mean())
+    if len(df) <= 500 or quoted < 0.3:
+        return f"{len(df)} contracts, {quoted:.0%} with a bid or ask"
+    spot = df["underlying"].to_numpy(float)
+    if not (np.isfinite(spot) & (spot > 0)).all():
+        return "no stock price for the day"
+    with_delta = float(np.isfinite(df["delta"].to_numpy(float)).mean())
+    return "" if with_delta >= 0.5 else f"only {with_delta:.0%} of contracts have a delta"
 
 
 def fetch(t: str, day: dt.date) -> tuple[pa.Table, str]:
     for name, fn in (("cboe", from_cboe), ("yahoo", from_yahoo)):
         df = fn(t, day)
-        quoted = 0.0 if df is None else float(((df["bid"].fillna(0) > 0) | (df["ask"].fillna(0) > 0)).mean())
-        if df is not None and len(df) > 500 and quoted >= 0.3:
+        why = problem(df)
+        if not why:
             df = df[pd.to_datetime(df["expiration"]).dt.date >= day].copy()
             df.insert(0, "date", day)
             df["iv"] = df["iv"].where((df["iv"] > 0) & (df["iv"] < 10))
@@ -151,8 +192,8 @@ def fetch(t: str, day: dt.date) -> tuple[pa.Table, str]:
                 df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype("int32")
             df = df.sort_values(["expiration", "right", "strike"]).drop_duplicates(["expiration", "right", "strike"], keep="last")
             return pa.Table.from_pandas(df[SCHEMA.names], schema=SCHEMA, preserve_index=False), name
-        log(f"  {name}: {0 if df is None else len(df)} {t} contracts, {quoted:.0%} with a bid or ask; not used")
-    raise SystemExit(f"no source returned a {t} chain for {day}")
+        log(f"  {name} {t}: {why}; not used")
+    raise SystemExit(f"no source returned a usable {t} chain for {day}")
 
 
 # ----------------------------------------------------------------- files
@@ -193,7 +234,12 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="fetch and report, write nothing")
     ap.add_argument("--force", action="store_true", help="replace today's file if it is already there")
     a = ap.parse_args()
-    day = dt.datetime.now(NY).date()
+    now = dt.datetime.now(NY)
+    day = now.date()
+    close = market_close(day)
+    if close is None:
+        log(f"{day} is not an NYSE trading day")
+        return 0
     if a.dry_run:
         for t in TICKERS:
             table, src = fetch(t, day)
@@ -202,8 +248,8 @@ def main() -> int:
             log(f"{t}: {table.num_rows} contracts from {src}, {len(exps)} expirations, {q:.0%} with a bid, "
                 f"spot {table['underlying'][0].as_py():.2f}")
         return 0
-    if not trading_day(day):
-        log(f"{day} is not an NYSE trading day")
+    if now < close:                     # a run GitHub started hours late would save a morning as the close
+        log(f"the market closes at {close.astimezone(NY):%H:%M} New York today; nothing to save yet")
         return 0
     changed = False
     for t in TICKERS:

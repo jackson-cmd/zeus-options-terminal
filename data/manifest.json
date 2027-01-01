@@ -1,5 +1,5 @@
 {
- "updated": "2027-01-01T01:57:15Z",
+ "updated": "2027-01-01T03:58:59Z",
  "last_day": "2026-12-31",
  "files": {
   "QQQ_2025.parquet": {
@@ -24,8 +24,8 @@
    "last": "2026-12-15"
   },
   "QQQ_2026-12-16.parquet": {
-   "bytes": 141449,
-   "sha256": "ba1ab1937bd3320c88c2450599d140ad686b4544d9559b734f61bc9f84f89c50",
+   "bytes": 307265,
+   "sha256": "06f885532bd3cffd559b9f2372bfb3f0ad8d3f0ca9cf5e568e0e3a7ac6e31100",
    "rows": 8244,
    "first": "2026-12-16",
    "last": "2026-12-16"
@@ -52,22 +52,22 @@
    "last": "2026-12-21"
   },
   "QQQ_2026-12-22.parquet": {
-   "bytes": 134740,
-   "sha256": "bf21c2e0443389b4390c58de67d3131476d19da12edb9b9c5c206c97e0622ce3",
+   "bytes": 295292,
+   "sha256": "d796168645dd0fa77007be068a09c26af8af5cdc9e0f8c6c09cc4bdec690d159",
    "rows": 7848,
    "first": "2026-12-22",
    "last": "2026-12-22"
   },
   "QQQ_2026-12-23.parquet": {
-   "bytes": 134254,
-   "sha256": "bf67e7e16900fe4e09dbf759433d441134aa77f43a8ea34f9d2d3e38f06f5a1e",
+   "bytes": 289766,
+   "sha256": "40e876644832c87a2c7892b1026a3093ff1b36eb37fe39620a085d672433b7c1",
    "rows": 7601,
    "first": "2026-12-23",
    "last": "2026-12-23"
   },
   "QQQ_2026-12-24.parquet": {
-   "bytes": 126548,
-   "sha256": "a615d7b3c142582ee2f1ad42262b482c03d93c82169cf946c227e78a4a654b7a",
+   "bytes": 273650,
+   "sha256": "172d1e732bff02b81983f576a288e661135f213b45b1ffc557e7fbea98dc0d60",
    "rows": 7227,
    "first": "2026-12-24",
    "last": "2026-12-24"
@@ -80,22 +80,22 @@
    "last": "2026-12-28"
   },
   "QQQ_2026-12-29.parquet": {
-   "bytes": 135598,
-   "sha256": "081d3ba8a3517ed20a7edbdd8a22c5572a8574021c0a4309472ebc47db1eb1fd",
+   "bytes": 294384,
+   "sha256": "92d31339cfbcc4061b70ccc707174c95fa3a8f898f67b447ce4ecb2edc50ed92",
    "rows": 7811,
    "first": "2026-12-29",
    "last": "2026-12-29"
   },
   "QQQ_2026-12-30.parquet": {
-   "bytes": 132249,
-   "sha256": "a60672f1517b9645fa8af91b4bd6971cf7da6af272355cd76a0a3f48fbdcb56b",
+   "bytes": 284457,
+   "sha256": "cea412077d33aeb73608bbe01c8fc8aec07f0df76847d7c96ff99a7b1aa768e4",
    "rows": 7532,
    "first": "2026-12-30",
    "last": "2026-12-30"
   },
   "QQQ_2026-12-31.parquet": {
-   "bytes": 122162,
-   "sha256": "6ad0f57ea2cc01c85d4c6f5f139f91f72c86e50dd04bb722dc5d88d26b3813af",
+   "bytes": 263435,
+   "sha256": "a69f3c32fc9335af599e865cffb660d1a7113f4f7ccccf9f1515fe51281fa692",
    "rows": 6933,
    "first": "2026-12-31",
    "last": "2026-12-31"
@@ -129,8 +129,8 @@
    "last": "2026-12-15"
   },
   "SPY_2026-12-16.parquet": {
-   "bytes": 157693,
-   "sha256": "1bfd5e5416284d57389e2ebe7d48bd593dd225128cff35918078865f47d488b9",
+   "bytes": 351444,
+   "sha256": "ea367a1e65bda772e1233cc511f2e8081d56a66ea1e3d09ea991978c702c76be",
    "rows": 9248,
    "first": "2026-12-16",
    "last": "2026-12-16"
@@ -157,22 +157,22 @@
    "last": "2026-12-21"
   },
   "SPY_2026-12-22.parquet": {
-   "bytes": 160732,
-   "sha256": "d44cb785d2f41737b94e5d9a9b44f473357d28207d4476d17e119dca0e1a66f0",
+   "bytes": 359986,
+   "sha256": "2f6e0df59164313fd9f7a330235d657450d4b50405da64edfcff5144b5cf6cb1",
    "rows": 9460,
    "first": "2026-12-22",
    "last": "2026-12-22"
   },
   "SPY_2026-12-23.parquet": {
-   "bytes": 158423,
-   "sha256": "f79dfe1d998f9a9d6753a3b838055c6ae03c8f5fa105e4f68ace6489dde5e880",
+   "bytes": 353259,
+   "sha256": "182ed6ad4d4cfcd9214058f5b08310ea494af0c4952c7781f75cfe9640e99c1c",
    "rows": 9216,
    "first": "2026-12-23",
    "last": "2026-12-23"
   },
   "SPY_2026-12-24.parquet": {
-   "bytes": 154811,
-   "sha256": "ee90792d7cd2c61aa532ebf0cb197806010c68a1d5ebf6ef675adcefa0a58912",
+   "bytes": 341421,
+   "sha256": "96ebd4ae4e317c1ab6a29467075e40cc3fab9d5cd575e5c633fdb375a23fb462",
    "rows": 8853,
    "first": "2026-12-24",
    "last": "2026-12-24"
@@ -185,22 +185,22 @@
    "last": "2026-12-28"
   },
   "SPY_2026-12-29.parquet": {
-   "bytes": 160517,
-   "sha256": "903026e0e0242fb9a41a738358b2add9b8e75ab0c561820bd951a7b81715f001",
+   "bytes": 358569,
+   "sha256": "ae3b3abbb21cf781863379244c82f5b3f343d99a48f6d4df384dd26b9d845444",
    "rows": 9416,
    "first": "2026-12-29",
    "last": "2026-12-29"
   },
   "SPY_2026-12-30.parquet": {
-   "bytes": 157855,
-   "sha256": "2939008bfac3788d6e10c5b47b5821616cb28976ee2bfa056c25356b91e63bac",
+   "bytes": 349237,
+   "sha256": "245b45582b3b65d326cf947ca563f99f48825d5b1ab005a05d752319361a19cd",
    "rows": 9150,
    "first": "2026-12-30",
    "last": "2026-12-30"
   },
   "SPY_2026-12-31.parquet": {
-   "bytes": 150957,
-   "sha256": "13f9b0f50c03fe9ab4c94b0bb1aeaed003faf74652ed49e0855362ca4aabea35",
+   "bytes": 330292,
+   "sha256": "4e49052e642a19a165d97a8dee2e93b2daea34d9c5ca8ba2b68e759dccae374a",
    "rows": 8545,
    "first": "2026-12-31",
    "last": "2026-12-31"
