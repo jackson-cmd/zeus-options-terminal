@@ -788,7 +788,7 @@ SPY and QQQ daily candles over their full history, with major turning points mar
 1. Open **📄 SEC filings**, type a ticker and press **Fetch**.
 2. Pick a filing (10-K, 10-Q, 8-K). The table of contents on the side jumps to sections.
 3. **Bilingual EN/中** shows English and Chinese side by side.
-4. **📞 Earnings call** shows the call transcript from public recordings (needs `yt-dlp`). With an Equibles API key in Settings → Other data, it opens the latest call with each speaker's name and role, and falls back to the recordings when Equibles has none.
+4. **📞 Earnings call** shows the call transcript from public recordings. This needs the optional program `yt-dlp`: install it with `brew install yt-dlp` on a Mac, or `pipx install yt-dlp` elsewhere. The Docker image does not include it. With an Equibles API key in Settings → Other data, it opens the latest call with each speaker's name and role, and falls back to the recordings when Equibles has none.
 5. **📋 Profile** writes a summary of the business from the filing (**Needs:** AI); **🔄 Regenerate** rebuilds it.
 6. **🗂 Cache** lists filings you already opened; they open offline.
 

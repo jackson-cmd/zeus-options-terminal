@@ -65,7 +65,7 @@ def _watchlist() -> list[str]:
 
 def fetch_today() -> list[dict]:
     """Chunked watchlist query for today; dedupe by id."""
-    today = datetime.date.today().isoformat()
+    today = datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()      # trades carry New York dates
     wl = _watchlist()
     rows, seen = [], set()
     for i in range(0, len(wl), CHUNK):

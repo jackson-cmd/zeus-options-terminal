@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"ZEUS Terminal {cfg.APP_VERSION}")
     args = parser.parse_args(argv)
 
-    port = args.port or int(os.environ.get("PORT") or cfg.get("port") or 8765)
+    port = args.port or int(os.environ.get("PORT") or cfg.listen_port())
     env = dict(os.environ, PORT=str(port), ZEUS_PYTHON=sys.executable)
     print(f"ZEUS Terminal {cfg.APP_VERSION} → http://localhost:{port}/   (Ctrl+C stops it)", flush=True)
     if not args.no_browser:

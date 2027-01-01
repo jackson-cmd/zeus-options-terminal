@@ -4,6 +4,37 @@
 
 What changed in each version of ZEUS Terminal. New features carry the <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> badge. Numbers in parentheses are the pull requests.
 
+## 0.12.0 — 2027-01-01
+
+### New features
+
+| | Feature | Read more |
+|---|---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **All seven pages redesigned**: Positions, Picker, Digest, Events, Trade Journal, Paper Trade and Backtest use the whole window, show more numbers per screen and share one look. Every left or right panel can be hidden, made wider or moved to the other side, and ZEUS remembers it. | [Screenshots](docs/TOUR.md#-screenshots) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **ZEUS as a Mac app**: a native window that downloads ZEUS from GitHub, starts it and keeps it up to date. You build it on your own Mac with one command. | [macos/](macos/README.md) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **Paper Trade rebuilt**: 58 ready-made strategies with their max profit, max loss and chance of profit before you open one. Strikes move on a ruler, and the result shows as a table by date and price or as a graph. An optimizer looks for trades that fit your price target and budget. Commissions, partial closes, adjustments and settlement at expiration are recorded. | [Manual](docs/USER_GUIDE.md#8-paper-trade) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **A morning report**: before the open, Digest → Report puts the day's economic data, earnings, news about what you hold and the biggest movers on one page. It stays on your computer. With an AI provider it also picks and explains the main stories. | |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **A separate AI for news**: ⚙ Settings → AI for news takes any OpenAI-compatible address, key and model, used only for news summaries and translations. | |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **Your whole portfolio against the market**: Positions draws what all positions together gain or lose when SPY moves up or down 10%, today and at expiration, and lists what expires when and how much it can lose. | |
+
+### Changes
+
+- The pages are much faster: background streams run only while their page is on screen.
+- The journal's win rate, profit factor, calendar and analysis now count after fees, like the net P/L.
+- The picker gives no points and no "Dip" label for a support that the close has already broken. Its win rates of support and resistance count only the five trading days after the touch, so they are lower than before, and lower than in the TradingView script.
+- The picker's daily reminder is a message. It no longer changes the page you are on.
+- Times about the market are New York times, whatever the time zone of your browser.
+
+### Fixes
+
+- Fix: options held through a split, a reverse split or a spin-off were settled at the wrong strike, or twice. Strikes, contract counts and changed contracts such as AAPL1 are now followed through each split.
+- Fix: a position without a quote counted as worth zero, so the journal showed its whole cost as a loss. It now has no price until a quote arrives.
+- Fix: when yesterday's close was unknown, today's price took its place and today's profit read $0.
+- Fix: assigned and exercised options in tastytrade and Robinhood files are imported with the shares they delivered.
+- Fix: `BRK B` typed by hand was saved as BRK.
+- Fix: a damaged journal, trade or settings file is set aside and kept instead of being overwritten.
+- Many smaller fixes on every page, and security hardening. Updating is recommended.
+
 ## 0.11.0 — 2026-12-14
 
 ### New features

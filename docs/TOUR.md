@@ -95,10 +95,14 @@ Each phone logs in once with an access code, Settings open only on the computer,
 
 ## 🆕 What's new
 
-<sub>Latest release **0.11.0** (2026-12-14). The full history is in the [changelog](../CHANGELOG.md).</sub>
+<sub>Latest release **0.12.0** (2027-01-01). The full history is in the [changelog](../CHANGELOG.md).</sub>
 
-| | New in 0.11.0, 0.10.0, 0.9.x, 0.8.0, 0.7.x, 0.6.0, 0.5.x, 0.4.x, 0.3.x and 0.2.x |
+| | New in 0.12.0, 0.11.0, 0.10.0, 0.9.x, 0.8.0, 0.7.x, 0.6.0, 0.5.x, 0.4.x, 0.3.x and 0.2.x |
 |---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **All seven pages redesigned**: each page uses the whole window, and every side panel can be hidden, resized or moved. |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **ZEUS as a Mac app** that updates itself from GitHub. → [macos/](../macos/README.md) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **Paper Trade rebuilt**: 58 strategies, strikes on a ruler, a result table by date and price, an optimizer and settlement at expiration. |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **A morning report** before the open, in Digest → Report, kept on your computer. |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 Backtest options strategies on SPY and QQQ back to 2005**: a new tab replays spreads, iron condors, strangles, calendars or legs of your own on every close since 2005, with the real bid, ask, IV and Greeks of each day. Entry filters, profit and loss exits, slippage and risk-based sizing; results with drawdown, Sharpe, P/L by year and every trade. End-of-day option chains are fetched automatically after every trading day: the repository has 2025 on, and the full history since 2005 is [on request](../data/README.md). Agents run the same backtests over MCP. [How it works →](USER_GUIDE.md#89-backtest-a-strategy-on-past-chains) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🗄 Save option chains every day**: pick your positions, industry groups or any tickers in ⚙ Settings, and after every close ZEUS saves their option chains to one file on your computer, from your broker or, with no broker, from Cboe and Yahoo Finance for free. Build the history for backtests, IV and open interest. [How it works →](USER_GUIDE.md#28-save-option-chains-every-day) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📞 Earnings calls by speaker**: with an optional Equibles API key in ⚙ Settings, the 📞 button opens the latest earnings call turn by turn with each speaker's name and role, and the pre-trade checkup's IV layer gets a daily IV rank, also for tickers outside the options_vol list. With no key nothing changes. [How it works →](USER_GUIDE.md#103-sec-filings-reader) |

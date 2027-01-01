@@ -22,6 +22,36 @@ _HEADERS = {"User-Agent": _UA}
 import urllib.request, urllib.error
 
 
+class NoProfile(Exception):
+    """Why there is no profile, in both languages. Every cause used to be shown as "no 10-Q"."""
+
+    def __init__(self, zh: str, en: str):
+        super().__init__(zh)
+        self.en = en
+
+
+def _ai_ready() -> bool:
+    try:
+        import zeus_ai
+    except ImportError:             # run on its own, without the server: the claude command line decides
+        return True
+    return zeus_ai.available()
+
+
+def _no_ai() -> NoProfile:
+    """Why there is no AI: a provider that is chosen but lacks its key or program is not "off"."""
+    import zeus_config
+    chosen = (zeus_config.get("ai_provider") or "auto").strip().lower()
+    if chosen == "claude_cli":
+        return NoProfile("设置里选了 Claude Code，但这台电脑上找不到 claude 命令。先装好它，或者在设置的 AI 一栏换一个提供方。",
+                         "Claude Code is chosen in Settings, but this computer has no claude command. Install it, or choose another provider under AI in Settings.")
+    if chosen in ("anthropic", "openai"):
+        name = {"anthropic": "Anthropic", "openai": "OpenAI"}[chosen]
+        return NoProfile(f"设置里选了 {name}，但没填 API key。先在设置的 AI 一栏填上。",
+                         f"{name} is chosen in Settings, but its API key is missing. Fill it in under AI in Settings first.")
+    return NoProfile("AI 没有开。先在设置的 AI 一栏选一个提供方。", "AI is off. First choose a provider under AI in Settings.")
+
+
 def _load_cache() -> dict:
     if CACHE_FILE.exists():
         try:
@@ -46,11 +76,8 @@ def _ticker_to_cik(ticker: str) -> str | None:
     """Use SEC company_tickers.json to map ticker → CIK (zero-padded 10 digits)."""
     url = "https://www.sec.gov/files/company_tickers.json"
     req = urllib.request.Request(url, headers=_HEADERS)
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read())
-    except Exception:
-        return None
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read())
     tk = ticker.upper()
     # SEC uses '-' not '.' (e.g. BRK-B not BRK.B)
     candidates = [tk]
@@ -67,11 +94,8 @@ def _get_latest_10q(cik: str) -> dict | None:
     """Fetch most recent 10-Q filing metadata from SEC EDGAR."""
     url = _EDGAR_SUB.format(cik=cik)
     req = urllib.request.Request(url, headers=_HEADERS)
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            subs = json.loads(r.read())
-    except Exception:
-        return None
+    with urllib.request.urlopen(req, timeout=15) as r:
+        subs = json.loads(r.read())
     recent = subs.get("filings", {}).get("recent", {})
     forms = recent.get("form", [])
     accs = recent.get("accessionNumber", [])
@@ -232,26 +256,24 @@ def _clean_summary(text: str) -> str:
     return '\n'.join(lines2).strip()
 
 
-def build_one(ticker: str) -> dict | None:
-    """Fetch latest 10-Q for ticker, extract & summarize with Haiku. Returns profile dict or None."""
-    from narratives.haiku import _invoke
-
-    cik = _ticker_to_cik(ticker)
-    if not cik:
-        return None
-
-    filing = _get_latest_10q(cik)
-    if not filing:
-        return None
-
+def build_one(ticker: str) -> dict:
+    """Fetch latest 10-Q for ticker, extract & summarize with Haiku. Raises NoProfile with the reason."""
+    if not _ai_ready():             # first: without an AI the filing is not needed
+        raise _no_ai()
     try:
-        html = _fetch_filing_html(filing["cik"], filing["accession"], filing["doc"])
-    except Exception:
-        return None
+        cik = _ticker_to_cik(ticker)
+        filing = _get_latest_10q(cik) if cik else None
+        html = _fetch_filing_html(filing["cik"], filing["accession"], filing["doc"]) if filing else ""
+    except Exception as e:
+        raise NoProfile(f"SEC 没有回应（{e}）。", f"The SEC did not answer ({e}).") from e
+    if not cik:
+        raise NoProfile(f"SEC 的公司名单里没有 {ticker}。", f"{ticker} is not on the SEC's list of companies.")
+    if not filing:
+        raise NoProfile(f"{ticker} 没有 10-Q，基金和外国公司一般都没有。", f"{ticker} files no 10-Q; funds and foreign companies usually do not.")
 
     sections = _extract_sections(html)
     if not sections["mda"] and not sections["risk"]:
-        return None
+        raise NoProfile("这份 10-Q 里没找到经营讨论和风险两节。", "The 10-Q has no discussion or risk section that ZEUS can find.")
 
     user_text = f"Ticker: {ticker}\nFiling date: {filing['filing_date']}\nCompany: {filing['company']}\n"
     user_text += "重要: 以下是已提取的10-Q核心内容(非截断)，直接根据这些内容写简介，不要索要更多信息。\n\n"
@@ -279,19 +301,22 @@ def build_one(ticker: str) -> dict | None:
            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
            "--setting-sources", "project,local",
            "--no-session-persistence"]
-    p = subprocess.run(cmd, input=user_text, capture_output=True, text=True,
-                       env=env, cwd=tempfile.gettempdir(), timeout=120)
-    if p.returncode != 0:
-        return None
-
+    try:
+        p = subprocess.run(cmd, input=user_text, capture_output=True, text=True,
+                           env=env, cwd=tempfile.gettempdir(), timeout=120)
+    except subprocess.TimeoutExpired as e:
+        raise NoProfile("AI 两分钟没有答完，请再试一次。", "The AI did not finish in two minutes. Try again.") from e
     try:
         envelope = _json.loads(p.stdout)
-        summary = _clean_summary(envelope.get("result", ""))
-    except Exception:
-        return None
+    except ValueError:
+        envelope = {}
+    if p.returncode != 0 or not envelope:
+        why = str(envelope.get("result") or p.stderr or "").strip()[:200] or f"exit {p.returncode}"
+        raise NoProfile(f"AI 没有答上来（{why}）。", f"The AI gave no answer ({why}).")
 
+    summary = _clean_summary(envelope.get("result") or "")
     if not summary:
-        return None
+        raise NoProfile("AI 的回答不能用，请再试一次。", "The AI's answer was not usable. Try again.")
 
     return {
         "ticker": ticker.upper(),
@@ -308,10 +333,9 @@ def save_one(ticker: str, profile: dict):
     _save_cache(cache)
 
 
-def build_and_save(ticker: str) -> dict | None:
+def build_and_save(ticker: str) -> dict:
     profile = build_one(ticker)
-    if profile:
-        save_one(ticker, profile)
+    save_one(ticker, profile)
     return profile
 
 
@@ -338,7 +362,7 @@ def build_all(tickers: list[str] | None = None, max_workers: int = 4,
     def _do(tk):
         try:
             return tk, build_one(tk)
-        except Exception as e:
+        except Exception:
             return tk, None
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -365,12 +389,12 @@ if __name__ == "__main__":
     elif len(sys.argv) > 1:
         tk = sys.argv[1].upper()
         print(f"Building profile for {tk}...")
-        p = build_and_save(tk)
-        if p:
+        try:
+            p = build_and_save(tk)
             print(f"✅ {p['company']}")
             print(p["summary"])
-        else:
-            print("❌ Failed")
+        except NoProfile as e:
+            print(f"❌ {e}")
     else:
         print("Usage: python -m narratives.company_profile AAPL")
         print("       python -m narratives.company_profile --all [--force]")

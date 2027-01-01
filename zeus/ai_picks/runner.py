@@ -41,6 +41,7 @@ def run(date: str | None = None, tickers: list[str] | None = None,
     batches = [have[i:i + batch_size] for i in range(0, len(have), batch_size)]
     picks: dict = {}
     fails, tot_in, tot_out = [], 0, 0
+    last_err = None
     t0 = time.time()
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -54,6 +55,7 @@ def run(date: str | None = None, tickers: list[str] | None = None,
                 log(f"[ai_picks] batch {','.join(batch)} EXC: {e}")
             else:
                 if err:
+                    last_err = err
                     fails.append(batch)
                     log(f"[ai_picks] batch {','.join(batch)} ⚠️ {err[:80]} ({dt:.0f}s)")
                 else:
@@ -78,6 +80,10 @@ def run(date: str | None = None, tickers: list[str] | None = None,
             log(f"[ai_picks] retry {','.join(batch)} → {len(res)}")
     prog["n_done"] = len(picks)
 
+    if have and not picks:      # nothing came back: keep the picks the day already has, and say why
+        prog.update(running=False, error=str(last_err or "no answer")[:300],
+                    finished=datetime.datetime.now().isoformat(timespec="seconds"))
+        return picks
     store.save(date, picks, meta={"n_universe": len(tickers), "in_tok": tot_in, "out_tok": tot_out})
     total = time.time() - t0
     log(f"[ai_picks] 完成 {len(picks)}/{len(have)} 票, {total:.0f}s, in≈{tot_in} out≈{tot_out}")

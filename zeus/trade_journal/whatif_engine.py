@@ -82,7 +82,8 @@ def _spread_mtm_from_rows(legs: list[dict], rows_by_symbol: dict) -> list[dict]:
 
 
 def per_trade_excursion(open_entry: Optional[dict], close_entry: dict,
-                         rows_by_symbol: Optional[dict] = None) -> dict:
+                         rows_by_symbol: Optional[dict] = None,
+                         now: Optional[datetime.datetime] = None) -> dict:
     base = {"trade_id": close_entry.get("trade_id"),
             "ticker": close_entry.get("ticker"),
             # 唯一区分字段: 同标的同日多笔单靠 open_at(开仓时间戳)区分,
@@ -102,6 +103,14 @@ def per_trade_excursion(open_entry: Optional[dict], close_entry: dict,
     legs = open_entry.get("legs") or []
     if not legs:
         return base
+    # A close of one part of the position: compare it with that part. One leg of a spread closed on
+    # its own has nothing to compare with.
+    gone = {(l.get("symbol") or "").strip() for l in close_entry.get("close_legs") or []}
+    if gone and gone != {(l.get("symbol") or "").strip() for l in legs}:
+        return base
+    units = float(open_entry.get("quantity") or 1) or 1.0
+    share = min(1.0, float(close_entry.get("quantity") or units) / units)
+    legs = [{**l, "quantity": float(l.get("quantity") or 1) * share} for l in legs]
     if rows_by_symbol is not None:
         series = _spread_mtm_from_rows(legs, rows_by_symbol)
     else:
@@ -128,8 +137,10 @@ def per_trade_excursion(open_entry: Optional[dict], close_entry: dict,
             continue
         pts.append({"ts": row["ts"], "unreal": unreal})
     # 夹逼用的理论上下限(价差价值不会超过 max_profit、不会低于 -max_loss),去坏 mark
-    mp = close_entry.get("max_profit")
-    ml = close_entry.get("max_loss")
+    # (both are for one spread, the series is for all of them)
+    lots = units * share
+    mp = None if close_entry.get("max_profit") is None else float(close_entry["max_profit"]) * lots
+    ml = None if close_entry.get("max_loss") is None else float(close_entry["max_loss"]) * lots
 
     def _clamp(u):
         if mp is not None and u > float(mp):
@@ -146,6 +157,8 @@ def per_trade_excursion(open_entry: Optional[dict], close_entry: dict,
         return [_clamp(bd[d]["unreal"]) for d in sorted(bd)]
 
     # 平仓后表现:平仓后价差冲到的峰/谷、到期值,对比你实际兑现的 net_pnl
+    # 还没到期的不算「持到到期」:最后一个快照只是今天的价
+    expired = expiry_dt is not None and (now or datetime.datetime.now(datetime.timezone.utc)) >= expiry_dt
     pu = _eod_clamped(pts_post)
     if pu:
         peak = max(pu)
@@ -154,11 +167,11 @@ def per_trade_excursion(open_entry: Optional[dict], close_entry: dict,
             "peak": round(peak, 2), "trough": round(min(pu), 2),
             "last": round(pu[-1], 2),
             "peak_vs_net": round(peak - net, 2),                 # >0: 平仓后还更高 → 平早了(上限,完美后视)
-            "expiry_vs_net": round(pu[-1] - net, 2),             # >0: 持到到期比你平得好(现实口径)
+            "expiry_vs_net": round(pu[-1] - net, 2) if expired else None,   # >0: 持到到期比你平得好(现实口径)
         }
     # 全程 EOD 路径(open→到期),供最优出场策略回测 + 资金效率
     full = _eod_clamped(pts + pts_post)
-    if full:
+    if full and expired:
         base["full_eod"] = full
         base["eod_days"] = len(full)                                  # open→到期 交易日数
         base["actual_eod_days"] = len({p["ts"][:10] for p in pts}) or 1  # 你实际持有到平仓的交易日数
@@ -346,14 +359,16 @@ def post_close_summary(exes: list) -> dict:
         return {"covered": 0}
     left = [e for e in posts if e["post_close"]["peak_vs_net"] > 1]       # 平仓后还更高(留桌上)
     left_sum = sum(e["post_close"]["peak_vs_net"] for e in left)
-    expiry_delta = sum(e["post_close"]["expiry_vs_net"] for e in posts)   # 全持到期 − 实际
+    expired = [e for e in posts if e["post_close"]["expiry_vs_net"] is not None]
+    expiry_delta = sum(e["post_close"]["expiry_vs_net"] for e in expired)   # 全持到期 − 实际
     losers = [e for e in posts if e.get("net_pnl", 0) < 0]
     loser_rebound = [e for e in losers if e["post_close"]["peak_vs_net"] > 1]
     return {
         "covered": len(posts),
         "left_on_table_n": len(left),
         "left_on_table_sum": round(left_sum, 2),
-        "held_to_expiry_delta": round(expiry_delta, 2),
+        "expired": len(expired),
+        "held_to_expiry_delta": round(expiry_delta, 2) if expired else None,
         "losers": len(losers),
         "losers_rebounded": len(loser_rebound),
     }
@@ -396,13 +411,14 @@ def _money(v) -> str:
 
 
 def _attach_econ(open_entry, close_entry, ex):
-    """补 max_profit/net_premium: 优先用 close entry 已回填的字段, 否则现算。"""
-    ex["max_profit"] = close_entry.get("max_profit")
-    ex["net_premium"] = close_entry.get("net_premium")
-    if ex["max_profit"] is None and open_entry:
-        e = _te.spread_economics(open_entry.get("legs") or [])
-        ex["max_profit"] = e["max_profit"]
-        ex["net_premium"] = e["net_premium"]
+    """补 max_profit/net_premium: 优先用 close entry 已回填的字段, 否则现算。记录里是每一组的金额,
+    ex 里的盈亏是整笔的,所以乘上平掉的组数。"""
+    one = close_entry
+    if open_entry and close_entry.get("net_premium") is None:
+        one = _te.spread_economics(open_entry.get("legs") or [])
+    lots = float(close_entry.get("quantity") or (open_entry or {}).get("quantity") or 1)
+    for k in ("max_profit", "net_premium"):
+        ex[k] = None if one.get(k) is None else round(float(one[k]) * lots, 2)
     return ex
 
 
@@ -490,14 +506,15 @@ def whatif_narratives(summary: dict) -> list[dict]:
         cov = pc["covered"]
         ln = pc.get("left_on_table_n", 0)
         ls = pc.get("left_on_table_sum", 0)
-        hd = pc.get("held_to_expiry_delta", 0)
+        hd, ne = pc.get("held_to_expiry_delta"), pc.get("expired", 0)
         losers = pc.get("losers", 0)
         reb = pc.get("losers_rebounded", 0)
-        body = ("若每笔都改为持有到到期，总盈亏会比你实际"
+        # only what has expired says anything about holding to expiration
+        body = "" if hd is None else (f"已到期的 {ne} 笔若都持有到到期，总盈亏会比你实际"
                 + (f"多 {_money(abs(hd))} —— 你整体平早了，利润留在了桌上。"
                    if hd > 0 else
                    f"少 {_money(abs(hd))} —— 你早平整体是对的（持到到期更差，theta/IV 吃掉了）。"))
-        body_en = ("Holding every trade to expiration would have made "
+        body_en = "" if hd is None else (f"Holding the {ne} that have expired to the end would have made "
                    + (f"{_money(abs(hd))} more than you did: overall you closed too early and left profit on the table."
                       if hd > 0 else
                       f"{_money(abs(hd))} less than you did: closing early was right overall "
@@ -507,7 +524,7 @@ def whatif_narratives(summary: dict) -> list[dict]:
             body_en += f" Of {losers} losing trades, {reb} bounced back after you closed them (cut too early, or not held)."
         out.append({
             "key": "post_close", "title": "平仓后表现（关了之后怎么样）",
-            "tone": "warn" if (hd > 0 or ln > cov * 0.5) else "good",
+            "tone": "warn" if ((hd or 0) > 0 or ln > cov * 0.5) else "good",
             "headline": f"{cov} 笔有平仓后数据：{ln} 笔平仓后价差还更高（平早了，上限合计本可多 {_money(ls)}）。",
             "body": body,
             "evidence": f"基于 {cov} 笔有平仓后快照/EOD 的交易；理论 mark，与「持有到到期」的对照口径。",

@@ -22,19 +22,54 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 _CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "sec_tr_cache" / "transcripts"
 _FRESH_SECS = 2 * 86400          # re-search if cache older than 2 days (picks up new quarters)
 
 
+class NoAnswer(Exception):
+    """YouTube could not be reached or refused. `video` is the call's title when the search still worked."""
+
+    def __init__(self, why: str, video: str = ""):
+        super().__init__(why)
+        self.video = video
+
+
+class NeedsYtDlp(Exception):
+    """yt-dlp is not on this computer, or too old for YouTube as it is now: asking again changes nothing."""
+
+    def __init__(self, old: bool = False):
+        super().__init__("yt-dlp is out of date" if old else "yt-dlp is not installed")
+        self.old = old
+
+
+def _run(args: list, timeout: int) -> tuple[str, str]:
+    """yt-dlp's output and why it failed. It exits with 0 when YouTube answered and had nothing."""
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "", f"no answer within {timeout} s"
+    why = (p.stderr or "").strip().splitlines()
+    return p.stdout or "", (why[-1] if why else f"yt-dlp exit {p.returncode}") if p.returncode else ""
+
+
 def _yt_dlp() -> str:
-    for c in (shutil.which("yt-dlp"), "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"):
+    # started from the Dock or as a service, ZEUS has a short PATH: also look where brew and pipx put it
+    for c in (shutil.which("yt-dlp"), "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp",
+              shutil.which("yt-dlp", path=str(Path.home() / ".local" / "bin"))):
         if c and os.path.exists(c):
             return c
-    raise RuntimeError("yt-dlp 未安装")
+    raise NeedsYtDlp()
+
+
+def _failed(why: str) -> Exception:
+    # yt-dlp asks for its latest version when it cannot read YouTube's answer, never for a network error
+    return NeedsYtDlp(old=True) if "latest version" in why else NoAnswer(why)
 
 
 def _esc(s) -> str:
@@ -46,12 +81,11 @@ def _esc(s) -> str:
 
 def _search(ticker: str, yt: str) -> list:
     q = f"ytsearch6:{ticker} earnings call"
-    out = subprocess.run(
+    out, failed = _run(
         [yt, q, "--skip-download", "--no-warnings", "--no-playlist",
-         "--print", "%(id)s\t%(title)s\t%(duration)s\t%(upload_date)s"],
-        capture_output=True, text=True, timeout=90)
+         "--print", "%(id)s\t%(title)s\t%(duration)s\t%(upload_date)s"], 90)
     cands = []
-    for line in out.stdout.splitlines():
+    for line in out.splitlines():
         p = line.split("\t")
         if len(p) < 4 or not p[0]:
             continue
@@ -60,6 +94,8 @@ def _search(ticker: str, yt: str) -> list:
         except Exception:
             dur = 0
         cands.append({"id": p[0], "title": p[1], "dur": dur, "up": p[3]})
+    if failed and not cands:            # one private video among the six fails too: the others will do
+        raise _failed(failed)
     return cands
 
 
@@ -123,13 +159,14 @@ def _paragraphs(events: list) -> list:
 
 def _fetch_captions(vid: str, yt: str) -> list:
     with tempfile.TemporaryDirectory() as td:
-        subprocess.run(
+        _, failed = _run(
             [yt, f"https://www.youtube.com/watch?v={vid}", "--skip-download",
              "--write-subs", "--write-auto-subs", "--sub-langs", "en.*",
-             "--sub-format", "json3", "--no-warnings", "-o", os.path.join(td, "%(id)s")],
-            capture_output=True, text=True, timeout=150)
+             "--sub-format", "json3", "--no-warnings", "-o", os.path.join(td, "%(id)s")], 150)
         files = [f for f in os.listdir(td) if f.endswith(".json3")]
         if not files:
+            if failed:
+                raise _failed(failed)
             return []
         # prefer plain "en" over "en-orig"/translations when present
         files.sort(key=lambda f: (".en." not in f, f))
@@ -153,12 +190,13 @@ def _render(ticker: str, pick: dict, paras: list) -> str:
         '.meta a{color:#1a73e8}.tr-p{margin:11px 0;font-size:15px}'
         '.note{color:#999;font-size:12px;margin-top:26px;border-top:1px solid #eee;padding-top:10px}</style>'
         '</head><body>'
-        f'<h1>{_esc(ticker)} · 财报电话会 transcript</h1>'
-        f'<div class="meta">{_esc(pick.get("title"))} · {_esc(date)} · 来源 '
-        f'<a href="{src}" target="_blank" rel="noopener">YouTube ↗</a> · 自动字幕</div>'
+        f'<h1>{_esc(ticker)} · 财报电话会 Earnings call</h1>'
+        f'<div class="meta">{_esc(pick.get("title"))} · {_esc(date)} · 来源 Source '
+        f'<a href="{src}" target="_blank" rel="noopener">YouTube ↗</a> · 自动字幕 automatic captions</div>'
         f'{body}'
         '<div class="note">字幕由 YouTube 自动生成，可能有识别误差，非官方记录。'
-        'SEC / Benzinga 不提供电话会文字记录。</div>'
+        'SEC / Benzinga 不提供电话会文字记录。<br>'
+        'YouTube wrote these captions automatically: they may contain mistakes and are not an official record.</div>'
         '</body></html>')
 
 
@@ -207,11 +245,67 @@ def _from_equibles(ticker: str, refresh: bool) -> str | None:
 def _err(ticker: str, msg: str) -> str:
     return (
         '<!doctype html><html><head><meta charset="utf-8"></head>'
-        '<body style="font-family:system-ui;padding:40px;color:#333;background:#fff">'
+        '<body data-empty="1" style="font-family:system-ui;padding:40px;color:#333;background:#fff">'
         f'<h2>{_esc(ticker)} · 电话会 transcript</h2>'
         f'<p style="color:#a00">{_esc(msg)}</p>'
         '<p style="color:#888;font-size:13px">SEC / Benzinga 不提供电话会文字记录；本功能从 '
-        'YouTube 抓取，不是每家公司每季都有，或视频暂无英文字幕。</p></body></html>')
+        'YouTube 抓取，不是每家公司每季都有，或视频暂无英文字幕。</p>'
+        '<p style="color:#888;font-size:13px">The SEC and Benzinga publish no call transcripts. This page reads '
+        'YouTube captions, and not every call is there with English ones.</p></body></html>')
+
+
+def no_answer_html(ticker: str, e: NoAnswer) -> str:
+    """The page for NoAnswer. "No video found" would be a claim nobody checked."""
+    ticker, why = ticker.upper(), str(e)
+    refused = re.search(r"HTTP Error 4\d\d|Sign in to confirm", why)      # a 429 passes in minutes
+    zh = "YouTube 这次拒绝了请求" if refused else "这次没连上 YouTube"
+    en = "YouTube refused the request this time" if refused else "YouTube could not be reached this time"
+    if e.video:
+        zh, en = f"找到了视频《{e.video}》，没取到字幕：{zh}。", f"The video was found, but {en}, so there are no captions to show."
+    else:
+        zh, en = f"{zh}，还不知道有没有这场电话会。", f"{en}, so it is not known whether there is a call."
+    zh += "过几分钟再试。" if refused else "可以再试一次。"
+    en += " Try again in a few minutes." if refused else " You can try again."
+    return (
+        '<!doctype html><html><head><meta charset="utf-8"></head>'
+        '<body data-empty="again" style="font-family:system-ui;padding:40px;color:#333;background:#fff">'
+        f'<h2>{_esc(ticker)} · 电话会 transcript</h2>'
+        f'<p style="color:#a00">{_esc(zh)}<br>{_esc(en)}</p>'
+        f'<p><a id="again" href="/api/sec/transcript?ticker={quote(ticker, safe="")}" style="color:#1a73e8">再试一次 · Try again</a></p>'
+        f'<p style="color:#888;font-size:13px;overflow-wrap:anywhere">{_esc(why[:300])}</p></body></html>')
+
+
+def _install(old: bool) -> str:
+    """The command for the computer ZEUS runs on. The Docker image has neither brew nor pipx: no command."""
+    import zeus_config
+    if zeus_config.in_container():
+        return ""
+    return f"{'brew' if sys.platform == 'darwin' else 'pipx'} {'upgrade' if old else 'install'} yt-dlp"
+
+
+def needs_yt_dlp_html(ticker: str, e: NeedsYtDlp) -> str:
+    """The page for NeedsYtDlp: what is missing and how to get it. No "try again": it would not help."""
+    command = _install(e.old)
+    if e.old:
+        zh = "读不了电话会：yt-dlp 看不懂 YouTube 现在的回答，多半是版本太旧。"
+        en = "Calls cannot be read: yt-dlp does not understand what YouTube answers now. It is probably out of date."
+    else:
+        zh = "读不了电话会：运行 ZEUS 的这台电脑没装 yt-dlp。ZEUS 用这个可选的程序读 YouTube 的字幕。" if command else \
+             "读不了电话会：ZEUS 的 Docker 镜像里没有 yt-dlp，它用来读 YouTube 的字幕。"
+        en = "Calls cannot be read: yt-dlp is not installed on the computer that runs ZEUS. It reads YouTube's captions with this optional program." if command else \
+             "Calls cannot be read: ZEUS's Docker image comes without yt-dlp, the program that reads YouTube's captions."
+    how = "" if not command else (
+        f'<p>{"更新" if e.old else "安装"}：在这台电脑的终端运行下面这条命令，完成后再打开电话会。<br>'
+        f'To {"update" if e.old else "install"} it, run this command in a terminal on that computer, then open the call again.</p>'
+        f'<p><code style="padding:6px 10px;border:1px solid #ddd;border-radius:4px;background:#f6f6f6;font-size:14px">{command}</code></p>'
+        '<p><a href="https://github.com/yt-dlp/yt-dlp/wiki/Installation" target="_blank" rel="noopener" style="color:#1a73e8">其他装法 · Other ways to install it</a></p>')
+    return (
+        '<!doctype html><html><head><meta charset="utf-8"></head>'
+        '<body data-empty="setup" style="font-family:system-ui;padding:40px;color:#333;background:#fff">'
+        f'<h2>{_esc(ticker.upper())} · 电话会 transcript</h2>'
+        f'<p style="color:#a00">{zh}<br>{en}</p>{how}'
+        '<p style="color:#666;font-size:13px">不用 yt-dlp 也可以：在设置的「其他数据」里填 Equibles API key。<br>'
+        'Or do without yt-dlp: save an Equibles API key in Settings, Other data.</p></body></html>')
 
 
 def get_transcript_html(ticker: str, refresh: bool = False) -> str:
@@ -226,10 +320,13 @@ def get_transcript_html(ticker: str, refresh: bool = False) -> str:
     yt = _yt_dlp()
     pick = _pick(_search(ticker, yt), ticker)
     if not pick:
-        return _err(ticker, "没找到该公司的财报电话会视频")
-    paras = _fetch_captions(pick["id"], yt)
+        return _err(ticker, "没找到该公司的财报电话会视频 · No video of an earnings call found")
+    try:
+        paras = _fetch_captions(pick["id"], yt)
+    except NoAnswer as e:
+        raise NoAnswer(str(e), pick.get("title") or pick["id"]) from e
     if not paras:
-        return _err(ticker, f"找到视频《{pick.get('title')}》但没有可用的英文字幕")
+        return _err(ticker, f"找到视频《{pick.get('title')}》但没有可用的英文字幕 · The video found has no English captions")
     html = _render(ticker, pick, paras)
     try:
         cache.write_text(html, "utf-8")

@@ -12,7 +12,16 @@ from pathlib import Path
 
 # 快照保留够"独立渲染一行 + 点开原文"的字段(别把整篇正文塞进来 → best-effort 补)。
 _SNAP_FIELDS = ("url", "title", "title_cn", "source", "ts", "hhmm", "_date",
-                "sentiment", "tickers", "channels", "_bilingual", "teaser")
+                "sentiment", "tickers", "channels", "_bilingual", "teaser", "_noTime")
+
+
+class Damaged(Exception):
+    """The file is there but cannot be read as a list of liked news. Its text is for the page: 中文 / English."""
+
+    def __init__(self, path):
+        where = "/".join(Path(path).resolve().parts[-3:])
+        super().__init__(f"收藏文件损坏了，已原样保留。修好它，或者把它改名，就从空列表重新开始：{where}"
+                         f" / The file of saved news is damaged and was left as it is. Repair it, or rename it to start an empty list: {where}")
 
 
 def item_key(item: dict):
@@ -27,14 +36,18 @@ def item_key(item: dict):
 
 
 def load(path: str) -> dict:
-    """读 store;文件缺失/坏 JSON/结构不对 → {'items': {}}。"""
+    """读 store;文件缺失 → {'items': {}}。读不出来或结构不对 → Damaged:当成空列表的话,
+    再收藏一条就把原来的全盖掉了。"""
     try:
         data = json.loads(Path(path).read_text())
-        if isinstance(data, dict) and isinstance(data.get("items"), dict):
-            return data
-    except Exception:
-        pass
-    return {"items": {}}
+    except FileNotFoundError:
+        return {"items": {}}
+    except (OSError, ValueError) as e:          # ValueError: 坏 JSON、坏编码
+        raise Damaged(path) from e
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, dict) or not all(isinstance(v, dict) for v in items.values()):
+        raise Damaged(path)
+    return data
 
 
 def add(store: dict, item: dict, liked_at: float):
@@ -43,6 +56,8 @@ def add(store: dict, item: dict, liked_at: float):
     if key is None:
         return store, None
     snap = {f: item.get(f) for f in _SNAP_FIELDS if item.get(f) is not None}
+    if item.get("_bilingual"):          # 免费源的正文就是一两句摘要,30 天后原条目会被清掉,跟着收藏一起存
+        snap.update({f: str(item[f])[:800] for f in ("body", "body_cn") if item.get(f)})
     snap["key"] = key
     snap["liked_at"] = liked_at
     store.setdefault("items", {})[key] = snap

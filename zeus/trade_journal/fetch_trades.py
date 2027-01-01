@@ -18,6 +18,8 @@ Output:
     trades_raw.json  – transactions, open positions, and balance
 """
 
+from __future__ import annotations
+
 import json
 import os
 import sys
@@ -29,6 +31,8 @@ os.chdir(Path(__file__).parent)
 
 try:
     from api_client import TastyClient
+    import local_broker
+    local_broker.WAIT_FOR_SPLITS = True        # this process ends at once: there is no later to ask in
 except ImportError as exc:
     print(f"\n❌ Cannot import api_client: {exc}")
     print("   Make sure api_client.py, auth.py, and config.py are in the same folder.\n")
@@ -114,14 +118,15 @@ def fetch_all_transactions(client: TastyClient, account: str) -> list[dict]:
     return results
 
 
-def fetch_positions(client: TastyClient, account: str) -> list[dict]:
-    """Fetch currently open positions (best-effort)."""
+def fetch_positions(client: TastyClient, account: str) -> list[dict] | None:
+    """Fetch currently open positions (best-effort). None when the broker did not answer: an empty
+    list means that nothing is held, and the journal would then take every open trade for gone."""
     try:
         resp = client.get(f"/accounts/{account}/positions")
         return resp.get("data", {}).get("items", [])
     except Exception as exc:
         print(f"  ⚠  Positions unavailable: {exc}")
-        return []
+        return None
 
 
 def fetch_balance(client: TastyClient, account: str) -> dict:
@@ -167,7 +172,8 @@ def main() -> None:
     # ④ Positions
     print("\n④  Open positions …")
     positions = fetch_positions(client, account)
-    print(f"   ✓  {len(positions)} open positions")
+    held = "unknown" if positions is None else len(positions)
+    print(f"   ✓  {held} open positions")
 
     # ⑤ Balance
     print("\n⑤  Account balance …")
@@ -186,11 +192,15 @@ def main() -> None:
 
     out_path = Path(__file__).parent / "data" / "trades_raw.json"   # runtime folder, outside the code
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(output, indent=2, default=str))
+    # Under another name first: the server reads this file while the script runs, and half a file
+    # left the journal without any trades.
+    new = out_path.with_suffix(".new")
+    new.write_text(json.dumps(output, indent=2, default=str))
+    os.replace(new, out_path)
 
     print(f"\n{sep}")
     print(f"  ✅  Saved → trades_raw.json")
-    print(f"      {len(transactions)} transactions  |  {len(positions)} open positions")
+    print(f"      {len(transactions)} transactions  |  {held} open positions")
     print()
     print("  Next steps:")
     print("    Option A – serve locally (recommended):")

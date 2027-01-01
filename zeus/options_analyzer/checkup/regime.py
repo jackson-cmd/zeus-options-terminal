@@ -50,16 +50,26 @@ def strike_rec(above: bool, vix: float | None) -> dict:
                 "label": "牛市恐慌回调 → OTM 抄底赌暴涨",
                 "detail": f"SPY 仍在 200SMA 上但 VIX {vix:.0f}≥{VIX_OTM:.0f}:暴跌后多 V 型反弹,"
                           "长腿放 OTM 用杠杆博反弹(回测此情形 OTM 中位 +125%)。",
-                "be_hint": "breakeven 放现价之上(+3~4%)"}
+                "be_hint": "breakeven 放现价之上(+3~4%)",
+                "label_en": "Panic dip in a bull market: buy out of the money.",
+                "detail_en": f"SPY is above its 200-day average but VIX is {vix:.0f} ({VIX_OTM:.0f} or more). Drops like this often "
+                             "bounce back fast, so the long leg goes out of the money for more leverage (backtest median +125%).",
+                "be_hint_en": "Breakeven 3 to 4% above the price."}
     if not above:
         return {"mode": "itm", "long_off": -0.05,
                 "label": "跌破 200SMA → ITM 保守(别 OTM 抄底)",
                 "detail": "真熊一路阴跌会打穿抄底单;长腿偏 ITM、breakeven 压现价之下,先求拿得住。",
-                "be_hint": "breakeven 略低于现价(约 -2%)"}
+                "be_hint": "breakeven 略低于现价(约 -2%)",
+                "label_en": "SPY is below its 200-day average: stay in the money.",
+                "detail_en": "A long decline breaks dip buys. Put the long leg in the money, so the position can be held.",
+                "be_hint_en": "Breakeven about 2% below the price."}
     return {"mode": "itm", "long_off": -0.05,
             "label": "正常牛市 → ITM 稳扎",
             "detail": "低-中 VIX:长腿略 ITM(-5%)、breakeven 略低于现价,胜率高、跌了也拿得住。",
-            "be_hint": "breakeven 略低于现价(约 -2%)"}
+            "be_hint": "breakeven 略低于现价(约 -2%)",
+            "label_en": "Normal bull market: slightly in the money.",
+            "detail_en": "With a low or medium VIX, a long leg about 5% in the money wins more often and can be held through a dip.",
+            "be_hint_en": "Breakeven about 2% below the price."}
 
 
 def force_at(b: dict, dte) -> float:
@@ -124,9 +134,9 @@ def market_regime(max_age_hours: float = 18.0) -> dict:
         if _CACHE.exists():
             c = json.loads(_CACHE.read_text())
             ts = _dt.datetime.fromisoformat(c["_ts"])
-            # schema guard: old caches lack 'vix'/'strike' → treat as stale, recompute
+            # schema guard: old caches lack 'vix'/'strike'/the English texts → treat as stale, recompute
             if (_dt.datetime.now() - ts).total_seconds() < max_age_hours * 3600 \
-                    and "strike" in (c.get("data") or {}):
+                    and "label_en" in ((c.get("data") or {}).get("strike") or {}):
                 return c["data"]
     except Exception:
         pass

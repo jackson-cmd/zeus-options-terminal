@@ -52,7 +52,7 @@ CATEGORIES: dict[str, dict] = {
     "watch": {
         "label": "观察池",
         "bias": "neutral",
-        "color": "#8b949e",
+        "color": "#a6acc4",
         "verdict_hint": "中性, 需自行判断",
         "ai_note": "未分类信号池, 仅表示在关注范围内, 无明确方向。",
     },

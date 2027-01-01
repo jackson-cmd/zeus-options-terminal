@@ -6,182 +6,234 @@ PAGE_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>技术分析 Screener</title>
+<title>TA 扫描</title>
+<link rel="stylesheet" href="/static/zeus_ui.css">
+<script src="/static/zeus_ui.js"></script>
 <style>
-:root { --bg:#0d1117; --bg2:#161b22; --bg3:#21262d; --text:#e6edf3; --text2:#8b949e;
-        --border:#30363d; --red:#f85149; --green:#3fb950; --blue:#58a6ff; --gold:#e3b341; --orange:#d8943a; }
 * { box-sizing:border-box; }
+html, body { height:100%; }
 html { overscroll-behavior-x:none; }   /* 横滑表格不触发浏览器后退 */
-body { margin:0; background:var(--bg); color:var(--text); overscroll-behavior-x:none;
-       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:13px; }
-[style*="overflow-x"], [style*="overflow:auto"] { overscroll-behavior-x:contain; }
-.wrap { padding:12px 16px 40px; max-width:1500px; margin:0 auto; }
-h1 { font-size:16px; margin:0; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-.muted { color:var(--text2); font-size:11px; font-weight:400; }
-.bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:10px 0; }
-button { background:var(--bg3); color:var(--text); border:1px solid var(--border);
-         border-radius:6px; padding:5px 12px; font-size:12px; cursor:pointer; }
-button:hover { border-color:var(--blue); }
-button.primary { background:#238636; border-color:#238636; color:#fff; font-weight:600; }
-button.chip { padding:3px 10px; border-radius:12px; font-size:11px; color:var(--text2); }
-button.chip.on { background:#1f6feb; border-color:#1f6feb; color:#fff; }
-input[type=text] { background:var(--bg2); color:var(--text); border:1px solid var(--border);
-                   border-radius:6px; padding:5px 10px; font-size:12px; width:140px; }
-select { background:var(--bg2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:12px; }
-#progressWrap { display:none; flex:1; min-width:220px; align-items:center; gap:8px; }
-#progressBar { flex:1; height:8px; background:var(--bg3); border-radius:4px; overflow:hidden; }
-#progressFill { height:100%; width:0%; background:linear-gradient(90deg,#1f6feb,#3fb950); transition:width .4s; }
-table { width:100%; border-collapse:collapse; margin-top:6px; }
-th { text-align:left; font-size:11px; color:var(--text2); padding:6px 8px; border-bottom:1px solid var(--border);
-     cursor:pointer; user-select:none; white-space:nowrap; position:sticky; top:0; background:var(--bg); z-index:2; }
-th:hover { color:var(--blue); }
-th .arr { font-size:9px; }
-td { padding:6px 8px; border-bottom:1px solid #1c2128; white-space:nowrap; vertical-align:middle; }
+body { margin:0; background:var(--bg); color:var(--text2); overscroll-behavior-x:none;
+       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; font-size:13px; line-height:1.55; }
+b { color:var(--text); font-weight:600; }
+.muted { color:var(--text3); }
+.num { text-align:right; font-variant-numeric:tabular-nums; }
+.warn { color:var(--yellow); } .warn.hot { font-weight:600; }
+.wrap, #taScreenerView, #taDetailView { display:flex; flex-direction:column; height:100%; min-height:0; }
+#taMain, #tdBody { flex:1; min-height:0; overflow:auto; padding:12px 14px 28px; }
+#taH1 strong { color:var(--text); font-size:15px; font-weight:600; white-space:nowrap; }
+#taH1 .note, #filterBar .lbl { white-space:nowrap; }
+#filterBar [data-for] { display:none; }
+#filterBar[data-view="chart"] [data-for="chart"], #filterBar[data-view="heat"] [data-for="heat"] { display:contents; }
+#q { width:96px; }
+#filterBar select.zin { max-width:150px; field-sizing:content; }
+/* bilingual text would push the toolbar onto a second line */
+html.zs-lang-bi #filterBar select.zin { max-width:112px; text-overflow:ellipsis; }
+@media (min-width:901px) and (max-width:1500px) { html.zs-lang-bi #filterBar [data-zs-en]::after { content:none; } }
+.zseg.tight > * { padding:0 8px; }
+/* a filter in use is blue, the same as on the chart wall */
+#filterBar .zin.on { background-color:var(--sel); border-color:transparent; color:var(--blue); }
+.dot { display:inline-block; width:7px; height:7px; margin-right:6px; border-radius:50%; background:var(--text3); }
+.dot.ok { background:var(--green); } .dot.due { background:var(--yellow); }
+.prog { display:inline-flex; align-items:center; gap:8px; min-width:180px; }
+.prog > div { flex:1; width:120px; height:4px; border-radius:2px; background:var(--line); overflow:hidden; }
+.prog > div > div { height:100%; width:0; background:var(--accent); transition:width .4s; }
+.prog > div > div.bad { background:var(--red); }
+#eodStatus, #eodCrawlProg, #progressWrap { align-items:center; gap:8px; font-size:12px; white-space:nowrap; }
+
+/* chart cards, the same as on the Picker's chart wall */
+.cards { display:grid; gap:10px; }
+.card { display:flex; flex-direction:column; min-width:0; padding:8px 11px 6px; background:var(--bg2); border:1px solid var(--line); border-radius:var(--r2); cursor:pointer; }
+.card:hover { border-color:var(--border); }
+.card .l1 { display:flex; align-items:baseline; gap:8px; white-space:nowrap; font-size:13px; font-variant-numeric:tabular-nums; }
+.card .l1 b:first-child { font-size:15px; }
+.card .l1 .px { margin-left:auto; }
+.card .l2 { display:flex; justify-content:space-between; gap:10px; margin-bottom:6px; color:var(--text3); font-size:11px; white-space:nowrap; }
+.card canvas { display:block; width:100%; }
+
+/* tiles: color = today's change, width = score */
+.tiles { display:flex; flex-wrap:wrap; gap:3px; margin:4px 0 16px; }
+.tile { display:flex; flex-direction:column; align-items:center; justify-content:center; height:46px; border-radius:3px; color:#fff; font-size:11px; line-height:1.3; cursor:pointer; overflow:hidden; font-variant-numeric:tabular-nums; }
+.tile b { color:#fff; font-size:13px; }
+
+/* tables */
+table { border-collapse:collapse; width:100%; }
+#tbl { font-size:12px; }
+#tbl th { position:sticky; top:-12px; z-index:2; padding:8px 6px; background:var(--bg); border-bottom:1px solid var(--border); color:var(--text2); font-size:12px; font-weight:500; text-align:left; white-space:nowrap; cursor:pointer; user-select:none; }
+#tbl th.num { text-align:right; }
+#tbl th:hover, #tbl th.on { color:var(--text); }
+#tbl td { padding:7px 6px; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:middle; }
 tr.row { cursor:pointer; }
-tr.row:hover { background:#161b2280; }
-.num { font-variant-numeric:tabular-nums; text-align:right; }
-.badge { display:inline-block; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:700; }
-.b-sup { background:rgba(63,185,80,.15); color:var(--green); border:1px solid rgba(63,185,80,.4); }
-.b-res { background:rgba(248,81,73,.15); color:var(--red); border:1px solid rgba(248,81,73,.4); }
-.b-in  { background:rgba(227,179,65,.15); color:var(--gold); border:1px solid rgba(227,179,65,.4); }
-.b-near{ background:rgba(88,166,255,.12); color:var(--blue); border:1px solid rgba(88,166,255,.35); }
-.b-none{ color:var(--text2); }
-.conf3 { color:var(--gold); font-weight:700; }
-.conf2 { color:var(--blue); }
-.pat { display:inline-block; background:var(--bg3); border:1px solid var(--border); border-radius:8px;
-       padding:1px 7px; font-size:10px; color:var(--text2); margin:1px 2px 1px 0; }
-.pat.bc { border-color:#6e40c9; color:#bc8cff; }
-.pat.ssp-bull { border-color:rgba(63,185,80,.6); color:var(--green); font-weight:700; }
-.pat.ssp-bear { border-color:rgba(248,81,73,.6); color:var(--red); font-weight:700; }
-.edge-bull { color:var(--green); font-weight:700; }
-.edge-bear { color:var(--red); font-weight:700; }
-.detail { background:transparent; border:none; padding:0; margin:2px 0 8px; }
-.detail-flex { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-start; font-size:11px; }
-.detail-flex > div { background:var(--bg2); border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
-.detail h4 { margin:0 0 6px; padding-bottom:4px; font-size:11px; color:var(--text2); font-weight:700; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:6px; }
-.detail .ztab td, .detail .ztab th { padding:2px 7px; }
-.modcard { background:var(--bg2); border:1px solid var(--border); border-radius:8px; padding:8px 10px; margin-bottom:8px; font-size:11px; }
-.modcard h4 { margin:0 0 6px; padding-bottom:4px; font-size:11px; color:var(--text2); font-weight:700; border-bottom:1px solid var(--border); }
-.modcard .ztab td, .modcard .ztab th { padding:2px 7px; }
-.ztab td, .ztab th { padding:3px 8px; font-size:11px; border-bottom:1px solid #1c2128; position:static; cursor:default; }
-canvas.spark { background:#0a0d12; border:1px solid var(--border); border-radius:6px; }
-#empty { text-align:center; padding:60px 20px; color:var(--text2); }
-.scorebar { display:inline-block; height:6px; border-radius:3px; background:#1f6feb; vertical-align:middle; }
-.legend { font-size:10px; color:var(--text2); margin-top:4px; }
-.sw { display:inline-block; width:10px; height:10px; border-radius:2px; vertical-align:-1px; margin-right:3px; }
-/* ── ? 帮助图标 + 大白话弹窗 ── */
-.hicon { display:inline-flex; align-items:center; justify-content:center; width:15px; height:15px; border-radius:50%;
-         background:var(--bg3); border:1px solid var(--border); color:var(--text2); font-size:10px; font-weight:700;
-         cursor:pointer; vertical-align:middle; line-height:1; user-select:none; flex:none; }
-.hicon:hover { border-color:var(--blue); color:var(--blue); background:rgba(88,166,255,.14); }
-#helpBody .ex { background:rgba(63,185,80,.08); border-radius:5px; padding:7px 10px; margin:8px 0; font-size:11.5px; color:var(--text2); }
+tr.row:hover td { background:var(--bg2); }
+#taMain { container-type:inline-size; }
+/* an opened row is as wide as the window, not as the table, which can scroll sideways */
+.rowdet { position:sticky; left:6px; width:calc(100cqw - 12px); }
+#tbl .sub.warn { color:var(--yellow); }
+#tbl .sub { display:block; color:var(--text3); font-size:11px; line-height:1.2; }
+.scorebar { display:inline-block; height:5px; margin-right:7px; border-radius:3px; background:var(--text3); vertical-align:middle; }
+.tg { display:inline-flex; align-items:center; gap:5px; height:20px; margin:1px 4px 1px 0; padding:0 7px; border:1px solid var(--border); border-radius:4px; color:var(--text2); font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.tg.up { color:var(--green); } .tg.dn { color:var(--red); }
+.c3 { color:var(--text); font-weight:600; }
+
+/* one ticker */
+/* The right part is a side panel (data-zside). Each part scrolls by itself, so the divider's buttons stay in view;
+   below 760 px the panel goes under the main part and the page scrolls as one */
+.det > div:not(.zside-bar), .det > aside { container-type:inline-size; }
+.det > aside { border-top:1px solid var(--line); padding-top:16px; }
+@media (min-width:760px) {
+  #tdBody.cols { overflow:hidden; padding:0; }
+  .det { height:100%; }
+  .det > div:not(.zside-bar), .det > aside { overflow-y:auto; padding:12px 16px 28px; }
+  .det > aside { border-top:0; }
+}
+.blk { padding-bottom:18px; font-size:12px; }
+.blk + .blk, .det > aside .blk + .blk { padding-top:16px; border-top:1px solid var(--line); }
+.blk h4 { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:0 0 8px; color:var(--text); font-size:14px; font-weight:600; }
+.blk h4 .n { color:var(--text3); font-size:12px; font-weight:400; }
+.blk h5 { margin:0 0 2px; color:var(--text2); font-size:12px; font-weight:500; }
+.blk canvas { display:block; width:100%; }
+.two { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr)); gap:16px 32px; }
+.three { display:grid; grid-template-columns:repeat(3,auto); gap:10px 18px; }
+.three td { padding:5px 6px; white-space:nowrap; }
+.three > div { min-width:0; }
+.ztab { font-size:12px; }
+.ztab th { padding:5px 8px; color:var(--text3); font-weight:400; text-align:left; white-space:nowrap; border-bottom:1px solid var(--line); }
+.ztab th.num { text-align:right; }
+.ztab td { padding:5px 8px; border-bottom:1px solid var(--line); color:var(--text); }
+.ztab td.muted { color:var(--text3); }
+.ztab td.num { white-space:nowrap; }
+.ztab th:first-child, .ztab td:first-child { padding-left:0; }
+.ztab th:last-child, .ztab td:last-child { padding-right:0; }
+.ztab tr:last-child td { border-bottom:0; }
+.scroll { overflow-x:auto; }
+.ztab tr.pick { cursor:pointer; }
+.ztab tr.pick td:first-child { padding-left:8px; }
+.ztab tr.pick:hover td { background-color:var(--bg2); }
+.ztab tr.pick.sel td { background-color:var(--sel); }
+/* money on each side: the longer part is where more of it went */
+.flow { display:flex; gap:2px; height:24px; margin:4px 0 6px; font-size:12px; font-weight:600; font-variant-numeric:tabular-nums; }
+.flow > span { display:flex; align-items:center; min-width:max-content; padding:0 8px; box-sizing:border-box; border-radius:4px; color:var(--text); white-space:nowrap; }
+.flow > span:last-child { justify-content:flex-end; }
+.chk { display:flex; gap:8px; padding:3px 0; }
+.chk .zi { margin-top:2px; color:var(--text3); }
+.chk.y { color:var(--text); } .chk.y .zi { color:var(--green); }
+.news { padding:8px 0; border-top:1px solid var(--line); }
+.news:first-of-type { border-top:0; padding-top:0; }
+.news a { color:var(--text); text-decoration:none; } .news a:hover { color:var(--blue); }
+.news .m { color:var(--text3); font-size:11px; }
+.lk { color:var(--blue); cursor:pointer; }
+.hicon { display:inline-flex; align-items:center; justify-content:center; width:15px; height:15px; border:1px solid var(--border); border-radius:50%;
+         color:var(--text3); font-size:11px; font-weight:600; line-height:1; cursor:pointer; user-select:none; flex:none; }
+.hicon:hover { border-color:var(--blue); color:var(--blue); }
+#tdTitle { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; font-size:13px; }
+#tdTitle .sym { color:var(--text); font-size:17px; font-weight:600; }
+#tdTitle .px { color:var(--text); font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; }
+html.emb #tdTitle .sym { display:none; }   /* inside the Picker its own bar already names the ticker */
+#legend { margin-top:16px; font-size:12px; }
+#legend summary { color:var(--text2); cursor:pointer; }
+#legend ul { margin:8px 0; padding-left:18px; }
+@media (max-width:460px) { .three { grid-template-columns:repeat(2,auto); } }
+@container (max-width:380px) { .three { grid-template-columns:repeat(2,auto); } .ztab th, .ztab td { padding-left:3px; padding-right:3px; white-space:nowrap; } }
+@media (max-width:900px) { .cards { grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr)) !important; } #filterBar .colpick { display:none; } }
 </style>
+<script src="/static/zeus_candles.js"></script>
+<script src="/static/zeus_payoff.js"></script>
 </head>
 <body>
 <div class="wrap">
-  <h1 id="taH1">📐 技术分析 Screener
-    <span class="muted" id="metaLine">加载中…</span>
-  </h1>
-  <div id="taSubtitle" class="muted" style="margin-top:2px">MTF 共振 S/R(日/周/月 pivot 聚类,x3=黄金)· 触及支撑/阻力自动置顶 · Finviz pattern · Barchart screener</div>
-  <div id="mktBanner" style="display:none;margin-top:6px;font-size:12px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:5px 10px"></div>
   <div id="taScreenerView">
-
-  <div class="bar">
-    <button class="primary" id="runBtn" onclick="runScan()">▶ 跑扫描(专属池)</button>
-    <div id="progressWrap"><div id="progressBar"><div id="progressFill"></div></div><span id="progressMsg" class="muted"></span></div>
-  </div>
-  <!-- EOD 期权链爬取状态 + 「现在盘后爬取」(每天收盘后自动爬,累积 EOD 期权链历史库)-->
-  <div id="eodStatus" style="display:none;align-items:center;gap:8px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:7px 12px;margin:2px 0 8px;font-size:12px"></div>
-  <div id="eodCrawlProg" style="display:none;align-items:center;gap:8px;margin:0 0 8px">
-    <div style="flex:1;height:8px;max-width:340px;background:var(--bg3);border-radius:4px;overflow:hidden"><div id="eodCrawlFill" style="height:100%;width:0%;background:linear-gradient(90deg,#1f6feb,#3fb950);transition:width .4s"></div></div>
-    <span id="eodCrawlMsg" class="muted" style="font-size:12px">爬取中…</span>
-  </div>
-
-  <div class="bar" id="filterBar" style="display:none">
-    <input type="text" id="q" placeholder="搜 ticker…" oninput="render()">
-    <!-- 两个多选下拉(Barchart 榜单 / TA 条件)+ clear/设为默认/预设, 由 /static/ta_filters.js 填 -->
-    <span id="taFilterDD" style="display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap"></span>
-    <span style="display:inline-flex;gap:4px;margin:0 6px">
-      <button class="chip" id="vbTable" onclick="setTaView('table')" style="border-color:#1f6feb">📋 表格</button>
-      <button class="chip on" id="vbChart" onclick="setTaView('chart')" style="border-color:#d29922;color:#e3b341">📊 图</button>
-      <button class="chip" id="vbHeat" onclick="setTaView('heat')" style="border-color:#8957e5;color:#bc8cff">🔥 Heatmap</button>
-    </span>
-    <select id="secSel" onchange="onSecChange()" title="按 GICS 行业筛选(借 heatmap 分类)">
-      <option value="">行业:全部</option>
-    </select>
-    <select id="earnSel" onchange="render()" title="财报筛选(14 天内)">
-      <option value="">财报:全部</option>
-      <option value="ex">🚫 排除财报(14天内)</option>
-      <option value="only">📣 只看财报(14天内)</option>
-    </select>
-    <span class="muted" id="countLine"></span>
-  </div>
-  <!-- 快捷预设条(命名保存的筛选组合 + 设为默认), 由 ta_filters.js 填 -->
-  <div id="taPresetBar" style="display:none;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 8px;font-size:12px"></div>
-
-  <div id="empty" style="display:none"></div>
-  <!-- 🔥 Heatmap 视图:扫描结果按 sector/industry 分组,方格按今日涨跌着色(像 heatmap tab,票更少)-->
-  <div id="heatWrap" style="display:none;margin:0 0 10px">
-    <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text2);margin-bottom:8px;flex-wrap:wrap">
-      分组:
-      <button class="chip on" id="hgSec" onclick="setHeatGroup('sector')">Sector</button>
-      <button class="chip" id="hgInd" onclick="setHeatGroup('industry')">Industry</button>
-      <span class="muted">· 方格颜色 = 今日涨跌(绿涨红跌)· 大小 = 评分 · 点格子进详情</span>
+    <div class="ztool" id="taH1">
+      <strong>TA 扫描</strong>
+      <span class="note" id="metaLine">加载中…</span>
+      <span class="note" id="mktBanner" style="display:none"></span>
+      <span class="sp"></span>
+      <!-- EOD 期权链: 每天收盘后自动下载一次, 累积成历史库; 也可以现在就下载 -->
+      <span id="eodCrawlProg" style="display:none"><span class="prog"><div><div id="eodCrawlFill"></div></div></span><span id="eodCrawlMsg">爬取中…</span></span>
+      <span id="eodStatus" style="display:none"></span>
+      <span id="progressWrap" style="display:none"><span class="prog"><div><div id="progressFill"></div></div></span><span id="progressMsg"></span></span>
+      <button class="zb primary" id="runBtn" onclick="runScan()"><i class="zi zi-play s"></i><span>开始扫描</span></button>
     </div>
-    <div id="heatBody"></div>
-  </div>
-  <!-- 📊 图视图:finviz 6 个月日线图(像 finviz 截图),2/3 每行,点图进详情 -->
-  <div id="chartWrap" style="display:none;margin:0 0 10px">
-    <div style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--text2);margin-bottom:8px;flex-wrap:wrap">
-      区间:
-      <button class="chip" id="cr63" onclick="setChartRange(63)">3月</button>
-      <button class="chip on" id="cr126" onclick="setChartRange(126)">6月</button>
-      <button class="chip" id="cr252" onclick="setChartRange(252)">12月</button>
-      <button class="chip" id="cr504" onclick="setChartRange(504)">2年</button>
-      <span style="margin-left:6px">每行:</span>
-      <button class="chip" id="cc2" onclick="setChartCols(2)">2</button>
-      <button class="chip" id="cc3" onclick="setChartCols(3)">3</button>
-      <button class="chip" id="cc4" onclick="setChartCols(4)">4</button>
-      <button class="chip on" id="cc5" onclick="setChartCols(5)">5</button>
-      <span class="muted" style="margin-left:6px">· <b style="color:#e3a008">━SMA50</b> <b style="color:#2f81f7">━SMA200</b> · <b style="color:#e3b341">┄S/R</b>(⭐=日周月共振)· 自绘无延迟 · 点图进详情</span>
+    <div class="ztool" id="filterBar" data-view="chart" style="display:none">
+      <span class="zseg">
+        <button id="vbTable" onclick="setTaView('table')"><i class="zi zi-table s"></i><span>表格</span></button>
+        <button id="vbChart" class="on" onclick="setTaView('chart')"><i class="zi zi-candles s"></i><span>走势图</span></button>
+        <button id="vbHeat" onclick="setTaView('heat')"><i class="zi zi-grid s"></i><span>热力图</span></button>
+      </span>
+      <input type="text" class="zin" id="q" placeholder="搜代码" oninput="render()">
+      <select class="zin" id="secSel" onchange="onSecChange()" title="按行业筛选" aria-label="按行业筛选">
+        <option value="">全部行业</option>
+      </select>
+      <select class="zin" id="earnSel" onchange="render()" title="按 14 天内有没有财报筛选" aria-label="按 14 天内有没有财报筛选">
+        <option value="">财报：不筛</option>
+        <option value="ex">排除 14 天内有财报的</option>
+        <option value="only">只看 14 天内有财报的</option>
+      </select>
+      <!-- 两个多选下拉(Barchart 榜单 / TA 条件)+ 清空/设为默认/存预设, 由 /static/ta_filters.js 填 -->
+      <span id="taFilterDD" style="display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap"></span>
+      <span class="sp"></span>
+      <span class="lbl" id="countLine"></span>
+      <span data-for="chart">
+        <span class="zseg tight" title="每张图画多长时间">
+          <button id="cr63" onclick="setChartRange(63)">3M</button>
+          <button id="cr126" class="on" onclick="setChartRange(126)">6M</button>
+          <button id="cr252" onclick="setChartRange(252)">1Y</button>
+          <button id="cr504" onclick="setChartRange(504)">2Y</button>
+        </span>
+        <span class="zseg tight colpick" title="一行放几张图">
+          <button id="cc2" onclick="setChartCols(2)">2</button>
+          <button id="cc3" onclick="setChartCols(3)">3</button>
+          <button id="cc4" class="on" onclick="setChartCols(4)">4</button>
+          <button id="cc5" onclick="setChartCols(5)">5</button>
+        </span>
+      </span>
+      <span data-for="heat">
+        <span class="zseg tight" title="方格按什么分组">
+          <button id="hgSec" class="on" onclick="setHeatGroup('sector')">按板块</button>
+          <button id="hgInd" onclick="setHeatGroup('industry')">按细分行业</button>
+        </span>
+      </span>
     </div>
-    <div id="chartBody"></div>
-  </div>
-  <table id="tbl" style="display:none">
-    <thead><tr id="hdr"></tr></thead>
-    <tbody id="tbody"></tbody>
-  </table>
-  <div style="text-align:center;margin-top:10px">
-    <button id="moreBtn" style="display:none" onclick="LIMIT=99999;render()">显示全部</button>
-  </div>
-  <div class="legend" id="legend" style="display:none">
-    说明:<span class="sw" style="background:rgba(227,179,65,.45)"></span>黄金 zone(日+周+月共振)
-    <span class="sw" style="background:rgba(88,166,255,.35);margin-left:8px"></span>x2 zone ·
-    S/R 状态看「昨收 vs zone」:昨收在 zone 下方今日打进 = 测试阻力;上方打进 = 测试支撑 ·
-    <b>评分 v4(0–100,化简,bull 偏向)</b>:
-    <b>①S/R 40</b>(触及同向zone 16 + 共振x3 +10/x2 +5 + 每多1个pivot +3(≤9) + 历史达标 +5)
-    + <b>③穿越EMA100/200 20</b>(今日上穿=多 12 分,历史达标 +8)
-    + <b>④趋势 25</b>(长12/中8/短5 同向——顺势是你的 edge)
-    + <b>⑤MACD趋势态 15</b>(多头排列=看多);
-    <b>bull 偏向:牛市/中性只推 bull,bear 仅熊市 regime 出现</b>(实验:未来20日均+3%/55%涨,做空逆潮水)·
-    <b>🔇 只展示不计分</b>:期权OI/Vol·PCR·GEX·统计edge(实验证对方向 spread≈±1%=噪音)/MaxPain/异动流/MACD金叉/RSI/SSP X20·X50 ·
-    S/R 触及胜率为 walk-forward 回测(多头口径 4周+5%,同 SSP)·
-    ⏰ 交易日自动扫:ET 9:40 / 10:30 / 12:00 / 15:00
-</div>
+    <!-- 快捷预设条(命名保存的筛选组合 + 设为默认), 由 ta_filters.js 填 -->
+    <div id="taPresetBar" class="ztool" style="display:none"></div>
+    <div id="taMain">
+      <div id="empty" class="zempty" style="display:none"></div>
+      <div id="heatWrap" style="display:none">
+        <div class="muted" style="margin-bottom:10px;font-size:12px">颜色是今天的涨跌，宽度是评分，点格子看详情</div>
+        <div id="heatBody"></div>
+      </div>
+      <div id="chartWrap" style="display:none"><div id="chartBody"></div></div>
+      <table id="tbl" style="display:none">
+        <thead><tr id="hdr"></tr></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+      <div style="text-align:center;margin-top:12px">
+        <button id="moreBtn" class="zb" style="display:none" onclick="LIMIT=99999;render()">显示全部</button>
+      </div>
+      <details id="legend" style="display:none">
+        <summary>评分怎么算</summary>
+        <ul>
+          <li>支撑阻力 40 分：价格碰到支撑就有分，日线、周线、月线都认可这个价位，或者历史上碰到后常反弹，分更高。</li>
+          <li>趋势 25 分：长期 12，中期 8，短期 5。</li>
+          <li>上穿 100 日或 200 日均线 20 分。</li>
+          <li>MACD 线在信号线上方 15 分。</li>
+          <li>期权结构、MACD 金叉、RSI 和 X20、X50 只显示，不计分：实测对方向没有帮助。</li>
+          <li>看空的票只在大盘是熊市时出现。</li>
+        </ul>
+        <span>交易日会自动扫描四次：美东时间 9:40、10:30、12:00 和 15:00。</span>
+      </details>
+    </div>
   </div><!-- /taScreenerView -->
 
-
-  <!-- ===== 单票详情页(?ticker=XXX 或点 🔍 进入;heatmap 跳转目标)===== -->
+  <!-- ===== 单票详情页(?ticker=XXX;选股页点图标进来的就是它)===== -->
   <div id="taDetailView" style="display:none">
-    <div class="bar" style="position:sticky;top:0;z-index:5;background:var(--bg);padding:6px 0">
-      <span id="tdTitle" style="font-weight:800;font-size:16px"></span>
-      <button class="chip" onclick="taOpenSec()" title="看这只票的 SEC 10-Q/10-K 财报(双语)" style="margin-left:8px;color:#58a6ff;border:1px solid #1f6feb">📄 财报</button>
-      <span style="flex:1"></span>
-      <button class="chip" id="tdReload" onclick="if(window._tdSym)showTaDetail(window._tdSym,true)" title="重新拉取">↻</button>
+    <div class="ztool">
+      <span id="tdTitle"></span>
+      <span class="sp"></span>
+      <button class="zb" onclick="taOpenSec()" title="看这只票的 SEC 季报和年报，中英对照"><i class="zi zi-file s"></i><span>SEC 财报</span></button>
+      <button class="zb icon" id="tdReload" onclick="if(window._tdSym)showTaDetail(window._tdSym,true)" title="重新读取" aria-label="重新读取"><i class="zi zi-refresh"></i></button>
     </div>
-    <div id="tdBody" style="margin-top:6px"></div>
+    <div id="tdBody"></div>
   </div>
-</div>
 </div>
 
 <script>
@@ -191,7 +243,7 @@ const F = k => FILTERS.has(k);   // 多选:多个 chip 同时生效(AND);默认�
 // The ? beside each block of a ticker's detail opens a card from /static/zeus_help.js (Chinese and
 // English, loaded by zeus.js), whose ids are 'ta.' + the key given here.
 function hIcon(k) {
-  return '<span class="hicon" onclick="event.stopPropagation();showHelp(\'' + k + '\')" title="点我看这块怎么读">?</span>';
+  return '<span class="hicon" onclick="event.stopPropagation();showHelp(\'' + k + '\')" title="' + ztt('点我看这块怎么读', 'How to read this') + '">?</span>';
 }
 function showHelp(k) {
   if (window.zeusHelp) window.zeusHelp.open('ta.' + k);
@@ -206,82 +258,105 @@ function fmtPct(v, signed) {
 const SEC_CN = {
   'Technology': '科技', 'Communication Services': '通信服务', 'Industrials': '工业',
   'Consumer Cyclical': '可选消费', 'Consumer Defensive': '必需消费',
-  'Financial Services': '金融', 'Healthcare': '医疗', 'Energy': '能源',
+  'Financial': '金融', 'Financial Services': '金融', 'Healthcare': '医疗', 'Energy': '能源',
   'Basic Materials': '原材料', 'Utilities': '公用事业', 'Real Estate': '房地产',
-  'Unknown': 'ETF/其他', '未分类': '未分类'
+  'ETF Sectors': '板块 ETF', 'ETF Macro': '宏观 ETF', 'ETF Index': '指数 ETF',
+  'Unknown': 'ETF 和其他', '未分类': '未分类'
 };
 const secKey = r => (r && r.sector) ? r.sector : '未分类';
-function secLabel(s) { return SEC_CN[s] || s; }
-function secTag(r) {
-  if (!r.sector) return '';
-  return '<div class="muted" style="font-size:10px;line-height:1.1;margin-top:1px" title="' +
-    r.sector + (r.category ? ' · ' + r.category : '') + '">' + secLabel(r.sector) + '</div>';
-}
+const SEC_EN = { 'Unknown': 'ETFs and others', '未分类': 'Unclassified' };   // the rest already have English names
+function secLabel(s) { const zh = SEC_CN[s] || s, en = SEC_EN[s] || s; return zt(zh, en); }
 function populateSectors() {
   const counts = {};
   ROWS.forEach(r => { const s = secKey(r); counts[s] = (counts[s] || 0) + 1; });
   const order = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
   const sel = document.getElementById('secSel');
   const cur = sel.value;
-  sel.innerHTML = '<option value="">行业:全部</option>' +
-    order.map(s => '<option value="' + s + '">' + secLabel(s) + ' (' + counts[s] + ')</option>').join('');
+  sel.innerHTML = '<option value="">' + zt('全部行业', 'All sectors') + '</option>' +
+    order.map(s => '<option value="' + tip(s) + '">' + tip(secLabel(s)) + ' ' + counts[s] + '</option>').join('');
   sel.value = cur;   // 刷新后保留选择
+}
+// Days are counted on New York's calendar when the page opens: the scan's own count is from the day it ran,
+// and this computer may be a day ahead of New York or behind it
+const nyDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+const daysTo = d => { const n = Math.round((Date.parse(String(d).slice(0, 10)) - Date.parse(nyDay())) / 864e5); return isNaN(n) ? null : n; };
+function freshDays(r) {
+  if (r && r.earnings) r.earnings.days = daysTo(r.earnings.date);
+  const s = r && r.spread_rec;
+  if (!s || !s.candidates) return r;
+  s.candidates.forEach(c => { c.dteThen = c.dte; c.dte = daysTo(c.expiration); });
+  s.candidates = s.candidates.filter(c => c.dte == null || c.dte >= 0);
+  if (!s.candidates.length) r.spread_rec = null;          // expired since the scan: the page asks for a new one
+  return r;
+}
+const dayName = d => { const p = String(d || '').split('-').map(Number); return p.length === 3 ? zt(p[1] + '月' + p[2] + '日', ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][p[1] - 1] + ' ' + p[2]) : ''; };
+// Which day the prices are from, and whether a newer close exists. A stock whose download failed has its own, older day.
+// A scan saved before the support and win-rate rules changed says so until the next one.
+function priceNote(d, r) {
+  const own = r && r.price_day, day = own || (d && d.price_date), at = ((d && d.generated_at) || '').slice(0, 16);
+  if (!day) return { text: at ? zt(at + ' 扫描', 'Scanned ' + at) : '', title: '', old: false };
+  const old = !!(d.due && day < d.due), rules = !!d.old_rules;
+  return { old: old || rules, title: zt(at + ' 扫描', 'Scanned ' + at) + (old ? zt('。最近的收盘是' + dayName(d.due) + '，点「开始扫描」更新。', '. The latest close is ' + dayName(d.due) + '. Run a scan to update.') : '')
+      + (rules ? zt('。支撑和胜率的算法改了，点「开始扫描」按新算法重算。', '. Support and win rates are counted in a new way since then. Run a scan to use it.') : ''),
+    text: (own || d.price_final !== false ? zt(dayName(day) + '收盘价', 'Close of ' + dayName(day)) : zt(dayName(day) + ' ' + at.slice(11) + ' 的价格', 'Prices of ' + dayName(day) + ', ' + at.slice(11)))
+      + (old ? zt('，不是最新的', ', out of date') : '') + (rules ? zt('，评分是旧算法', ', scored the old way') : '') };
 }
 function onSecChange() { LIMIT = 400; OPEN = null; render(); }
 
+// A failed request in words, with a way to try again: it must not look like "no results yet"
+function failHtml(e, retry) {
+  const n = /^HTTP (\d+)/.exec((e && e.message) || '');
+  return '<b>' + zt('没有读到数据', 'Could not load') + '</b><span>' + (n ? zt('服务器出错了（' + n[1] + '）。', 'The server answered with error ' + n[1] + '.') : zt('连不上 ZEUS。看看程序是不是还开着。', 'ZEUS does not answer. Check that it is still running.')) + '</span>' +
+    '<button class="zb" onclick="event.stopPropagation();' + retry + '"><i class="zi zi-refresh s"></i>' + zt('再试一次', 'Try again') + '</button>';
+}
+async function getJson(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
 async function load() {
-  try {
-    const r = await fetch('/api/ta/results');
-    DATA = await r.json();
-  } catch (e) { DATA = {empty:true, msg:'加载失败: ' + e}; }
-  if (DATA.empty) {
-    document.getElementById('empty').style.display = '';
-    document.getElementById('empty').innerHTML = '📭 ' + (DATA.msg || '还没数据') +
-      '<br><br><button class="primary" onclick="runScan()">▶ 跑第一次扫描(约 2-4 分钟)</button>';
+  try { DATA = await getJson('/api/ta/results'); } catch (e) {
+    if (ROWS.length) return;                       // keep the list that is on screen; the next check tries again
+    const em = document.getElementById('empty');
+    em.style.display = '';
+    em.innerHTML = failHtml(e, 'load()');
     document.getElementById('metaLine').textContent = '';
     return;
   }
-  ROWS = DATA.rows || [];
+  if (DATA.empty) {
+    const em = document.getElementById('empty');
+    em.style.display = '';
+    em.innerHTML = '<b>' + zt('还没有扫描结果', 'No scan results yet') + '</b><span>' + zt('扫描会给股票池里的每只票算支撑阻力、趋势和评分，大约 2 到 4 分钟。', 'A scan works out support and resistance, trend and a score for every stock in the pool, in about 2 to 4 minutes.') + '</span>' +
+      (DATA.msg && !/跑扫描/.test(DATA.msg) ? '<span class="muted">' + tip(DATA.msg) + '</span>' : '') +
+      '<button class="zb" onclick="runScan()"><i class="zi zi-play s"></i>' + zt('第一次扫描', 'Run the first scan') + '</button>';
+    document.getElementById('metaLine').textContent = '';
+    return;
+  }
+  ROWS = (DATA.rows || []).map(freshDays);
   _lastGen = DATA.generated_at || null;
   populateSectors();
   document.getElementById('empty').style.display = 'none';
   document.getElementById('filterBar').style.display = '';
-  document.getElementById('tbl').style.display = '';
-  document.getElementById('legend').style.display = '';
-  document.getElementById('metaLine').textContent =
-    DATA.generated_at + ' · ' + DATA.n_ok + ' 票' +
-    (DATA.pool_active ? ' · 专属池 ' + DATA.n_pool + '/' + DATA.n_universe + '(剔不会动/没催化/太便宜)' : '/' + DATA.n_universe);
-  // 大盘 regime → Bull 到期自适应,横幅展示
-  var mk = DATA.market;
-  var mkEl = document.getElementById('mktBanner');
-  if (mk && mkEl) {
-    var col = mk.regime === 'rising' ? 'var(--green)' : (mk.regime === 'fell' ? 'var(--orange,#d8943a)' : 'var(--text2)');
-    mkEl.innerHTML = '<span style="color:' + col + ';font-weight:600">' + (mk.label || '') + '</span>';
-    if (!window._tdSym) mkEl.style.display = '';    // 详情模式(打开某票)不显示大盘横幅
+  showView();
+  const ml = document.getElementById('metaLine'), pn = priceNote(DATA);
+  ml.textContent = pn.text + zt('，' + DATA.n_ok + ' 只', ', ' + DATA.n_ok + ' stocks');
+  ml.classList.toggle('warn', pn.old);
+  ml.title = pn.title + (DATA.pool_active ? zt('。从 ' + DATA.n_universe + ' 只里挑了 ' + DATA.n_pool + ' 只，去掉了不动的、没消息的和太便宜的', '. ' + DATA.n_pool + ' of ' + DATA.n_universe + ' stocks, leaving out the ones that hardly move, have no news or are too cheap') : '');
+  const mk = DATA.market, mkEl = document.getElementById('mktBanner');
+  if (mk && mk.ret5 != null && mkEl) {
+    mkEl.innerHTML = zt('大盘近一周 ', 'Market, past week ') + pctSpan(mk.ret5, 1);
+    mkEl.title = zt('SPY 最近 5 个交易日的涨跌，到' + dayName(DATA.price_date) + '为止', 'SPY over 5 trading days, up to ' + dayName(DATA.price_date));
+    mkEl.style.display = '';
   }
   render();
 }
 
-function setFilter(btn) {
-  const f = btn.dataset.f;
-  if (f === 'all') { FILTERS.clear(); }            // 「全部」= 清空所有筛选
-  else if (FILTERS.has(f)) { FILTERS.delete(f); }  // 再点取消
-  else { FILTERS.add(f); }                          // 多选叠加(AND)
-  syncChips();
-  LIMIT = 400; OPEN = null;
-  render();
-}
-function syncChips() {
-  document.querySelectorAll('#filterBar .chip').forEach(b => {
-    const f = b.dataset.f;
-    b.classList.toggle('on', f === 'all' ? FILTERS.size === 0 : FILTERS.has(f));
-  });
-}
+function syncChips() {}   // the filter menus draw their own state (ta_filters.js)
 
 function passFilter(r) {
   const t = r.touch, e = (r.edge || {}).cur;
   const su = r.setup || {};
-  // 高把握 = 有方向 + 评分≥50(实测胜率主体)— 默认开,去噪
+  // 高把握 = 有方向 + 评分 ≥ 40
   if (F('hiconf') && !((r.score_detail || {}).dir && (r.score || 0) >= 40)) return false;
   if (F('dip') && !su.dip_buy) return false;
   if (F('bigdown') && !su.big_down_today) return false;
@@ -303,19 +378,19 @@ function passFilter(r) {
 }
 
 const COLS = [
-  {k:'score',   t:'评分',    cls:'num'},
-  {k:'ticker',  t:'Ticker',  cls:''},
-  {k:'close',   t:'收盘',    cls:'num'},
-  {k:'chg_pct', t:'今日%',   cls:'num'},
-  {k:'_trend',  t:'趋势 短·中·长', cls:''},
-  {k:'_earn',   t:'财报',    cls:''},
-  {k:'_touch',  t:'S/R 状态', cls:''},
-  {k:'_dn',     t:'距下撑',  cls:'num'},
-  {k:'_up',     t:'距上阻',  cls:'num'},
-  {k:'max_conf',t:'Conf',    cls:'num'},
-  {k:'_ssp',    t:'信号胜率(SSP/MACD/RSI/Vol)', cls:''},
-  {k:'_opt',    t:'期权结构(仅展示)', cls:''},
-  {k:'_rec',    t:'期权推荐(debit)', cls:''},
+  {k:'score',   t:'评分',    en:'Score',         cls:'num'},
+  {k:'ticker',  t:'代码',    en:'Ticker',        cls:''},
+  {k:'close',   t:'收盘',    en:'Close',         cls:'num'},
+  {k:'chg_pct', t:'今日',    en:'Today',         cls:'num'},
+  {k:'_trend',  t:'趋势',    en:'Trend',         cls:''},
+  {k:'_earn',   t:'财报',    en:'Earnings',      cls:''},
+  {k:'_touch',  t:'支撑阻力', en:'Support / resistance', cls:''},
+  {k:'_dn',     t:'离支撑',  en:'To support',    cls:'num'},
+  {k:'_up',     t:'离阻力',  en:'To resistance', cls:'num'},
+  {k:'max_conf',t:'强度',    en:'Strength',      cls:'num'},
+  {k:'_ssp',    t:'今天的信号', en:"Today's signals", cls:''},
+  {k:'_opt',    t:'期权结构', en:'Options structure', cls:''},
+  {k:'_rec',    t:'期权推荐', en:'Option suggestion', cls:''},
 ];
 
 function sortVal(r, k) {
@@ -342,154 +417,170 @@ function headSort(k) {
   render();
 }
 
+// ── 单元格 ──
+function pctSpan(v, dec) {
+  if (v == null || isNaN(v)) return '<span class="muted">—</span>';
+  return '<span class="' + (v > 0 ? 'zpos' : v < 0 ? 'zneg' : '') + '">' + (v > 0 ? '+' : '') + (+v).toFixed(dec == null ? 2 : dec) + '%</span>';
+}
+function px(v) { return v == null ? '—' : (+v).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+function usd(v) { return (v < 0 ? '-$' : '$') + Math.abs(Math.round(v)).toLocaleString('en-US'); }
+// Categories arrive in both languages, "Semiconductors 半导体". Show the page's own.
+function catLabel(c) {
+  const m = /^([^\u4e00-\u9fff]*?)\s+(\S*[\u4e00-\u9fff].*)$/.exec(c || '');
+  if (!m) return c || '';
+  const zh = m[2], en = m[1];
+  return zt(zh, en);
+}
+// Text that comes from outside (headlines, ratings, company texts, the address bar) goes through tip() before it
+// becomes part of the page, and a link through webLink(): a headline may contain markup, a link may be a script.
+function tip(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function webLink(u) { return /^https?:\/\//i.test(String(u == null ? '' : u).trim()) ? tip(String(u).trim()) : ''; }
+
 function _trArrow(s) {
-  if (s === 'bull') return '<span style="color:var(--green)" title="bull">▲</span>';
-  if (s === 'bear') return '<span style="color:var(--red)" title="bear">▼</span>';
-  if (s === 'neutral') return '<span style="color:var(--text2)" title="neutral">—</span>';
-  return '<span style="color:#444" title="数据不足">·</span>';
+  if (s === 'bull') return '<span class="zpos">▲</span>';
+  if (s === 'bear') return '<span class="zneg">▼</span>';
+  return '<span class="muted">' + (s === 'neutral' ? '—' : '·') + '</span>';
 }
 function trendCell(r) {
   const t = (r.setup || {}).trend || {};
-  return '<span style="font-size:13px;letter-spacing:1px" title="短(SMA20)·中(SMA50)·长(SMA200):价格在均线上方且均线上行=▲bull,下方且下行=▼bear,其余=—中性">' +
+  return '<span style="letter-spacing:3px" title="' + ztt('短(SMA20)·中(SMA50)·长(SMA200):价格在均线上方且均线上行=▲bull,下方且下行=▼bear,其余=—中性',
+    'Short (20-day), medium (50-day), long (200-day): ▲ above a rising average, ▼ below a falling one, — neither') + '">' +
     _trArrow(t.short) + _trArrow(t.medium) + _trArrow(t.long) + '</span>';
 }
+// 长期向上 + 回调 + 跌到支撑 = 抄底设置; 在 200 日线下方 = 长期偏弱。long_bull 是 false 也可能只是均线走平, 所以看价格在哪边
 function setupTag(r) {
   const s = r.setup || {};
-  if (s.dip_buy) return '<span title="长期多头(站上200日线)+ 回调/今天大跌 + 跌到支撑 = 你的抄底设置" style="color:#7ee787;font-weight:700">🎯</span> ';
-  if (s.long_bull === false) return '<span title="跌破200日线(长期偏空)" style="color:var(--red)">🔻</span> ';
+  if (s.dip_buy) return '<span class="tg up">' + zt('抄底', 'Dip') + '</span>';
+  if (s.above_sma200_pct < 0) return '<span class="tg" title="' + ztt('收盘价在 200 日均线下方', 'The close is below the 200-day average') + '">' + zt('长期弱', 'Long-term weak') + '</span>';
   return '';
 }
 
 function setupDetail(r) {
-  const s = r.setup;
+  const s = r.setup, fell = (r.touch || {}).kind === 'sup' && closedPast(r) < 0;
   if (!s) return '';
-  const yn = (b, t, f) => b ? ('<span style="color:var(--green)">✓' + t + '</span>') : ('<span class="muted">✗' + (f || t) + '</span>');
-  return '<div style="min-width:230px"><h4>抄底设置(你的打法) ' + hIcon('dip') + '</h4><div style="font-size:12px;line-height:2">' +
-    (s.dip_buy ? '<div style="color:#7ee787;font-weight:700">🎯 符合抄底:长多 + 回调 + 跌到支撑</div>' : '<div class="muted">非典型抄底设置</div>') +
-    yn(s.long_bull, '长期多头(站上200日线' + (s.above_sma200_pct != null ? ' +' + s.above_sma200_pct + '%' : '') + ')', '长期偏空(破200线)') + '<br>' +
-    yn(s.at_support, '跌到支撑位(测试S/R支撑)' + (s.support_qualified ? ' ·历史达标' : ''), '未触支撑') + '<br>' +
-    yn(s.big_down_today || s.pulled_back, '回调:今日 ' + (r.chg_pct > 0 ? '+' : '') + r.chg_pct + '% / 近10日 ' + (s.ret_10d > 0 ? '+' : '') + s.ret_10d + '%', '未明显回调') +
-    '</div></div>';
+  const sg = v => v == null ? '—' : (v > 0 ? '+' : '') + v + '%';
+  const yn = (b, t, f) => '<div class="chk' + (b ? ' y' : '') + '"><i class="zi ' + (b ? 'zi-check' : 'zi-close') + ' s"></i><span>' + (b ? t : f) + '</span></div>';
+  return '<div><h4>' + zt('抄底条件', 'Dip checklist') + ' ' + hIcon('dip') + '</h4>' +
+    yn(s.long_bull, zt('在 200 日均线上方', 'Above the 200-day average') + (s.above_sma200_pct != null ? ' (' + sg(s.above_sma200_pct) + ')' : ''), (s.above_sma200_pct >= 0 ? zt('在 200 日均线上方，但均线没有上升', 'Above the 200-day average, but the average is not rising') : zt('在 200 日均线下方', 'Below the 200-day average')) + (s.above_sma200_pct != null ? ' (' + sg(s.above_sma200_pct) + ')' : '')) +
+    yn(s.at_support && !fell, zt('碰到支撑，收盘没跌破', 'Touched support and closed above its lower edge') + (s.support_qualified ? zt('，历史上常反弹', ', which has often held') : ''), fell ? zt('碰到过支撑，但收盘跌破了', 'Touched support, but closed below it') : zt('没碰到支撑', 'Not at support')) +
+    yn(s.big_down_today || s.pulled_back, zt('有回调', 'Pulled back') + zt('：今天 ', ': today ') + sg(r.chg_pct) + zt('，近 10 天 ', ', 10 days ') + sg(s.ret_10d), zt('没有明显回调', 'No real pullback')) +
+    (s.dip_buy ? '<div style="margin-top:4px"><b>' + zt('三条都符合', 'All three hold') + '</b></div>' : '') + '</div>';
 }
 
+// The day's range reached the zone, but where did it close? -1 below the zone, 1 above it, 0 inside
+function closedPast(r) {
+  const z = (r.touch || {}).zone;
+  return !z || r.close == null ? 0 : r.close < z.lo ? -1 : r.close > z.hi ? 1 : 0;
+}
 function touchBadge(r) {
   const t = r.touch;
   if (t) {
-    const c = 'x' + t.conf;
-    const s = r.sr_stats || {};
-    const supQ = (s.sup || {}).qualified, resQ = (s.res || {}).qualified;
-    if (t.kind === 'sup') return '<span class="badge b-sup">🟩 测试支撑 ' + c + (supQ ? ' ·' + s.sup.rate + '%✓' : '') + '</span>';
-    if (t.kind === 'res') return '<span class="badge b-res">🟥 测试阻力 ' + c + (resQ ? ' ·' + s.res.rate + '%✓' : '') + '</span>';
-    return '<span class="badge b-in">⛳ zone内 ' + c + (resQ ? ' ·' + s.res.rate + '%✓' : '') + '</span>';
+    const past = closedPast(r), x = ' x' + t.conf;
+    if (t.kind === 'sup' && past < 0) return '<span class="tg dn">' + zt('跌破支撑', 'Fell through support') + x + '</span>';
+    if (t.kind === 'res' && past > 0) return '<span class="tg up">' + zt('突破阻力', 'Broke resistance') + x + '</span>';
+    if (t.kind === 'inside' && past) return '<span class="tg">' + (past > 0 ? zt('收在价格带上方', 'Closed above a zone') : zt('收在价格带下方', 'Closed below a zone')) + x + '</span>';
+    const s = r.sr_stats || {}, c = ' x' + t.conf;
+    const won = q => q && q.qualified ? ' <b>' + q.rate + '%</b>' : '';
+    if (t.kind === 'sup') return '<span class="tg up">' + zt('测试支撑', 'At support') + c + won(s.sup) + '</span>';
+    if (t.kind === 'res') return '<span class="tg dn">' + zt('测试阻力', 'At resistance') + c + won(s.res) + '</span>';
+    return '<span class="tg">' + zt('在价格带里', 'Inside a zone') + c + won(s.res) + '</span>';
   }
-  const nz = r.nearest || {};
-  const ds = [];
-  if (nz.up) ds.push({d: Math.abs(nz.up.dist), s: '距阻力 ' + fmtPct(nz.up.dist, true)});
-  if (nz.dn) ds.push({d: Math.abs(nz.dn.dist), s: '距支撑 ' + fmtPct(nz.dn.dist, true)});
-  if (ds.length) {
-    ds.sort((a, b) => a.d - b.d);
-    if (ds[0].d <= 3) return '<span class="badge b-near">📍 ' + ds[0].s + '</span>';
-  }
-  return '<span class="b-none">—</span>';
-}
-
-function edgeCell(r) {
-  const e = (r.edge || {}).cur;
-  if (!e) return '<span class="b-none">—</span>';
-  const cls = e.sig ? (e.dir === '多' ? 'edge-bull' : 'edge-bear') : '';
-  const star = e.sig ? '*' : '';
-  return '<span class="' + cls + '">' + e.win_rate.toFixed(0) + '% / t=' + e.t.toFixed(1) + star +
-         (e.sig ? ' ' + (e.dir === '多' ? '▲多' : '▼空') : '') + '</span>' +
-         ' <span class="muted">n=' + e.n + '</span>';
+  const nz = r.nearest || {}, ds = [];
+  if (nz.up) ds.push({d: Math.abs(nz.up.dist), s: zt('离阻力 ', 'To resistance ') + fmtPct(nz.up.dist, true)});
+  if (nz.dn) ds.push({d: Math.abs(nz.dn.dist), s: zt('离支撑 ', 'To support ') + fmtPct(nz.dn.dist, true)});
+  ds.sort((a, b) => a.d - b.d);
+  if (ds.length && ds[0].d <= 3) return '<span class="tg">' + ds[0].s + '</span>';
+  return '<span class="muted">—</span>';
 }
 
 function earnCell(r) {
   const e = r.earnings;
-  if (!e || e.days == null || e.days < 0) return '<span class="b-none">—</span>';
+  if (!e || e.days == null || e.days < 0) return '<span class="muted">—</span>';
   const md = (e.date || '').slice(5).replace('-', '/');
-  const col = e.days <= 7 ? 'var(--red)' : (e.days <= 14 ? 'var(--orange,#d8943a)' : 'var(--text2)');
-  return '<span style="color:' + col + ';font-weight:' + (e.days <= 14 ? '700' : '400') + '" title="财报 ' + (e.date || '') + ' ' + (e.time || '') + '">📅' + md + '(' + e.days + 'd)</span>';
+  return '<span class="' + (e.days <= 7 ? 'warn hot' : (e.days <= 14 ? 'warn' : '')) + '" title="' + tip((e.date || '') + ' ' + (e.time || '')) + '">' + md + zt('，' + e.days + ' 天后', ', in ' + e.days + 'd') + '</span>';
 }
 
 function optCell(r) {
   const m = r.opt_metrics, ap = r.opt_bias_applied;
-  if (!m) return '<span class="b-none">—</span>';
-  const col = ap == null ? 'var(--text2)' : (ap > 0 ? 'var(--green)' : (ap < 0 ? 'var(--red)' : 'var(--text2)'));
-  const head = ap != null ? ((ap > 0 ? '+' : '') + ap.toFixed(1)) : '±0';
-  const tip = 'PCR(OI) ' + (m.pcr_oi != null ? m.pcr_oi : '—') +
-    ' · OI重心 ' + (m.oi_center_pct > 0 ? '+' : '') + m.oi_center_pct + '%(上方OI ' + m.oi_above_share + '%)' +
-    ' · MaxPain ' + (m.max_pain != null ? m.max_pain + '(' + (m.max_pain_pct > 0 ? '+' : '') + m.max_pain_pct + '%)' : '—') +
-    ' · GEX' + ((m.gex_total || 0) >= 0 ? '+' : '−') + (m.gex_flip ? '(翻转 ' + m.gex_flip + ')' : '') +
-    ' · 修正按方向对齐应用,合计封顶±10';
-  return '<span title="' + tip + '" style="color:' + col + ';font-weight:700">' + head + '</span>' +
-    ' <span class="muted" style="font-size:10px">P' + (m.pcr_oi != null ? m.pcr_oi : '—') +
-    ' M' + (m.max_pain_pct != null ? ((m.max_pain_pct > 0 ? '+' : '') + m.max_pain_pct + '%') : '—') + '</span>';
+  if (!m) return '<span class="muted">—</span>';
+  const sg = v => (v > 0 ? '+' : '') + v;
+  const note = 'P/C (OI) ' + (m.pcr_oi != null ? m.pcr_oi : '—') + ', ' + zt('持仓重心 ', 'open interest centre ') + sg(m.oi_center_pct) + '%, Max Pain ' +
+    (m.max_pain != null ? m.max_pain + ' (' + sg(m.max_pain_pct) + '%)' : '—') + ', GEX ' + ((m.gex_total || 0) >= 0 ? '+' : '-') + (m.gex_flip ? zt('，翻转位 ', ', flips at ') + m.gex_flip : '');
+  return '<span title="' + tip(note) + '"><span class="' + (ap > 0 ? 'zpos' : ap < 0 ? 'zneg' : '') + '">' + (ap != null ? sg(+ap.toFixed(1)) : '0') + '</span>' +
+    ' <span class="muted">P/C ' + (m.pcr_oi != null ? m.pcr_oi : '—') + '</span></span>';
 }
-
 
 function optDetail(r) {
   const m = r.opt_metrics, ob = r.opt_bias;
   if (!m || !ob) return '';
-  const rows = (ob.parts || []).map(p =>
-    '<tr><td>' + p.label + '</td><td>' + p.reading + '</td>' +
-    '<td class="num" style="color:' + (p.pts > 0 ? 'var(--green)' : (p.pts < 0 ? 'var(--red)' : 'var(--text2)')) + '">' + (p.pts > 0 ? '+' : '') + p.pts + '</td></tr>').join('');
-  const sdc2 = (r.score_detail || {}).components || {};
+  const sg = v => '<span class="' + (v > 0 ? 'zpos' : v < 0 ? 'zneg' : '') + '">' + (v > 0 ? '+' : '') + v + '</span>';
+  const rows = (ob.parts || []).map(p => '<tr><td>' + p.label + '</td><td>' + p.reading + '</td><td class="num">' + sg(p.pts) + '</td></tr>').join('');
   const fs = m.flow_bull_share;
-  return '<div style="min-width:300px"><h4>期权结构(近2个月度链,自算) ' + hIcon('opt') + '</h4>' +
-    (fs != null ? '<div style="font-size:12px;margin-bottom:6px;background:var(--bg3);border-radius:5px;padding:6px 9px;line-height:1.8">' +
-      '② OI/Vol 方向结构:<b style="color:' + (fs >= 55 ? 'var(--green)' : fs <= 45 ? 'var(--red)' : 'var(--text)') + '">看涨侧占比 ' + fs + '%</b>' +
-      ' <span class="muted">(上方call量 vs 下方put量·距离衰减)</span>' +
-      '<br><span class="muted">入分:</span> OI/Vol <b>+' + (sdc2.opt || 0) + '</b>/20 · PCR <b>+' + (sdc2.pcr || 0) + '</b>/5 · GEX <b>+' + (sdc2.gex || 0) + '</b>/5 <span class="muted">(只加不减)</span></div>' : '') +
-    '<table class="ztab"><tr><th>指标</th><th>读数</th><th>分</th></tr>' + rows + '</table>' +
-    '<div class="muted" style="margin-top:4px;font-size:11px;line-height:1.7">' +
-    '上表 bias 合计 <b>' + (ob.total > 0 ? '+' : '') + ob.total + '</b>(看涨为正)— <b>仅展示,不计分</b>;计分走上面三块' +
-    '<br>口径:OI/Vol结构(call堆现价上方=看涨/put堆下方=看跌,45%→0线性到80%→满20) · PCR&lt;1 bull加/&gt;1 bear加(±0.3带打满)' +
-    '<br>GEX区位(≤60天链;现价高于gamma翻转位=bull加/低于=bear加,3%打满) · MaxPain/OI重心仅参考' +
-    '<br>总OI ' + (m.total_oi || 0).toLocaleString() + '</div></div>';
+  return '<div class="blk"><h4>' + zt('期权结构', 'Options structure') + ' <span class="n">' + zt('最近 2 个月度到期日，只显示，不计分', 'two nearest monthly expirations, shown but not scored') + '</span>' + hIcon('opt') + '</h4>' +
+    (fs != null ? '<div style="margin-bottom:6px">' + zt('持仓和成交量里看涨的一侧占 ', 'The bullish side holds ') + '<b>' + fs + '%</b>' + zt('', ' of open interest and volume') + '</div>' : '') +
+    '<div class="scroll"><table class="ztab"><tr><th>' + zt('指标', 'Measure') + '</th><th>' + zt('读数', 'Reading') + '</th><th class="num">' + zt('倾向', 'Lean') + '</th></tr>' + rows + '</table></div>' +
+    '<div style="margin-top:6px">' + zt('合计 ', 'Total ') + sg(ob.total) + zt('，正数偏看涨。总持仓 ', ', positive leans bullish. Total open interest ') + (m.total_oi || 0).toLocaleString('en-US') + '</div></div>';
 }
 
 function recCell(r) {
   const rec = r.spread_rec;
   if (!rec || !rec.primary) {
-    const dir = (r.score_detail || {}).dir;
-    if (dir === 'bear') return '<span class="ssp-bear" title="看空方向 · 按你的设置不推荐开 bear 单, 仅提示方向">📉 看空·不开单</span>';
-    return '<span class="b-none">—</span>';
+    if ((r.score_detail || {}).dir === 'bear') return '<span class="muted" title="' + ztt('看空方向 · 按你的设置不推荐开 bear 单, 仅提示方向', 'Bearish. Your settings do not suggest bearish trades, so only the direction is shown') + '">' + zt('看空，不开单', 'Bearish, no trade') + '</span>';
+    return '<span class="muted">—</span>';
   }
-  const p = rec.primary;
-  const isBull = rec.dir === 'bull';
-  const md = (p.expiration || '').slice(5).replace('-', '/');
-  const warn = (p.earnings_warn ? ' ⚠️' : '') + (rec.rsi_warn ? ' ⛔RSI' + (rec.rsi_now != null ? rec.rsi_now.toFixed(0) : '') : '');
-  const cls = isBull ? 'ssp-bull' : 'ssp-bear';
-  return '<span class="pat ' + cls + '" title="' + p.ticket + ' · BE ' + p.breakeven + '(' + (p.be_vs_spot_pct > 0 ? '+' : '') + p.be_vs_spot_pct + '% vs 今价) · R/R ' + (p.rr || '—') + ':1 · 共' + rec.n + '个候选(点行展开)' + (p.earnings_warn ? ' · ⚠️财报在到期前' : '') + '">' +
-    (isBull ? '📈BCS' : '📉BPS') + ' ' + md + ' ' + p.long_strike + '/' + p.short_strike + ' @' + p.debit.toFixed(2) + warn + ' <span style="opacity:.7">×' + rec.n + '</span></span>';
+  const p = rec.primary, md = (p.expiration || '').slice(5).replace('-', '/');
+  const warn = [p.earnings_warn ? zt('到期前有财报', 'earnings before expiry') : '', rec.rsi_warn ? 'RSI ' + (rec.rsi_now != null ? rec.rsi_now.toFixed(0) : '') : ''].filter(Boolean).join(', ');
+  return '<span title="' + tip(p.ticket + ', ' + zt('盈亏平衡 ', 'breakeven ') + p.breakeven + ', R/R ' + (p.rr || '—') + ':1') + '">' + (rec.dir === 'bull' ? 'BCS' : 'BPS') + ' ' + md + ' <b>' + p.long_strike + '/' + p.short_strike + '</b> @' + p.debit.toFixed(2) +
+    (warn ? '<span class="sub warn">' + warn + '</span>' : '') + '</span>';
 }
 
+// 今天触发的信号和它在这只票上的历史胜率; 达标的上色, 没达标的灰
 function sspCell(r) {
   const ss = r.ssp;
-  if (!ss) return '<span class="b-none">—</span>';
+  if (!ss) return '<span class="muted">—</span>';
   let h = '';
-  (ss.bull || []).forEach(s => {
-    if (s.alert) h += '<span class="pat ssp-bull" title="今日触发且历史达标(4周内High≥+5%)">▲' + s.key + ' ' + s.rate.toFixed(0) + '%·n' + s.n + '</span>';
-    else if (s.today) h += '<span class="pat" title="今日触发但未达标(N=' + s.n + ',胜率' + s.rate + '%)">' + s.key + ' ' + s.rate.toFixed(0) + '%</span>';
-  });
-  (ss.bear || []).forEach(s => {
-    if (s.alert) h += '<span class="pat ssp-bear" title="今日触发且历史达标(1周内Low≤−1%)">▼' + s.key + ' ' + s.rate.toFixed(0) + '%·n' + s.n + '</span>';
-    else if (s.today) h += '<span class="pat" title="今日触发但未达标(N=' + s.n + ',胜率' + s.rate + '%)">' + s.key + ' ' + s.rate.toFixed(0) + '%</span>';
-  });
-  // TA 信号(MACD/RSI/Volume,同 SSP 口径实测):今日触发的 alert 上 chip
-  ((r.tasig || {}).signals || []).forEach(s => {
-    if (s.alert) h += '<span class="pat ' + (s.dir === 'bull' ? 'ssp-bull' : 'ssp-bear') + '" title="今日触发且实测达标 n=' + s.n + '">' + (s.dir === 'bull' ? '▲' : '▼') + s.name + ' ' + s.rate.toFixed(0) + '%</span>';
-  });
-  // RSI 极端提示(v3 不罚分,仅提醒别追高杀跌)
-  const ts = r.tasig || {};
-  if (ts.rsi != null && (ts.rsi >= 75 || ts.rsi <= 25)) {
-    h += '<span class="pat" style="border-color:var(--red);color:var(--red)" title="RSI 极端提示:超买慎开bull/超卖慎开bear(不计分,仅提醒)">⛔RSI ' + ts.rsi.toFixed(0) + '</span>';
-  }
-  return h || '<span class="b-none">—</span>';
+  const one = (s, name, up) => '<span class="tg' + (s.alert ? (up ? ' up' : ' dn') : '') + '" title="' + tip(s.alert
+      ? zt('今天触发，历史达标，' + s.n + ' 次', 'Fired today and passes its backtest, ' + s.n + ' cases')
+      : zt('今天触发，历史没达标，' + s.n + ' 次', 'Fired today but fails its backtest, ' + s.n + ' cases')) + '">' + name + ' ' + s.rate.toFixed(0) + '%</span>';
+  (ss.bull || []).forEach(s => { if (s.alert || s.today) h += one(s, s.key, true); });
+  (ss.bear || []).forEach(s => { if (s.alert || s.today) h += one(s, s.key, false); });
+  ((r.tasig || {}).signals || []).forEach(s => { if (s.alert) h += one(s, s.name, s.dir === 'bull'); });
+  const rsi = (r.tasig || {}).rsi;     // 极端值只提醒, 不计分
+  if (rsi != null && (rsi >= 75 || rsi <= 25)) h += '<span class="tg warn" title="' + (rsi >= 75 ? ztt('超买，别追高', 'Overbought: do not chase') : ztt('超卖，别杀跌', 'Oversold: do not sell into it')) + '">RSI ' + rsi.toFixed(0) + '</span>';
+  return h || '<span class="muted">—</span>';
+}
+
+// 这只票近 5 天的异动期权: 看涨和看跌各花了多少钱, 颜色深浅跟着金额占比走
+function flowDetail(r) {
+  const f = r.oa_flow, all = f ? f.bull_prem + f.bear_prem : 0;
+  if (!all) return '';
+  const m = v => v >= 1e6 ? '$' + (v / 1e6).toFixed(1) + 'M' : '$' + Math.round(v / 1e3) + 'K';
+  const part = (v, rgb, label, n) => v ? '<span style="flex:' + v + ' 1 0;background:rgba(var(' + rgb + '),' + (0.25 + 0.6 * v / all).toFixed(2) + ')">' + label + ' ' + m(v) + zt('，' + n + ' 笔', ', ' + n + (n === 1 ? ' trade' : ' trades')) + '</span>' : '';
+  return '<div class="blk"><h4>' + zt('期权大单', 'Big option trades') + ' <span class="n">' + zt('最近 5 天', 'last 5 days') + '</span>' + hIcon('oaflow') + '</h4><div class="flow">' +
+    part(f.bull_prem, '--gain', zt('看涨', 'Bullish'), f.bull_n) + part(f.bear_prem, '--loss', zt('看跌', 'Bearish'), f.bear_n) + '</div></div>';
+}
+
+let _recPick = 0, _recFor = '';        // which suggestion the graph shows, and of which ticker
+function pickRec(tr, i) {
+  _recPick = i;
+  tr.parentNode.querySelectorAll('tr.pick').forEach((x, j) => x.classList.toggle('sel', j === i));
+  drawRec();
+}
+function drawRec() {
+  const el = document.getElementById('recPay'); if (!el) return;
+  const list = JSON.parse(el.dataset.list);
+  zeusPayoff(el, list[Math.min(_recPick, list.length - 1)]);
 }
 
 let _bcTickers = null;   // Barchart 榜单交集 tickers(null=不按 Barchart 过滤);由 ta_filters.js 设置
+function showCount(shown, all) {
+  document.getElementById('countLine').textContent = zt(shown + ' / ' + all + ' 只', shown + ' of ' + all);
+}
+function noneHtml() {
+  return '<div class="zempty"><b>' + zt('没有符合条件的票', 'No ticker matches') + '</b><span>' + zt('放宽上面的筛选试试。', 'Try loosening the filters above.') + '</span></div>';
+}
 function render() {
+  ['q', 'secSel', 'earnSel'].forEach(id => { const e = document.getElementById(id); e.classList.toggle('on', !!e.value.trim()); });
   let base = ROWS;
   if (_bcTickers) {   // 选了 Barchart 榜单:以交集为底, 池外票建最小 row(图/热力可画,表格简显)
     const _m = {}; ROWS.forEach(r => _m[String(r.ticker).toUpperCase()] = r);
@@ -497,48 +588,40 @@ function render() {
   }
   const rows = base.filter(passFilter);
   rows.sort((a, b) => (sortVal(b, SORT.key) - sortVal(a, SORT.key)) * (SORT.dir === -1 ? 1 : -1));
+  showCount(rows.length, base.length);
   if (TAVIEW === 'heat') { renderHeat(rows); return; }
   if (TAVIEW === 'chart') { renderCharts(rows); return; }
+  const oldScan = !!(DATA && DATA.price_date && DATA.due && DATA.price_date < DATA.due);      // then the last change is not today's
   document.getElementById('hdr').innerHTML = COLS.map(c =>
-    '<th onclick="headSort(\'' + c.k + '\')">' + c.t +
-    (SORT.key === c.k ? ' <span class="arr">' + (SORT.dir === -1 ? '▼' : '▲') + '</span>' : '') + '</th>').join('');
+    '<th class="' + c.cls + (SORT.key === c.k ? ' on' : '') + '" onclick="headSort(\'' + c.k + '\')">' + (c.k === 'chg_pct' && oldScan ? zt('当天涨跌', 'Change') : zt(c.t, c.en)) +
+    (SORT.key === c.k ? ' ' + (SORT.dir === -1 ? '▾' : '▴') : '') + '</th>').join('');
   const maxScore = Math.max(1, ...rows.map(r => r.score || 0));
+  const near = z => z ? fmtPct(z.dist, true) + ' <span class="' + (z.conf >= 3 ? 'c3' : 'muted') + '">x' + z.conf + '</span>' : '<span class="muted">—</span>';
   const body = [];
-  rows.slice(0, LIMIT).forEach((r, i) => {
-    if (r._nonpool) {   // Barchart 池外票:表格简显(无 TA 数据), 点开看图/Finviz
-      body.push('<tr class="row" onclick="showTaDetail(\'' + r.ticker + '\')" style="cursor:pointer">' +
-        '<td class="num muted">—</td><td><b>' + r.ticker + '</b> <span class="muted" style="font-size:11px">池外·点开看图</span></td>' +
-        '<td class="num">' + (r.close == null ? '—' : r.close) + '</td>' +
-        '<td colspan="10" class="muted">不在 TA 池(无评分)· 点开看日线图 / Finviz / 新闻</td></tr>');
+  rows.slice(0, LIMIT).forEach(r => {
+    if (r._nonpool) {   // Barchart 池外票:没有 TA 数据, 点开看图 / Finviz / 新闻
+      body.push('<tr class="row" onclick="showTaDetail(\'' + r.ticker + '\')"><td class="num muted">—</td><td><b>' + r.ticker + '</b></td>' +
+        '<td class="num">' + px(r.close) + '</td><td colspan="10" class="muted">' + zt('不在扫描的股票里，点开看日线图和新闻', 'Not in the scan. Open it for the daily chart and news') + '</td></tr>');
       return;
     }
-    const chgCls = r.chg_pct > 0 ? 'style="color:var(--green)"' : (r.chg_pct < 0 ? 'style="color:var(--red)"' : '');
     const sdc = (r.score_detail || {}).components || {};
     const sdTip = (r.score_detail && r.score_detail.dir)
-      ? ('S/R ' + (sdc.sr || 0) + ' · 穿越EMA ' + (sdc.emax || 0) + ' · 趋势 ' + (sdc.trend || 0) +
-         ' · MACD ' + (sdc.macd || 0) + (sdc.extra ? ' · 额外+' + sdc.extra : ''))
-      : '今日无同向证据(评分 0)';
+      ? zt('支撑阻力 ', 'Support/resistance ') + (sdc.sr || 0) + zt('，上穿均线 ', ', averages crossed ') + (sdc.emax || 0) + zt('，趋势 ', ', trend ') + (sdc.trend || 0) + ', MACD ' + (sdc.macd || 0) + (sdc.extra ? ', +' + sdc.extra : '')
+      : zt('今天没有同方向的信号', 'No signal points one way today');
     body.push('<tr class="row" onclick="toggleDetail(\'' + r.ticker + '\')">' +
-      '<td class="num" title="' + sdTip.replace(/"/g, '&quot;') + '"><span class="scorebar" style="width:' + Math.max(3, r.score / maxScore * 46) + 'px"></span> ' + r.score.toFixed(0) + '</td>' +
-      '<td>' + setupTag(r) + '<b>' + r.ticker + '</b>' + secTag(r) +
-        ' <span onclick="event.stopPropagation();showTaDetail(\'' + r.ticker + '\')" title="打开单票详情页(TA + Digest 新闻 + Finviz)" style="cursor:pointer;opacity:.55;font-size:11px">🔍</span></td>' +
-      '<td class="num">' + r.close + '</td>' +
-      '<td class="num" ' + chgCls + '>' + fmtPct(r.chg_pct, true) + '</td>' +
-      '<td>' + trendCell(r) + '</td>' +
-      '<td>' + earnCell(r) + '</td>' +
-      '<td>' + touchBadge(r) + '</td>' +
-      '<td class="num">' + (r.nearest && r.nearest.dn ? fmtPct(r.nearest.dn.dist, true) + ' <span class="conf' + r.nearest.dn.conf + '">x' + r.nearest.dn.conf + '</span>' : '—') + '</td>' +
-      '<td class="num">' + (r.nearest && r.nearest.up ? fmtPct(r.nearest.up.dist, true) + ' <span class="conf' + r.nearest.up.conf + '">x' + r.nearest.up.conf + '</span>' : '—') + '</td>' +
-      '<td class="num conf' + r.max_conf + '">' + (r.max_conf >= 3 ? '⭐x3' : 'x' + r.max_conf) + '</td>' +
-      '<td style="white-space:normal;max-width:210px">' + sspCell(r) + '</td>' +
-      '<td>' + optCell(r) + '</td>' +
-      '<td>' + recCell(r) + '</td></tr>');
-    if (OPEN === r.ticker) body.push('<tr><td colspan="13">' + detailHtml(r) + '</td></tr>');
+      '<td class="num" title="' + tip(sdTip) + '"><span class="scorebar" style="width:' + Math.max(3, r.score / maxScore * 46) + 'px"></span>' + r.score.toFixed(0) + '</td>' +
+      '<td><b>' + r.ticker + '</b> <button class="zb icon quiet" style="width:22px;height:20px;vertical-align:middle" onclick="event.stopPropagation();showTaDetail(\'' + r.ticker + '\')" title="' + ztt('打开详情', 'Open the details') + '"><i class="zi zi-external s"></i></button>' + setupTag(r) +
+        (r.sector ? '<span class="sub" title="' + tip([...new Set([secLabel(r.sector), catLabel(r.category)])].filter(Boolean).join(zt('，', ', '))) + '">' + tip(secLabel(r.sector)) + '</span>' : '') + '</td>' +
+      '<td class="num"><b>' + px(r.close) + '</b>' + (r.price_day ? '<span class="sub warn" title="' + ztt('这次没下载到新价格，用的是这一天的', 'No newer price came in with this scan, so this is from that day') + '">' + dayName(r.price_day) + '</span>' : '') + '</td><td class="num">' + pctSpan(r.chg_pct) + '</td>' +
+      '<td>' + trendCell(r) + '</td><td>' + earnCell(r) + '</td><td>' + touchBadge(r) + '</td>' +
+      '<td class="num">' + near((r.nearest || {}).dn) + '</td><td class="num">' + near((r.nearest || {}).up) + '</td>' +
+      '<td class="num ' + (r.max_conf >= 3 ? 'c3' : '') + '">x' + r.max_conf + '</td>' +
+      '<td style="white-space:normal;max-width:230px">' + sspCell(r) + '</td><td>' + optCell(r) + '</td><td>' + recCell(r) + '</td></tr>');
+    if (OPEN === r.ticker) body.push('<tr><td colspan="13" style="white-space:normal;padding:14px 6px 4px"><div class="rowdet">' + detailHtml(r) + '</div></td></tr>');
   });
-  document.getElementById('tbody').innerHTML = body.join('');
-  document.getElementById('countLine').textContent = rows.length + ' 票' + (rows.length > LIMIT ? '(显示前 ' + LIMIT + ')' : '');
+  document.getElementById('tbody').innerHTML = body.join('') || '<tr><td colspan="13">' + noneHtml() + '</td></tr>';
   document.getElementById('moreBtn').style.display = rows.length > LIMIT ? '' : 'none';
-  if (OPEN) { const r = rows.find(x => x.ticker === OPEN); if (r) drawSpark(r); }
+  if (OPEN && rows.some(x => x.ticker === OPEN)) { drawDetailChart(OPEN); drawRec(); }
 }
 
 async function toggleDetail(t) {
@@ -547,146 +630,125 @@ async function toggleDetail(t) {
   const r = ROWS.find(x => x.ticker === t);
   if (r && r.spark === undefined) {            // 详情重数据按需拉(列表已剥离 spark/zones)
     r.spark = null;                            // 占位防重复请求
+    r._zoneErr = null;
     try {
-      const dd = await fetch('/api/ta/detail/' + encodeURIComponent(t)).then(x => x.json());
+      const dd = await getJson('/api/ta/detail/' + encodeURIComponent(t));
       r.spark = dd.spark || null;
       r.zones = dd.zones || [];
-    } catch (e) { r.zones = r.zones || []; }
+    } catch (e) { r.spark = undefined; r._zoneErr = e; }          // asked again when the row is opened again
   }
   // 没批量算到推荐 → 现拉一个(只要有方向/趋势就给 debit spread)
   if (r && !r.spread_rec && r._recTried === undefined) {
     r._recTried = true;
+    render();                                  // the chart first: pricing a spread can take seconds
     try {
       const sr = await fetch('/api/ta/spread/' + encodeURIComponent(t)).then(x => x.json());
-      if (sr && sr.spread_rec) r.spread_rec = sr.spread_rec;
-      else r._recErr = (sr && sr.error) || '无推荐';
-    } catch (e) { r._recErr = '拉取失败'; }
+      if (sr && sr.spread_rec) { r.spread_rec = sr.spread_rec; freshDays(r); }
+      else r._recErr = sr && sr.error ? zt(sr.error, sr.error_en || sr.error) : zt('没有合适的价差', 'No spread fits');
+    } catch (e) { r._recErr = zt('读取失败', 'Could not load'); }
   }
   render();
 }
 
 function detailHtml(r) {
-  const zrows = (r.zones || []).map(z =>
-    '<tr><td class="conf' + z.conf + '">' + (z.conf >= 3 ? '⭐x3' : 'x' + z.conf) + '</td>' +
-    '<td class="num">' + z.avg + '</td><td class="num">' + z.lo + ' – ' + z.hi + '</td>' +
-    '<td>' + z.tfs + '</td><td class="num">' + z.n_pivots + '</td>' +
-    '<td class="num">' + fmtPct((z.avg / r.close - 1) * 100, true) + '</td></tr>').join('');
-  return '<div class="detail"><div class="detail-flex">' +
-    '<div><h4 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' + r.ticker + ' · S/R zones(黄金=金色带) ' +
-    '<span style="font-weight:400;font-size:11px;display:inline-flex;gap:3px">' +
-    '<button class="sparkWinBtn chip" data-win="63" onclick="setSparkWin(63)">短·3月</button>' +
-    '<button class="sparkWinBtn chip on" data-win="252" onclick="setSparkWin(252)">中·1年</button>' +
-    '<button class="sparkWinBtn chip" data-win="0" onclick="setSparkWin(0)">长·2年</button>' +
-    '</span></h4>' +
-    '<canvas class="spark" id="spark" width="760" height="230"></canvas></div>' +
-    '<div style="min-width:300px"><h4>S/R zones(' + (r.zones || []).length + ') ' + hIcon('srzones') + '</h4>' +
-    '<table class="ztab"><tr><th>Conf</th><th>中枢</th><th>区间</th><th>周期</th><th>pivots</th><th>距离</th></tr>' + zrows + '</table></div>' +
-    '<div style="min-width:220px"><h4>关键位 ' + hIcon('keylevels') + '</h4>' +
-    '<div class="muted">52周位置:<b>' + r.pos52 + '%</b></div>' + srStatsLine(r) + '</div>' +
-    setupDetail(r) +
-    optDetail(r) +
-    recDetail(r) +
-    '</div></div>';
+  const zs = (r.zones || []).slice().sort((a, b) => b.avg - a.avg);
+  const zrows = zs.map(z => '<tr><td class="num">' + px(z.avg) + '</td><td class="num">' + fmtPct((z.avg / r.close - 1) * 100, true) + '</td><td class="num muted">' + px(z.lo) + ' – ' + px(z.hi) + '</td>' +
+    '<td>x' + z.conf + ' <span class="muted">' + z.tfs + '</span></td><td class="num">' + z.n_pivots + '</td></tr>').join('');
+  return chartBlock() + '<div class="blk two"><div><h4>' + zt('支撑和阻力', 'Support and resistance') + ' <span class="n">' + zs.length + '</span>' + hIcon('srzones') + '</h4>' +
+    (zs.length ? '<div class="scroll" style="max-height:300px;overflow-y:auto"><table class="ztab"><tr><th class="num">' + zt('价位', 'Price') + '</th><th class="num">' + zt('距离', 'Distance') + '</th><th class="num">' + zt('区间', 'Range') + '</th><th>' + zt('强度', 'Strength') + '</th><th class="num">' + zt('拐点数', 'Turns') + '</th></tr>' + zrows + '</table></div>'
+      : r._zoneErr ? '<div class="zempty">' + failHtml(r._zoneErr, "OPEN=null;toggleDetail('" + r.ticker + "')") + '</div>'
+      : '<span class="muted">' + zt('没有找到', 'None found') + '</span>') + '</div>' +
+    '<div><h4>' + zt('关键位', 'Key levels') + ' ' + hIcon('keylevels') + '</h4><div>' + zt('在 52 周区间的 ', 'At ') + '<b>' + r.pos52 + '%</b>' + zt(' 处，0% 是最低，100% 是最高', ' of the 52-week range, 0% is the low and 100% the high') + '</div>' + srStatsLine(r) +
+    '<div style="margin-top:16px">' + setupDetail(r) + '</div></div></div>' + recDetail(r) + flowDetail(r) + optDetail(r);
+}
+function chartBlock() {
+  const w = window._sparkWin || 252;
+  return '<div class="blk"><h4>' + zt('日线图', 'Daily chart') + ' <span class="zseg tight">' + [[63, zt('3 个月', '3 months')], [252, zt('1 年', '1 year')], [504, zt('2 年', '2 years')]].map(x =>
+    '<button class="sparkWinBtn' + (w === x[0] ? ' on' : '') + '" data-win="' + x[0] + '" onclick="event.stopPropagation();setSparkWin(' + x[0] + ')">' + x[1] + '</button>').join('') + '</span></h4><canvas id="spark"></canvas></div>';
 }
 
 function srStatsLine(r) {
   const s = r.sr_stats;
   if (!s) return '';
-  const f = (x, lab) => x && x.n > 0 ? (lab + ' <b class="' + (x.qualified ? 'edge-bull' : '') + '">' + x.rate + '%</b><span class="muted">(n=' + x.n + (x.qualified ? '·edge+' + x.lift : (x.lift != null ? '·lift' + (x.lift > 0 ? '+' : '') + x.lift : '')) + ')</span>') : (lab + ' <span class="muted">样本不足</span>');
-  return '<div style="margin-top:6px;font-size:11px;color:var(--text2)">本票 S/R 触及历史(walk-forward):<br>' +
-    f(s.sup, '支撑→4周+5%') + ' · ' + f(s.res, '阻力→1周−1%') + '</div>';
+  const f = (x, lab) => '<div style="margin-top:4px">' + lab + (x && x.n > 0
+    ? '<b>' + x.rate + '%</b> <span class="muted">' + zt(x.n + ' 次', x.n + ' cases') + (x.lift != null ? zt('，比平时 ', ', vs normal ') + (x.lift > 0 ? '+' : '') + x.lift : '') + (x.qualified ? zt('，达标', ', passes') : '') + '</span>'
+    : '<span class="muted">' + zt('样本不足', 'too few cases') + '</span>') + '</div>';
+  if (!(s.sup || {}).days) return '<div class="muted" style="margin-top:4px">' + zt('碰到支撑和阻力以后的胜率，重新扫描后显示', 'Win rates after a touch show after the next scan') + '</div>';   // counted the old way
+  return '<div title="' + ztt('从碰到那天的收盘价算起，只看之后的 ' + s.sup.days + ' 个交易日；还不满这么多天的不算', 'From the close of that day, only the ' + s.sup.days + ' trading days after it; a touch without all of them yet is left out') + '">' +
+    f(s.sup, zt('碰到支撑后的 ' + s.sup.days + ' 个交易日里，最高涨过 5%：', 'High 5% or more above, in the ' + s.sup.days + ' trading days after a support touch: ')) + f(s.res, zt('碰到阻力后的 ' + s.sup.days + ' 个交易日里，最低跌过 1%：', 'Low 1% or more below, in the ' + s.sup.days + ' trading days after a resistance touch: ')) + '</div>';
 }
 
 function recDetail(r) {
   const rec = r.spread_rec;
-  if (!rec || !(rec.candidates || []).length) {
-    if (r._recErr) return '<div style="min-width:230px"><h4>期权推荐</h4><div class="muted" style="font-size:12px">' + r._recErr + '<br>(方向:' + ((r.setup || {}).long_bull ? '长期多头→可考虑 bull call' : '—') + ')</div></div>';
-    return '';
-  }
+  const head = n => '<div class="blk"><h4>' + zt('期权推荐', 'Option suggestions') + (n ? ' <span class="n">' + n + '</span>' : '') + hIcon('rec') + '</h4>';
+  if (!rec || !(rec.candidates || []).length) return r._recErr ? head('') + '<span class="muted">' + tip(r._recErr) + '</span></div>'
+    : r._recTried && !rec ? head('') + '<span class="muted">' + zt('正在算价差', 'Pricing spreads') + '</span></div>' : '';
   const isBull = rec.dir === 'bull';
-  const rows = rec.candidates.map((c, i) => {
-    const beOk = c.be_vs_spot_pct <= 0.2;
-    return '<tr style="' + (i === 0 ? 'background:rgba(63,185,80,.10)' : '') + '">' +
-      '<td>' + (i === 0 ? '✓推荐' : '') + '</td>' +
-      '<td>' + c.variant + '</td>' +
-      '<td>' + (c.expiration || '').slice(5) + '<span class="muted">(' + c.dte + 'd' + (String(c.exp_type).toLowerCase() === 'regular' ? '·月' : '') + ')</span></td>' +
+  const type = isBull ? 'C' : 'P';
+  const pays = rec.candidates.map(c => ({ legs: [{ type: type, strike: +c.long_strike, qty: 1 }, { type: type, strike: +c.short_strike, qty: -1 }], net: c.debit * 100, spot: r.close, h: 190 }));
+  const loss = c => -(c.max_loss != null ? c.max_loss : c.debit * 100), gain = c => c.max_profit != null ? c.max_profit : c.max_payoff;
+  const heat = zeusHeatScale(rec.candidates.map(loss).concat(rec.candidates.map(gain)));
+  if (_recPick >= pays.length || _recFor !== r.ticker) { _recPick = 0; _recFor = r.ticker; }
+  const rows = rec.candidates.map((c, i) => '<tr class="pick' + (i === _recPick ? ' sel' : '') + '" onclick="event.stopPropagation();pickRec(this,' + i + ')"><td>' + (i === 0 ? '<b>' + zt('首选', 'First') + '</b>' : '') + '</td><td>' + c.variant + '</td>' +
+      '<td>' + (c.expiration || '').slice(5) + ' <span class="muted">' + zt(c.dte + ' 天', c.dte + 'd') + '</span></td>' +
       '<td class="num">' + c.long_strike + '/' + c.short_strike + '</td>' +
-      '<td class="num" style="color:var(--red)">$' + ((c.max_loss != null ? c.max_loss : c.debit * 100)).toFixed(0) + '</td>' +
-      '<td class="num" style="color:var(--green)">$' + ((c.max_profit != null ? c.max_profit : c.max_payoff)).toFixed(0) + '</td>' +
-      '<td class="num"><b>' + (c.rr || '—') + ':1</b></td>' +
-      '<td class="num">' + (c.pop != null ? '<b style="color:' + (c.pop >= 50 ? 'var(--green)' : c.pop >= 35 ? 'var(--gold)' : 'var(--red)') + '">' + c.pop + '%</b>' : '—') + '</td>' +
-      '<td class="num" style="color:' + (beOk ? 'var(--green)' : 'var(--red)') + '">' + (c.be_vs_spot_pct > 0 ? '+' : '') + c.be_vs_spot_pct + '%</td>' +
-      '<td>' + (c.earnings_warn ? '<span style="color:var(--red)">⚠️财报</span>' : '<span class="muted">—</span>') +
-      ' <button onclick="openInBuilder(\'' + r.ticker + '\',\'' + c.expiration + '\',\'' + rec.dir + '\',' + c.long_strike + ',' + c.short_strike + ')" style="font-size:9px;background:#1f6feb;color:#fff;border:none;border-radius:3px;padding:2px 6px;cursor:pointer;margin-right:3px" title="载入模拟盘">⚡模拟盘</button>' +
-      ' <code style="font-size:9px;background:var(--bg3);padding:1px 4px;border-radius:3px;cursor:pointer" title="' + c.ticket + '(点击复制)" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.title.split(\'(\')[0].trim())">📋</code></td></tr>';
-  }).join('');
-  return '<div style="min-width:430px"><h4>期权推荐 · ' + (isBull ? '📈 Bull Call(ATM/+10%·+5% · 35-45 DTE)' : '📉 看空(不推荐开单)') + ' · ' + rec.n + ' 个候选 ' + hIcon('rec') + '</h4>' +
-    (rec.dte_reason ? '<div class="muted" style="font-size:11px;margin-bottom:4px">⏳ 到期逻辑:' + rec.dte_reason + '</div>' : '') +
-    '<table class="ztab"><tr><th></th><th>腿型</th><th>到期</th><th>strikes</th><th>借记</th><th>最大亏</th><th>最大盈</th><th>R/R</th><th title="到期价越过盈亏平衡的概率(lognormal·long腿隐波)">POP</th><th>BE vs今价</th><th></th></tr>' + rows + '</table>' +
-    '<div class="muted" style="margin-top:4px">' + (isBull ? '✓推荐 = 盈亏平衡≤今价里 R/R 最高(赌不破今价);BE% 绿=平衡点在今价下方' : '✓推荐 = R/R 最高') + ' · 最大亏=借记×100 · POP=盈利概率(隐波估) · 📋复制订单票</div></div>';
+      '<td class="num" style="background:' + zeusHeat(loss(c), heat) + '">' + usd(loss(c)) + '</td>' +
+      '<td class="num" style="background:' + zeusHeat(gain(c), heat) + '">' + usd(gain(c)) + '</td>' +
+      '<td class="num">' + (c.rr || '—') + ':1</td><td class="num">' + (c.pop != null ? c.pop + '%' : '—') + '</td>' +
+      '<td class="num">' + (c.be_vs_spot_pct > 0 ? '+' : '') + c.be_vs_spot_pct + '%</td>' +
+      '<td style="white-space:nowrap;text-align:right">' + (c.earnings_warn ? '<span class="warn" style="margin-right:8px">' + zt('到期前有财报', 'Earnings before expiry') + '</span>' : '') +
+      '<button class="zb" style="height:24px" onclick="event.stopPropagation();openInBuilder(\'' + r.ticker + '\',\'' + c.expiration + '\',\'' + rec.dir + '\',' + c.long_strike + ',' + c.short_strike + ')">' + zt('放进模拟盘', 'Paper trade') + '</button> ' +
+      '<button class="zb" style="height:24px" title="' + tip(c.ticket) + '" data-ticket="' + tip(c.ticket) + '" onclick="event.stopPropagation();copyTicket(this)">' + zt('复制订单', 'Copy order') + '</button></td></tr>').join('');
+  const dtes = rec.candidates.map(c => c.dte).filter(n => n != null), d0 = Math.min(...dtes), d1 = Math.max(...dtes), span = d0 === d1 ? '' + d0 : zt(d0 + ' 到 ' + d1, d0 + ' to ' + d1);
+  const far = rec.candidates.some(c => c.dteThen < 35 || c.dteThen > 45);
+  return head(isBull ? (dtes.length ? zt('看涨价差，' + span + ' 天到期', 'bull call spreads, ' + span + ' days out') : zt('看涨价差', 'bull call spreads')) : zt('看空，不推荐开单', 'bearish, no trade suggested')) +
+    '<div class="scroll"><table class="ztab"><tr><th></th><th>' + zt('两腿', 'Legs') + '</th><th>' + zt('到期', 'Expires') + '</th><th class="num">' + zt('行权价', 'Strikes') + '</th><th class="num">' + zt('最大亏损', 'Max loss') + '</th><th class="num">' + zt('最大盈利', 'Max profit') + '</th><th class="num">R/R</th>' +
+    '<th class="num" title="' + ztt('到期价越过盈亏平衡的概率，用隐含波动率估算', 'Chance of finishing past breakeven, estimated from implied volatility') + '">' + zt('盈利概率', 'Chance of profit') + '</th><th class="num">' + zt('盈亏平衡离现价', 'Breakeven vs price') + '</th><th></th></tr>' + rows + '</table></div>' +
+    '<div id="recPay" style="height:190px;margin-top:12px" data-list="' + tip(JSON.stringify(pays)) + '"></div>' +
+    '<div class="muted" style="margin-top:6px">' + zt('点一行，图就换成那一行。', 'Click a row to see its graph. ') + (isBull ? zt('首选是卖出腿最远的一个，一般高 10%。', 'First = the one with the short leg furthest out, usually 10% higher.') : zt('首选是 R/R 最高的一个。', 'First = the highest R/R.')) +
+    (far ? zt('35 到 45 天里没有到期日，用了最近的。', ' No expiration falls 35 to 45 days out, so the nearest one is used.') : '') +
+    (window._tdSym ? zt('按 B 键也能把它放进模拟盘。', ' Press B to load it into Paper Trade.') : '') + '</div></div>';
 }
 
-
-function drawSpark(r) {
-  window._sparkRow = r;
-  if (window._sparkWin === undefined) window._sparkWin = 252;   // 默认中(~1年)
-  const cv = document.getElementById('spark');
-  if (!cv || !r.spark) return;
-  const ctx = cv.getContext('2d');
-  const W = cv.width, H = cv.height, padL = 46, padR = 8, padT = 8, padB = 18;
-  ctx.clearRect(0, 0, W, H);
-  const win = window._sparkWin;                                  // 0=全部(长)
-  let cl = r.spark.close, ds = r.spark.dates;
-  if (win > 0 && cl.length > win) { cl = cl.slice(-win); ds = ds.slice(-win); }
-  if (!cl || cl.length < 2) return;
-  let lo = Math.min(...cl), hi = Math.max(...cl);
-  (r.zones || []).forEach(z => { if (z.lo < hi * 1.15 && z.hi > lo * 0.85) { lo = Math.min(lo, z.lo); hi = Math.max(hi, z.hi); } });
-  const pad = (hi - lo) * 0.04 || 1; lo -= pad; hi += pad;
-  const X = i => padL + i / (cl.length - 1) * (W - padL - padR);
-  const Y = v => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
-  // zone 色带
-  (r.zones || []).forEach(z => {
-    if (z.hi < lo || z.lo > hi) return;
-    ctx.fillStyle = z.conf >= 3 ? 'rgba(227,179,65,0.20)' : 'rgba(88,166,255,0.10)';
-    ctx.fillRect(padL, Y(z.hi), W - padL - padR, Math.max(2, Y(z.lo) - Y(z.hi)));
-    ctx.strokeStyle = z.conf >= 3 ? 'rgba(227,179,65,0.5)' : 'rgba(88,166,255,0.25)';
-    ctx.strokeRect(padL, Y(z.hi), W - padL - padR, Math.max(2, Y(z.lo) - Y(z.hi)));
-  });
-  // y 轴
-  ctx.font = '9px monospace'; ctx.fillStyle = '#8b949e'; ctx.textAlign = 'right';
-  for (let i = 0; i <= 4; i++) {
-    const v = lo + (hi - lo) * i / 4;
-    ctx.fillText(v.toFixed(v > 50 ? 0 : 2), padL - 4, Y(v) + 3);
-  }
-  // close 线
-  ctx.strokeStyle = '#e6edf3'; ctx.lineWidth = 1.6; ctx.beginPath();
-  cl.forEach((v, i) => { i ? ctx.lineTo(X(i), Y(v)) : ctx.moveTo(X(i), Y(v)); });
-  ctx.stroke();
-  // 最后价标记
-  ctx.fillStyle = '#3fb950'; ctx.beginPath(); ctx.arc(X(cl.length - 1), Y(cl[cl.length - 1]), 3, 0, 6.3); ctx.fill();
-  // x 轴日期
-  ctx.textAlign = 'center';
-  [0, Math.floor(ds.length / 2), ds.length - 1].forEach(i => ctx.fillText(ds[i].slice(5), X(i), H - 5));
-}
-
-// S/R 图 短/中/长 窗口切换(63根≈3月 / 252≈1年 / 0=全部≈2年)
+// ── 详情里的日线图: 跟图墙同一套画法 ──
 function setSparkWin(win) {
   window._sparkWin = win;
   document.querySelectorAll('.sparkWinBtn').forEach(b => b.classList.toggle('on', (+b.dataset.win) === win));
-  if (window._sparkRow) drawSpark(window._sparkRow);
+  drawDetailChart(window._tdSym || OPEN);
+}
+async function drawDetailChart(sym) {
+  const cv = document.getElementById('spark');
+  if (!cv || !sym) return;
+  const h = Math.max(240, Math.min(360, Math.round(window.innerHeight * 0.4)));
+  const key = sym + '_' + (window._sparkWin || 252);
+  if (!_ohlcCache[key]) zeusCandles.note(cv, zt('加载中…', 'Loading…'), h);
+  let d = null, failed = false;
+  try { d = await ohlc(sym, window._sparkWin || 252); } catch (e) { failed = true; }
+  if (document.getElementById('spark') !== cv) return;      // 期间换了票
+  const pe = document.getElementById('tdFbPrice');
+  if (!d) { zeusCandles.note(cv, failed ? zt('没有读到日线', 'Could not load the daily prices') : zt('没有日线数据', 'No daily prices'), h); if (pe) pe.textContent = ''; return; }
+  zeusCandles(cv, d, { h: h });
+  if (pe) {                                                   // 池外票: 现价用最新收盘
+    const n = d.c.length, last = d.c[n - 1], prev = n > 1 ? d.c[n - 2] : last;
+    pe.innerHTML = '$' + px(last) + ' ' + pctSpan(prev ? (last / prev - 1) * 100 : 0) +
+      ' <span class="muted" style="font-size:11px">' + zt(dayName('0-' + d.d[n - 1]) + '收盘价', 'Close of ' + dayName('0-' + d.d[n - 1])) + '</span>';
+  }
 }
 
-// ── 视图切换:Table / 图(finviz) / Heatmap ──
-let TAVIEW = 'chart', HEAT_GROUP = 'sector', CHART_COLS = 5, CHART_RANGE = 126;
+// ── 视图切换:表格 / 图 / 热力图 ──
+let TAVIEW = 'chart', HEAT_GROUP = 'sector', CHART_COLS = 4, CHART_RANGE = 126;
+function showView() {
+  document.getElementById('filterBar').dataset.view = TAVIEW;
+  const on = { tbl: 'table', chartWrap: 'chart', heatWrap: 'heat', legend: 'table' };
+  Object.keys(on).forEach(id => { document.getElementById(id).style.display = ROWS.length && on[id] === TAVIEW ? '' : 'none'; });
+  if (TAVIEW !== 'table') document.getElementById('moreBtn').style.display = 'none';
+}
 function setTaView(v) {
   TAVIEW = v;
   document.getElementById('vbTable').classList.toggle('on', v === 'table');
   document.getElementById('vbChart').classList.toggle('on', v === 'chart');
   document.getElementById('vbHeat').classList.toggle('on', v === 'heat');
-  document.getElementById('tbl').style.display = v === 'table' ? '' : 'none';
-  document.getElementById('chartWrap').style.display = v === 'chart' ? '' : 'none';
-  document.getElementById('heatWrap').style.display = v === 'heat' ? '' : 'none';
-  const lg = document.getElementById('legend'); if (lg) lg.style.display = v === 'table' ? '' : 'none';
+  showView();
   render();
 }
 function setHeatGroup(g) {
@@ -705,182 +767,117 @@ function setChartRange(days) {
   [63, 126, 252, 504].forEach(x => { const b = document.getElementById('cr' + x); if (b) b.classList.toggle('on', x === days); });
   render();
 }
-// 📊 图视图:finviz 6 个月日线图(candle + SMA50/200 + 量 + 趋势线),2/3 每行,点进详情
 function renderCharts(rows) {
-  document.getElementById('tbl').style.display = 'none';
-  document.getElementById('heatWrap').style.display = 'none';
-  document.getElementById('chartWrap').style.display = '';
-  const lg = document.getElementById('legend'); if (lg) lg.style.display = 'none';
-  document.getElementById('countLine').textContent = rows.length + ' 票 · 图';
-  document.getElementById('moreBtn').style.display = 'none';
   const body = document.getElementById('chartBody');
-  if (!rows.length) { body.innerHTML = '<div class="muted" style="padding:24px;text-align:center">当前筛选无票</div>'; return; }
-  let h = '<div style="display:grid;grid-template-columns:repeat(' + CHART_COLS + ',minmax(0,1fr));gap:10px">';
-  rows.forEach(r => {
-    const cp = r.chg_pct == null ? 0 : r.chg_pct;
-    const cpc = cp > 0 ? 'var(--green)' : (cp < 0 ? 'var(--red)' : 'var(--text2)');
-    const dir = (r.score_detail || {}).dir;
-    h += '<div onclick="showTaDetail(\'' + r.ticker + '\')" style="cursor:pointer;background:var(--bg2);border:1px solid ' + (dir === 'bull' ? '#238636' : 'var(--border)') + ';border-radius:8px;overflow:hidden">' +
-      '<div style="display:flex;align-items:center;gap:7px;padding:5px 9px;font-size:12px">' +
-        '<b style="color:#e6edf3;font-size:13px">' + r.ticker + '</b>' +
-        '<span class="muted">' + (r.close != null ? r.close : '') + '</span>' +
-        '<span style="color:' + cpc + '">' + (cp >= 0 ? '+' : '') + cp.toFixed(2) + '%</span>' +
-        '<span style="font-size:10px;color:var(--text2)">' + secLabel(r.sector || '') + '</span>' +
-        '<span style="margin-left:auto;font-weight:700;color:' + ((r.score || 0) >= 50 ? 'var(--green)' : 'var(--text2)') + '">分 ' + (r.score || 0).toFixed(0) + '</span></div>' +
-      '<canvas class="miniChart" data-ticker="' + r.ticker + '" style="width:100%;display:block;height:172px;background:#0b0e14"></canvas></div>';
-  });
-  h += '</div>';
-  body.innerHTML = h;
+  if (!rows.length) { body.innerHTML = noneHtml(); return; }
+  body.innerHTML = '<div class="cards" style="grid-template-columns:repeat(' + CHART_COLS + ',minmax(0,1fr))">' + rows.map(r =>
+    '<div class="card" onclick="showTaDetail(\'' + r.ticker + '\')"><div class="l1"><b>' + r.ticker + '</b><b class="px">' + (r.close != null ? px(r.close) : '') + '</b>' + (r.chg_pct == null ? '' : pctSpan(r.chg_pct)) + '</div>' +
+    '<div class="l2"><span>' + tip(secLabel(r.sector || '')) + '</span><span>' + zt('评分 ', 'Score ') + (r.score || 0).toFixed(0) + '</span></div>' +
+    '<canvas class="miniChart" data-ticker="' + r.ticker + '"></canvas></div>').join('') + '</div>';
   _ensureChartObs();
-  body.querySelectorAll('.miniChart').forEach(cv => _chartObs.observe(cv));
+  body.querySelectorAll('.miniChart').forEach(cv => { cv.style.height = zeusCandles.height(cv.clientWidth || 300) + 'px'; _chartObs.observe(cv); });
 }
-// 懒加载:画进视口的图才拉 OHLC 自绘(自己的数据,无 finviz 延迟,所有票都有)
+// 懒加载:滚到附近的图才去拿日线
 let _chartObs = null;
-const _ohlcCache = {};
+const _ohlcCache = {};        // kept for an hour: the page can stay open for days, and a new day brings a new bar
 function _ensureChartObs() {
   if (_chartObs) return;
   _chartObs = new IntersectionObserver((ents) => {
     ents.forEach(e => { if (e.isIntersecting) { _chartObs.unobserve(e.target); loadChart(e.target); } });
-  }, {rootMargin: '300px'});
+  }, {root: document.getElementById('taMain'), rootMargin: '300px'});
+  let timer = null;
+  new ResizeObserver(() => { clearTimeout(timer); timer = setTimeout(() => document.querySelectorAll('.miniChart').forEach(zeusCandles.resize), 120); })
+    .observe(document.getElementById('taMain'));
+}
+// 日线: 先问扫描用的本地数据, 没有(池外票)再问 yfinance
+async function ohlc(t, days) {
+  const key = t + '_' + days;
+  if (_ohlcCache[key] && Date.now() - _ohlcCache[key].at < 3600e3) return _ohlcCache[key];
+  const ok = d => d && !d.error && d.c && d.c.length;
+  let d = await getJson('/api/ta/ohlc/' + encodeURIComponent(t) + '?days=' + days);
+  if (!ok(d)) d = await getJson('/api/barchart/ohlc/' + encodeURIComponent(t) + '?days=' + days);
+  if (!ok(d)) return null;
+  d.at = Date.now();
+  return (_ohlcCache[key] = d);
 }
 async function loadChart(cv) {
-  const t = cv.dataset.ticker, key = t + '_' + CHART_RANGE;
+  const h = zeusCandles.height(cv.clientWidth || 300);
   try {
-    let d = _ohlcCache[key];
-    if (!d) {
-      d = await (await fetch('/api/ta/ohlc/' + encodeURIComponent(t) + '?days=' + CHART_RANGE)).json();
-      if (!d || d.error || !d.c || !d.c.length) d = await (await fetch('/api/barchart/ohlc/' + encodeURIComponent(t) + '?days=' + CHART_RANGE)).json();  // 池外票 yfinance fallback
-      if (d && d.c && d.c.length) _ohlcCache[key] = d;
-    }
-    const cx = cv.getContext('2d');
-    const dpr = window.devicePixelRatio || 1, W = cv.clientWidth || 360, H = 172;
-    cv.width = W * dpr; cv.height = H * dpr; cx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    cx.clearRect(0, 0, W, H);
-    if (!d || !d.c || !d.c.length) { cx.fillStyle = '#6e7681'; cx.font = '12px sans-serif'; cx.fillText('无数据', 10, 22); return; }
-    drawCandles(cx, d, W, H);
-  } catch (e) {}
+    const d = await ohlc(cv.dataset.ticker, CHART_RANGE);
+    if (d) zeusCandles(cv, d, { h: h }); else zeusCandles.note(cv, zt('没有数据', 'No data'), h);
+  } catch (e) { zeusCandles.note(cv, zt('没有读到数据', 'Could not load'), h); }
 }
-function drawCandles(cx, d, W, H) {
-  const n = d.c.length, padR = 46, padL = 4, padT = 6;
-  const volH = 30, gap = 6, priceB = H - volH - gap, priceH = priceB - padT;
-  let lo = Infinity, hi = -Infinity;
-  for (let i = 0; i < n; i++) { if (d.l[i] != null && d.l[i] < lo) lo = d.l[i]; if (d.h[i] != null && d.h[i] > hi) hi = d.h[i]; }
-  [d.sma50, d.sma200].forEach(s => s && s.forEach(v => { if (v != null) { if (v < lo) lo = v; if (v > hi) hi = v; } }));
-  if (!(hi > lo)) return;
-  const pad = (hi - lo) * 0.04; lo -= pad; hi += pad;
-  const plotW = W - padL - padR;
-  const X = i => padL + (n <= 1 ? plotW / 2 : i / (n - 1) * plotW);
-  const Y = v => padT + (1 - (v - lo) / (hi - lo)) * priceH;
-  const bw = Math.max(1, Math.min(7, plotW / n * 0.66));
-  // 价格网格 + 右轴
-  cx.font = '9px -apple-system,monospace'; cx.textAlign = 'left';
-  cx.strokeStyle = 'rgba(120,130,150,0.12)';
-  for (let k = 0; k <= 3; k++) { const v = lo + (hi - lo) * k / 3, y = Y(v); cx.beginPath(); cx.moveTo(padL, y); cx.lineTo(W - padR, y); cx.stroke(); cx.fillStyle = '#6e7681'; cx.fillText(v.toFixed(v >= 100 ? 0 : 1), W - padR + 3, y + 3); }
-  // S/R zones(横线+band;支撑绿/阻力红 by 末价;conf→粗细;⭐=日周月共振 conf≥3)
-  if (d.zones && d.zones.length) {
-    const lastC = d.c[n - 1];
-    d.zones.forEach(z => {
-      if (z.avg > hi || z.avg < lo) return;
-      const rgb = z.avg < lastC ? '63,185,80' : '248,81,73';
-      cx.fillStyle = 'rgba(' + rgb + ',0.07)'; cx.fillRect(padL, Y(z.hi), W - padR - padL, Math.max(1, Y(z.lo) - Y(z.hi)));
-      cx.strokeStyle = 'rgba(' + rgb + ',' + Math.min(0.55, 0.2 + z.conf * 0.12) + ')';
-      cx.lineWidth = z.conf >= 3 ? 1.5 : 1; cx.setLineDash(z.conf >= 3 ? [] : [3, 3]);
-      cx.beginPath(); cx.moveTo(padL, Y(z.avg)); cx.lineTo(W - padR, Y(z.avg)); cx.stroke();
-      cx.setLineDash([]); cx.lineWidth = 1;
-      if (z.conf >= 3) { cx.fillStyle = 'rgba(' + rgb + ',0.95)'; cx.textAlign = 'left'; cx.fillText('⭐', padL + 1, Y(z.avg) - 2); }
-    });
-  }
-  // 量
-  let vmax = 1; for (let i = 0; i < n; i++) if (d.v[i] > vmax) vmax = d.v[i];
-  for (let i = 0; i < n; i++) { const up = d.c[i] >= d.o[i]; const vh = (d.v[i] / vmax) * volH; cx.fillStyle = up ? 'rgba(63,185,80,0.45)' : 'rgba(248,81,73,0.45)'; cx.fillRect(X(i) - bw / 2, H - vh, bw, vh); }
-  // candle
-  for (let i = 0; i < n; i++) {
-    if (d.o[i] == null) continue;
-    const up = d.c[i] >= d.o[i], col = up ? '#3fb950' : '#f85149';
-    cx.strokeStyle = col; cx.fillStyle = col;
-    cx.beginPath(); cx.moveTo(X(i), Y(d.h[i])); cx.lineTo(X(i), Y(d.l[i])); cx.stroke();
-    const yo = Y(d.o[i]), yc = Y(d.c[i]); cx.fillRect(X(i) - bw / 2, Math.min(yo, yc), bw, Math.max(1, Math.abs(yc - yo)));
-  }
-  // SMA50(橙)/ SMA200(蓝)
-  const line = (s, color) => {
-    if (!s) return; cx.strokeStyle = color; cx.lineWidth = 1.2; cx.beginPath(); let started = false;
-    for (let i = 0; i < n; i++) { if (s[i] == null) { started = false; continue; } const x = X(i), y = Y(s[i]); if (!started) { cx.moveTo(x, y); started = true; } else cx.lineTo(x, y); }
-    cx.stroke(); cx.lineWidth = 1;
-  };
-  line(d.sma50, '#e3a008'); line(d.sma200, '#2f81f7');
-  // 末价标
-  const last = d.c[n - 1]; if (last != null) { const y = Y(last); cx.fillStyle = '#e6b800'; cx.fillRect(W - padR, y - 7, padR, 14); cx.fillStyle = '#000'; cx.textAlign = 'left'; cx.fillText(last.toFixed(last >= 100 ? 0 : 1), W - padR + 3, y + 3); }
-}
-// 今日涨跌 → 颜色(绿涨红跌,±4% 饱和)
+// 今日涨跌 → 颜色, 跟选股热力图一样: 中间是蓝灰, ±3% 到顶
 function chgColor(p) {
-  if (p == null || isNaN(p)) return '#30363d';
-  const a = Math.min(1, Math.abs(p) / 4);
-  return (p >= 0 ? 'rgba(46,160,67,' : 'rgba(248,81,73,') + (0.22 + 0.6 * a).toFixed(2) + ')';
+  if (p == null || isNaN(p)) return '#343a63';
+  const a = Math.min(1, Math.abs(p) / 3), mid = [46, 51, 68], end = p >= 0 ? [35, 134, 54] : [207, 58, 52];
+  return 'rgb(' + mid.map((m, i) => Math.round(m + (end[i] - m) * a)).join(',') + ')';
 }
 function heatKey(r) {
   return (HEAT_GROUP === 'industry') ? (r.industry || r.sector || '未分类') : (r.sector || '未分类');
 }
 function renderHeat(rows) {
-  document.getElementById('tbl').style.display = 'none';
-  document.getElementById('heatWrap').style.display = '';
-  const lg = document.getElementById('legend'); if (lg) lg.style.display = 'none';
-  document.getElementById('countLine').textContent = rows.length + ' 票 · Heatmap';
-  document.getElementById('moreBtn').style.display = 'none';
   const body = document.getElementById('heatBody');
-  if (!rows.length) { body.innerHTML = '<div class="muted" style="padding:24px;text-align:center">当前筛选无票</div>'; return; }
+  if (!rows.length) { body.innerHTML = noneHtml(); return; }
   const groups = {};
   rows.forEach(r => { const k = heatKey(r); (groups[k] = groups[k] || []).push(r); });
   const avgOf = g => g.reduce((s, r) => s + (r.chg_pct || 0), 0) / g.length;
-  const order = Object.keys(groups).sort((a, b) => avgOf(groups[b]) - avgOf(groups[a]));
   const maxSc = Math.max(1, ...rows.map(r => r.score || 0));
-  let h = '';
-  order.forEach(k => {
+  body.innerHTML = Object.keys(groups).sort((a, b) => avgOf(groups[b]) - avgOf(groups[a])).map(k => {
     const g = groups[k].slice().sort((a, b) => (b.score || 0) - (a.score || 0));
-    const avg = avgOf(g);
-    h += '<div style="margin-bottom:12px">' +
-      '<div style="font-size:12px;font-weight:600;color:#c9d1d9;margin-bottom:5px">' + secLabel(k) +
-      ' <span class="muted" style="font-weight:400">· ' + g.length + ' 票 · 均 ' + (avg >= 0 ? '+' : '') + avg.toFixed(1) + '%</span></div>' +
-      '<div style="display:flex;flex-wrap:wrap;gap:4px">';
-    g.forEach(r => {
-      const w = 54 + Math.round((r.score || 0) / maxSc * 44);
-      const dir = (r.score_detail || {}).dir;
-      const cp = r.chg_pct == null ? 0 : r.chg_pct;
-      h += '<div onclick="showTaDetail(\'' + r.ticker + '\')" title="' + r.ticker + ' · 分 ' + (r.score || 0).toFixed(0) + ' · 今日 ' + (cp >= 0 ? '+' : '') + cp.toFixed(1) + '%" ' +
-        'style="cursor:pointer;width:' + w + 'px;height:46px;border-radius:5px;background:' + chgColor(cp) +
-        ';border:1px solid ' + (dir === 'bull' ? '#3fb950' : 'rgba(255,255,255,.12)') + ';display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden">' +
-        '<b style="font-size:12px;color:#fff">' + r.ticker + '</b>' +
-        '<span style="font-size:10px;color:#e6edf3">' + (cp >= 0 ? '+' : '') + cp.toFixed(1) + '%</span></div>';
-    });
-    h += '</div></div>';
-  });
-  body.innerHTML = h;
+    return '<div><b>' + tip(secLabel(k)) + '</b> <span class="muted">' + zt(g.length + ' 只，平均 ', g.length + (g.length === 1 ? ' stock, average ' : ' stocks, average ')) + '</span>' + pctSpan(avgOf(g), 1) + '<div class="tiles">' + g.map(r =>
+      '<div class="tile" onclick="showTaDetail(\'' + r.ticker + '\')" title="' + tip(r.ticker + zt('，评分 ', ', score ') + (r.score || 0).toFixed(0)) + '" style="width:' + (58 + Math.round((r.score || 0) / maxSc * 44)) + 'px;background:' + chgColor(r.chg_pct) + '">' +
+      '<b>' + r.ticker + '</b><span>' + (r.chg_pct == null ? '' : (r.chg_pct > 0 ? '+' : '') + r.chg_pct.toFixed(1) + '%') + '</span></div>').join('') + '</div></div>';
+  }).join('');
 }
 
 // ── 扫描控制 ──
 let pollTimer = null;
 async function runScan() {
-  try { await fetch('/api/ta/run', {method: 'POST'}); } catch (e) {}
-  document.getElementById('progressWrap').style.display = 'flex';
+  document.getElementById('progressWrap').style.display = 'inline-flex';
+  document.getElementById('progressFill').style.width = '0%';
+  document.getElementById('progressMsg').textContent = zt('正在启动…', 'Starting…');
   document.getElementById('runBtn').disabled = true;
+  try {
+    const r = await fetch('/api/ta/run', {method: 'POST'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+  } catch (e) { scanStopped(zt('没能开始扫描：', 'Could not start the scan: ') + (e.message || e)); return; }
+  _pollMiss = 0;
   poll();
 }
+function scanStopped(text) {
+  document.getElementById('progressMsg').textContent = text;
+  document.getElementById('progressFill').style.width = '0%';
+  document.getElementById('runBtn').disabled = false;
+}
+let _pollMiss = 0;
 async function poll() {
   if (pollTimer) clearTimeout(pollTimer);
   let st = null;
-  try { st = await (await fetch('/api/ta/status')).json(); } catch (e) {}
-  if (st) {
+  try { const r = await fetch('/api/ta/status'); if (r.ok) st = await r.json(); } catch (e) {}
+  if (!st) {                       // one missed answer is nothing; after five say so, but keep looking: the scan may still be running
+    if (++_pollMiss >= 5) document.getElementById('progressMsg').textContent = zt('连不上服务器，还在重试', 'The server does not answer, still trying');
+    pollTimer = setTimeout(poll, _pollMiss < 5 ? 1500 : 10000);
+    return;
+  }
+  _pollMiss = 0;
+  {
     document.getElementById('progressFill').style.width = (st.pct || 0) + '%';
-    document.getElementById('progressMsg').textContent = st.msg || '';
+    // the scan reports its steps in Chinese, at fixed percentages: to 3 the list, to 55 prices, to 94 analysis, then the scores
+    const p = st.pct || 0;
+    document.getElementById('progressMsg').textContent = st.error ? zt('扫描失败：', 'Scan failed: ') + st.error
+      : p < 3 ? zt('正在准备股票名单', 'Preparing the list of stocks') : p < 55 ? zt('正在下载日线', 'Downloading daily prices') : p < 94 ? zt('正在算支撑阻力和信号', 'Working out support, resistance and signals')
+      : p < 97 ? zt('正在评分', 'Scoring') : p < 100 ? zt('正在挑期权', 'Picking options') : zt('好了', 'Done');
     if (st.running) { pollTimer = setTimeout(poll, 1500); return; }
     document.getElementById('runBtn').disabled = false;
     if (!st.error && st.pct >= 100) { document.getElementById('progressWrap').style.display = 'none'; load(); return; }
+    if (!st.error) scanStopped(zt('扫描中断了，请重新开始', 'The scan stopped. Run it again.'));        // the server was restarted
   }
-  document.getElementById('runBtn').disabled = false;
 }
 // ═══════════════ EOD 期权链爬取状态条 + 「现在盘后爬取」═══════════════
 let _eodS = null, _eodCrawlPoll = null;
 
-// EOD 期权链爬取状态条(只读 /api/ta/eod_status;进页面 / 点 ↻ 刷新)
+// EOD 期权链爬取状态(只读 /api/ta/eod_status;进页面时读一次)
 async function loadEodStatus() {
   const el = document.getElementById('eodStatus');
   if (!el) return;
@@ -888,66 +885,78 @@ async function loadEodStatus() {
   try { s = await fetch('/api/ta/eod_status').then(r => r.json()); } catch (e) {}
   _eodS = s;
   if (!s || !s.ok) { el.style.display = 'none'; return; }
-  const dot = s.state === 'done' ? 'var(--green)' : (s.state === 'pending' ? 'var(--orange,#d8943a)' : 'var(--text2)');
-  const icon = s.state === 'done' ? '🟢' : (s.state === 'pending' ? '🟠' : '⚪');
-  const tip = (s.summary || []).join(' · ');
-  let btn = '';
-  if (s.state === 'pending') btn = '<button class="primary" id="eodCrawlBtn" onclick="runEodCrawl()" style="margin-left:8px;padding:4px 10px;font-size:12px;white-space:nowrap">⚡ 现在盘后爬取</button>';
-  else if (s.state === 'done') btn = '<button class="chip" id="eodCrawlBtn" onclick="runEodCrawl()" title="重爬今天的 EOD 期权链" style="margin-left:8px;padding:3px 8px;font-size:11px;white-space:nowrap">↻ 重爬</button>';
-  el.innerHTML = '<span style="font-size:13px">' + icon + '</span>' +
-    '<b style="color:' + dot + '">EOD 爬取</b>' +
-    '<span>' + zt(s.label || '', s.label_en || s.label || '') + '</span>' +
-    (tip ? '<span class="muted" title="' + tip.replace(/"/g, '&quot;') + '" style="cursor:help">· ' + tip + '</span>' : '') +
-    (s.file_mtime ? '<span class="muted" style="margin-left:auto">数据文件 ' + s.file_mtime + '</span>' : '') +
-    '<span onclick="loadEodStatus()" title="刷新状态" style="cursor:pointer;opacity:.6;margin-left:' + (s.file_mtime ? '6px' : 'auto') + '">↻</span>' +
-    btn;
-  el.style.display = 'flex';
+  const more = [zt(s.label || '', s.label_en || s.label || '')].concat(s.summary || []).concat(s.file_mtime ? [zt('数据文件 ', 'Data file ') + s.file_mtime] : []);
+  const word = s.state === 'done' ? zt('期权链已下载', 'Option chains are in') : s.state === 'pending' ? zt('今天的期权链还没下载', "Today's option chains are not in yet") : zt('期权链', 'Option chains');
+  el.innerHTML = '<span title="' + tip(more.join(zt('，', ', '))) + '"><span class="dot' + (s.state === 'done' ? ' ok' : s.state === 'pending' ? ' due' : '') + '"></span>' + word + '</span>' +
+    (s.state === 'pending' || s.state === 'done' ? '<button class="zb" id="eodCrawlBtn" onclick="runEodCrawl()"><i class="zi zi-download s"></i>' + (s.state === 'done' ? zt('重新下载', 'Download again') : zt('现在下载', 'Download now')) + '</button>' : '');
+  el.style.display = 'inline-flex';
   // 已有爬取在跑(本次点的 / 定时任务起的)→ 接上进度条
   try {
     const cs = await fetch('/api/ta/eod_crawl/status').then(r => r.json());
-    if (cs && cs.running) { document.getElementById('eodCrawlProg').style.display = 'flex'; eodCrawlPoll(); }
+    if (cs && cs.running) { el.style.display = 'none'; document.getElementById('eodCrawlProg').style.display = 'inline-flex'; eodCrawlPoll(); }
   } catch (e) {}
 }
 
-// ⚡ 现在盘后爬取:起子进程爬今天 EOD 链 + 接 paper;收盘前先弹窗确认
+// 现在就爬:起子进程爬今天 EOD 链 + 接 paper;收盘前先弹窗确认
 async function runEodCrawl() {
   const s = _eodS || {};
   if (s.before_close) {
-    if (!confirm('市场还没收盘(收盘 15:00 德州时间)。现在爬到的是盘中快照,会被当成今天的 EOD 永久写入 —— 之后的自动任务发现今天已有数据就不再爬了。确定现在就爬?')) return;
+    if (!confirm(zt('还没收盘（美东 16:00 收盘）。现在下载的是盘中的价格，会当成今天的收盘数据存下来，收盘后也不会再自动下载。还是现在就下载吗？',
+      'The market is still open (it closes at 4 pm Eastern). What you download now would be kept as today\'s closing data, and the automatic download after the close would be skipped. Download now anyway?'))) return;
   }
-  const btn = document.getElementById('eodCrawlBtn'); if (btn) btn.disabled = true;
-  document.getElementById('eodCrawlProg').style.display = 'flex';
+  document.getElementById('eodStatus').style.display = 'none';     // the progress bar takes its place, or the bar needs a second line
+  document.getElementById('eodCrawlProg').style.display = 'inline-flex';
   document.getElementById('eodCrawlFill').style.width = '0%';
-  document.getElementById('eodCrawlMsg').textContent = '启动爬取…';
-  try { await fetch('/api/ta/eod_crawl/run', { method: 'POST' }); } catch (e) {}
-  eodCrawlPoll();
+  document.getElementById('eodCrawlMsg').textContent = zt('正在启动…', 'Starting…');
+  let st = null;
+  try { const r = await fetch('/api/ta/eod_crawl/run', { method: 'POST' }); if (!r.ok) st = { phase: 'error', error: 'HTTP ' + r.status }; } catch (e) { st = { phase: 'error', error: e.message || String(e) }; }
+  _eodMiss = 0;
+  if (st) eodEnd(eodText(st), true); else eodCrawlPoll();
+}
+// The bar says how it ended, then gives its place back to the status and the button
+function eodEnd(text, bad) {
+  const fill = document.getElementById('eodCrawlFill'), msg = document.getElementById('eodCrawlMsg');
+  if (fill) { fill.style.width = '100%'; fill.classList.toggle('bad', !!bad); }
+  if (msg) msg.textContent = text;
+  setTimeout(() => { document.getElementById('eodCrawlProg').style.display = 'none'; if (fill) fill.classList.remove('bad'); loadEodStatus(); }, bad ? 12000 : 2500);
+}
+let _eodMiss = 0;
+// The server writes its progress and its errors in Chinese: say them in the page's language here
+function eodText(st) {
+  if (st.phase === 'skipped') return /休市/.test(st.skipped || st.msg || '') ? zt('今天休市，没有下载', 'The market is closed today, so nothing was downloaded') : zt('今天的已经下载过了', 'Today is already downloaded');
+  if (st.phase !== 'error') return st.total ? zt('正在下载 ' + st.done + ' / ' + st.total, 'Downloading ' + st.done + ' of ' + st.total) + (st.current ? ', ' + st.current : '') : zt('正在启动…', 'Starting…');
+  return /没有选股票/.test(st.error || '') ? zt('还没选要存哪些股票，去设置的「期权链存档」里选', 'No tickers chosen yet: pick them under Option chain archive in Settings')
+    : zt('下载失败：', 'Download failed: ') + (st.error || st.msg || '');
 }
 async function eodCrawlPoll() {
   if (_eodCrawlPoll) clearTimeout(_eodCrawlPoll);
   let st = null;
-  try { st = await fetch('/api/ta/eod_crawl/status').then(r => r.json()); } catch (e) {}
+  try { const r = await fetch('/api/ta/eod_crawl/status'); if (r.ok) st = await r.json(); } catch (e) {}
   const fill = document.getElementById('eodCrawlFill'), msg = document.getElementById('eodCrawlMsg');
-  if (st && st.running) {
+  if (!st) {                       // the download runs on the server: a missed answer does not mean it is over
+    if (++_eodMiss >= 5 && msg) msg.textContent = zt('连不上服务器，还在重试', 'The server does not answer, still trying');
+    _eodCrawlPoll = setTimeout(eodCrawlPoll, _eodMiss < 5 ? 2000 : 10000);
+    return;
+  }
+  _eodMiss = 0;
+  if (st.running) {
     if (fill) fill.style.width = (st.pct || 0) + '%';
-    if (msg) msg.textContent = st.msg || '爬取中…';
+    if (msg) msg.textContent = eodText(st);
     _eodCrawlPoll = setTimeout(eodCrawlPoll, 2000);
     return;
   }
-  if (st && st.phase === 'error') {
-    if (fill) { fill.style.width = '100%'; fill.style.background = 'var(--red)'; }
-    if (msg) msg.textContent = '❌ ' + (st.error || st.msg || '失败');
-    const b = document.getElementById('eodCrawlBtn'); if (b) b.disabled = false;
-    setTimeout(() => { document.getElementById('eodCrawlProg').style.display = 'none'; if (fill) fill.style.background = 'linear-gradient(90deg,#1f6feb,#3fb950)'; }, 5000);
-    return;
-  }
-  if (fill) fill.style.width = '100%';
-  if (msg) msg.textContent = '✅ 完成';
-  setTimeout(() => { document.getElementById('eodCrawlProg').style.display = 'none'; }, 2500);
-  loadEodStatus();
+  eodEnd(st.phase === 'done' ? zt('下载好了', 'Done') : st.phase ? eodText(st) : zt('下载中断了，请重新开始', 'The download stopped. Start it again.'), st.phase === 'error' || !st.phase);
 }
 
 // ═══════════════ 单票详情页(TA + Digest 新闻 + Finviz)═══════════════
-// 一键把一个推荐价差载入主页面的 🧪 模拟盘(本页是 /ta/ iframe,模拟盘 PT 在 parent),按实时 mid 模拟下单。
+// 一键把一个推荐价差载入主页面的模拟盘(本页是 /ta/ iframe,模拟盘 PT 在 parent),按实时 mid 模拟下单。
+// The clipboard is missing on a plain http address, such as the phone's, so say whether it worked
+async function copyTicket(b) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(b.dataset.ticket.replace('借记', zt('借记', 'Debit'))); ok = true; } catch (e) {}
+  b.textContent = ok ? zt('已复制', 'Copied') : zt('没复制成', 'Not copied');
+  setTimeout(() => { b.textContent = zt('复制订单', 'Copy order'); }, 1500);
+}
 function openInBuilder(ticker, exp, dir, longK, shortK, entryNet) {
   const type = (dir === 'bear') ? 'P' : 'C';
   const legs = [{ type: type, strike: +longK, qty: 1 }, { type: type, strike: +shortK, qty: -1 }];
@@ -958,14 +967,16 @@ function openInBuilder(ticker, exp, dir, longK, shortK, entryNet) {
     if (P && P.PT && typeof P.PT.loadSpec === 'function') {
       P.PT.loadSpec(spec);
     } else {
-      alert('模拟盘不可用:请在主页面里打开 TA 详情。Paper Trade is only available when the TA page is opened from the main window.');
+      alert(zt('模拟盘要从主窗口用：请在选股页打开这只股票的详情。', 'Paper Trade needs the main window: open this ticker from the Picker.'));
     }
-  } catch (e) { alert('打开模拟盘失败: ' + e); }
+  } catch (e) { alert(zt('打开模拟盘失败：', 'Could not open Paper Trade: ') + e); }
 }
 // 详情页快捷键:B = 把主推荐价差一键载入模拟盘
 if (!window._taKeyBound) {
   window._taKeyBound = true;
   document.addEventListener('keydown', function (e) {
+    // in the Picker this page is a frame: after a click in it, Escape no longer reaches the window around it
+    if (e.key === 'Escape' && window._tdSym && window.parent !== window && window.parent.hmCloseTickerDetail) { window.parent.hmCloseTickerDetail(); return; }
     if (e.key !== 'b' && e.key !== 'B') return;
     if (/input|textarea|select/i.test((e.target && e.target.tagName) || '')) return;
     const p = window._tdPrimary;
@@ -973,7 +984,7 @@ if (!window._taKeyBound) {
   });
 }
 
-// 「📄 财报」按钮 → 跳到主 PWA 的 Events → SEC 财报,自动拉这只票(本页常嵌在父 iframe)。
+// 「SEC 财报」按钮 → 跳到主 PWA 的 Events → SEC 财报,自动拉这只票(本页常嵌在父 iframe)。
 function taOpenSec(sym) {
   sym = sym || window._tdSym;
   if (!sym) return;
@@ -987,16 +998,18 @@ function taOpenSec(sym) {
 window.taOpenSec = taOpenSec;
 
 async function showTaDetail(sym, force, fromPop) {
-  sym = (sym || '').toUpperCase();
+  sym = String(sym || '').toUpperCase().replace(/[^A-Z0-9.^=\-]/g, '').slice(0, 16);      // it may come from the address bar
   if (!sym) return;
   window._tdSym = sym;
-  OPEN = null;                                  // 清掉列表展开行,避免 #spark id 重复
+  OPEN = null; document.getElementById('tbody').innerHTML = '';   // 清掉列表展开行,避免 #spark id 重复
   document.getElementById('taScreenerView').style.display = 'none';
   document.getElementById('taDetailView').style.display = '';
-  // 详情模式:藏掉 screener 列表页的 chrome(标题/副标题/大盘横幅), 让单票信息占满
-  ['taH1', 'taSubtitle', 'mktBanner'].forEach(function (id) { var el = document.getElementById(id); if (el) el.style.display = 'none'; });
-  document.getElementById('tdTitle').textContent = ' · ' + sym;
-  document.getElementById('tdBody').innerHTML = '<div class="muted" style="padding:40px;text-align:center">加载 ' + sym + ' 的 TA 分析 / Digest 新闻 / Finviz 技术面…</div>';
+  const emb = window.parent !== window;            // 在选股页里打开: 外层的栏显示代码, 换票时跟着换
+  document.documentElement.classList.toggle('emb', emb);
+  try { const ps = emb && window.parent.document.getElementById('hmDetailSym'); if (ps) ps.textContent = sym; } catch (e) {}
+  document.getElementById('tdTitle').innerHTML = '<span class="sym">' + sym + '</span>';
+  document.getElementById('tdBody').classList.remove('cols');
+  document.getElementById('tdBody').innerHTML = '<div class="zempty">' + zt('正在读取 ' + sym, 'Loading ' + sym) + '</div>';
   // 开详情 push 一条历史 → 鼠标左滑/浏览器返回可回 screener(fromPop 时是 popstate 触发,不再 push)
   try {
     const url = '/ta/?ticker=' + sym;
@@ -1004,12 +1017,12 @@ async function showTaDetail(sym, force, fromPop) {
     else if (location.search.indexOf('ticker=') >= 0) history.replaceState({ taTk: sym }, '', url);
     else history.pushState({ taTk: sym }, '', url);
   } catch (e) {}
-  window.scrollTo(0, 0);
   const [data, fv] = await Promise.all([
-    fetch('/api/ta/ticker/' + encodeURIComponent(sym)).then(r => r.json()).catch(e => ({ error: String(e) })),
+    getJson('/api/ta/ticker/' + encodeURIComponent(sym)).catch(e => ({ failed: e })),
     fetch('/api/finviz/' + encodeURIComponent(sym)).then(r => r.json()).catch(e => ({}))
   ]);
   if (window._tdSym !== sym) return;            // 期间又切了票
+  if (data.failed) { document.getElementById('tdBody').innerHTML = '<div class="zempty">' + failHtml(data.failed, "showTaDetail('" + sym + "')") + '</div>'; return; }
   renderTaDetail(sym, data, fv || {});
 }
 
@@ -1017,132 +1030,93 @@ function hideTaDetail() {
   window._tdSym = null;
   document.getElementById('taDetailView').style.display = 'none';
   document.getElementById('taScreenerView').style.display = '';
-  // 恢复 screener chrome
-  ['taH1', 'taSubtitle'].forEach(function (id) { var el = document.getElementById(id); if (el) el.style.display = ''; });
-  var mb = document.getElementById('mktBanner'); if (mb && mb.innerHTML.trim()) mb.style.display = '';
+  document.getElementById('tdBody').innerHTML = '';
+  if (ROWS.length) render();
   try { history.replaceState(null, '', '/ta/'); } catch (e) {}
 }
 
 function renderTaDetail(sym, data, fv) {
-  const body = document.getElementById('tdBody');
-  const r = data && data.row;
+  const r = freshDays(data && data.row);
   window._tdPrimary = null;
   if (r && r.spread_rec && r.spread_rec.primary) {
     const pr = r.spread_rec.primary;
     window._tdPrimary = { ticker: sym, exp: pr.expiration, dir: r.spread_rec.dir, longK: pr.long_strike, shortK: pr.short_strike };
   }
-  let h = tdHeader(sym, data, r);
-  if (window._tdPrimary) {
-    const p = window._tdPrimary;
-    h += '<div style="margin-top:6px"><button onclick="openInBuilder(\'' + p.ticker + '\',\'' + p.exp + '\',\'' + p.dir + '\',' + p.longK + ',' + p.shortK + ')" style="background:#1f6feb;color:#fff;border:none;border-radius:6px;padding:6px 12px;cursor:pointer;font-weight:700">⚡ 载入模拟盘</button> <span class="muted" style="font-size:11px">主推荐 ' + (p.dir === 'bull' ? '📈BCS' : '📉BPS') + ' ' + p.longK + '/' + p.shortK + ' · exp ' + p.exp + ' · 快捷键 <b>B</b></span></div>';
-  }
-  h += '<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;margin-top:10px">';
-  h += '<div style="flex:2;min-width:520px">' + (r ? detailHtml(r)
-    : '<div class="detail"><div class="muted" style="padding:6px 4px 10px">该票不在当前 TA 扫描结果(无 S/R 评分);下面是日线图(候选自抓),右侧 Finviz / 新闻。</div><canvas id="tdFbChart" style="width:100%;height:300px;display:block;background:#0b0e14;border-radius:8px"></canvas></div>') + '</div>';
-  h += '<div style="flex:1;min-width:330px">' + tdFinvizPanel(fv) + tdNewsPanel((data && data.news) || [], (fv && fv.news) || []) + '</div>';
-  h += '</div>';
-  body.innerHTML = h;
-  if (r) { try { drawSpark(r); } catch (e) {} }
-  else { loadDetailFallbackChart(sym); }   // 池外票:用 OHLC fallback(yfinance)画日线图
+  document.getElementById('tdTitle').innerHTML = tdHeader(sym, data, r);
+  document.getElementById('tdBody').innerHTML = '<div class="det"><div>' +
+    (r ? detailHtml(r) : chartBlock() + '<div class="blk muted">' + zt('这只票不在扫描里，所以没有评分和支撑阻力。', 'This ticker is not in the scan, so it has no score or support and resistance.') + '</div>') +
+    '</div><aside data-zside="picker-ta" data-zside-name="基本面和新闻|Fundamentals and news" data-zside-w="440" data-zside-min="300" data-zside-max="640">' + tdFinvizPanel(fv) + tdNewsPanel((data && data.news) || [], (fv && fv.news) || []) + '</aside></div>';
+  document.getElementById('tdBody').classList.add('cols');
+  zeusSide.scan();
+  drawDetailChart(sym); drawRec();
 }
-
-// 池外(不在 TA 池)票的详情图:/api/ta/ohlc 无数据 → /api/barchart/ohlc(yfinance) → 复用 drawCandles
-async function loadDetailFallbackChart(sym) {
-  const cv = document.getElementById('tdFbChart');
-  if (!cv) return;
-  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth || 760, H = 300;
-  const setup = () => { cv.width = W * dpr; cv.height = H * dpr; const cx = cv.getContext('2d'); cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, W, H); return cx; };
-  let cx = setup(); cx.fillStyle = '#6e7681'; cx.font = '13px sans-serif'; cx.fillText('加载 ' + sym + ' 日线图…', 12, 26);
-  try {
-    let d = await fetch('/api/ta/ohlc/' + encodeURIComponent(sym) + '?days=252').then(r => r.json());
-    if (!d || d.error || !d.c || !d.c.length) d = await fetch('/api/barchart/ohlc/' + encodeURIComponent(sym) + '?days=252').then(r => r.json());
-    const pe = document.getElementById('tdFbPrice');
-    cx = setup();
-    if (!d || !d.c || !d.c.length) { cx.fillStyle = '#6e7681'; cx.font = '13px sans-serif'; cx.fillText('无日线数据', 12, 26); if (pe) pe.innerHTML = '<span class="muted">无价格</span>'; return; }
-    drawCandles(cx, d, W, H);
-    // 头部当前价(池外票):用最新收盘 + 较前日变化
-    if (pe) {
-      const n = d.c.length, last = d.c[n - 1], prev = n > 1 ? d.c[n - 2] : last;
-      const ch = prev ? (last / prev - 1) * 100 : 0, col = ch > 0 ? 'var(--green)' : ch < 0 ? 'var(--red)' : 'var(--text2)';
-      pe.innerHTML = '$' + last + ' <span style="color:' + col + '">' + (ch >= 0 ? '+' : '') + ch.toFixed(2) + '%</span> <span class="muted" style="font-size:11px">最新收盘</span>';
-    }
-  } catch (e) { cx = setup(); cx.fillStyle = '#f85149'; cx.font = '13px sans-serif'; cx.fillText('图加载失败', 12, 26); }
-}
+// Dragging or hiding the side panel changes the chart's width
+let _detW = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(_detW);
+  _detW = setTimeout(() => { const cv = document.getElementById('spark'); if (cv && cv.offsetParent) zeusCandles.resize(cv); }, 60);
+});
 
 function tdHeader(sym, data, r) {
-  const dir = r && (r.score_detail || {}).dir;
-  const dirBadge = dir === 'bull' ? '<span style="color:var(--green);font-weight:700">▲ 看多</span>'
-    : dir === 'bear' ? '<span style="color:var(--red);font-weight:700">▼ 看空</span>' : '<span class="muted">无方向</span>';
-  const chg = r ? r.chg_pct : null;
-  const chgStr = chg == null ? '' : '<span style="color:' + (chg > 0 ? 'var(--green)' : chg < 0 ? 'var(--red)' : 'var(--text2)') + '">' + (chg > 0 ? '+' : '') + chg + '%</span>';
-  return '<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:8px 14px">' +
-    '<div style="font-size:20px;font-weight:800">' + sym + '</div>' +
-    (r ? '<div style="font-size:15px;font-weight:600">$' + r.close + ' ' + chgStr + '</div>'
-       : '<div style="font-size:15px" id="tdFbPrice"><span class="muted">价格加载中…</span></div>') +
-    (r && r.sector ? '<div class="muted" style="font-size:12px">' + r.sector + (r.category ? ' · ' + r.category : '') + '</div>' : '') +
-    (r ? '<div>' + earnCell(r) + '</div>' : '') +
-    (r ? '<div>' + touchBadge(r) + '</div>' : '') +
-    (data && data.generated_at ? '<div class="muted" style="font-size:10px;margin-left:auto">TA ' + data.generated_at + '</div>' : '') +
-    '</div>';
+  return '<span class="sym">' + sym + '</span>' +
+    (r ? '<span class="px">$' + px(r.close) + ' ' + pctSpan(r.chg_pct) + '</span>' : '<span class="px" id="tdFbPrice"></span>') +
+    (r && r.sector ? '<span class="muted" title="' + tip(catLabel(r.category)) + '">' + tip(secLabel(r.sector)) + '</span>' : '') +
+    (r ? '<span>' + zt('评分 ', 'Score ') + '<b>' + (r.score || 0).toFixed(0) + '</b></span>' : '') +
+    (r && r.earnings && r.earnings.days >= 0 ? '<span>' + zt('财报 ', 'Earnings ') + earnCell(r) + '</span>' : '') +
+    (r && r.touch ? touchBadge(r) : '') +
+    (r ? (pn => '<span class="' + (pn.old || r.price_day ? 'warn' : 'muted') + '" style="font-size:11px" title="' + tip(pn.title) + '">' + pn.text + '</span>')(priceNote(data, r)) : '');
 }
 
 function _tdPct(v) {
   if (v == null) return '—';
   const s = String(v), num = parseFloat(s.replace(/[^0-9.\-]/g, ''));
-  const col = isNaN(num) ? 'var(--text)' : (num > 0 ? 'var(--green)' : num < 0 ? 'var(--red)' : 'var(--text2)');
-  return '<span style="color:' + col + '">' + s + '</span>';
+  return '<span class="' + (num > 0 ? 'zpos' : num < 0 ? 'zneg' : '') + '">' + tip(s) + '</span>';
+}
+
+// Finviz writes caps as 3236.40B
+function _tdCap(v) {
+  const m = /^([\d.]+)B$/.exec(v);
+  return m && +m[1] >= 1000 ? (m[1] / 1000).toFixed(2) + 'T' : v;
 }
 
 function tdFinvizPanel(fv) {
   const f = (fv && fv.fundamentals) || {};
-  if (!Object.keys(f).length) return '<div class="modcard"><h4>📊 Finviz</h4><div class="muted" style="font-size:12px">Finviz 暂无数据(可能限流/标的不支持)。点右上 ↻ 重试。</div></div>';
-  const cell = (label, key, pct) => f[key] != null ? '<tr><td class="muted">' + label + '</td><td class="num">' + (pct ? _tdPct(f[key]) : f[key]) + '</td></tr>' : '';
-  const tech = '<table class="ztab" style="width:100%">' + cell('RSI(14)', 'RSI (14)') + cell('ATR(14)', 'ATR (14)') +
-    cell('SMA20', 'SMA20', 1) + cell('SMA50', 'SMA50', 1) + cell('SMA200', 'SMA200', 1) + cell('波动率', 'Volatility') + '</table>';
-  const perf = '<table class="ztab" style="width:100%">' + cell('周', 'Perf Week', 1) + cell('月', 'Perf Month', 1) +
-    cell('季', 'Perf Quarter', 1) + cell('半年', 'Perf Half Y', 1) + cell('年', 'Perf Year', 1) + cell('YTD', 'Perf YTD', 1) + '</table>';
-  const fund = '<table class="ztab" style="width:100%">' + cell('P/E', 'P/E') + cell('Fwd P/E', 'Forward P/E') + cell('PEG', 'PEG') +
-    cell('市值', 'Market Cap') + cell('P/S', 'P/S') + cell('P/B', 'P/B') + cell('Beta', 'Beta') + cell('股息', 'Dividend %') + '</table>';
-  const an = (fv.analysts || []).slice(0, 5).map(a => '<tr><td class="muted">' + (a.date || '') + '</td><td>' + (a.category || '') +
-    '</td><td>' + (a.analyst || '') + '</td><td>' + (a.rating || '') + '</td><td class="num">' + (a.target_to || a.target || '') + '</td></tr>').join('');
-  return '<div class="modcard"><h4>📊 Finviz 技术 / 表现 / 基本面 ' + hIcon('finviz') + '</h4>' +
-    '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
-    '<div style="flex:1;min-width:120px"><div class="muted" style="font-size:11px;margin-bottom:2px">技术(SMA=距均线%)</div>' + tech + '</div>' +
-    '<div style="flex:1;min-width:110px"><div class="muted" style="font-size:11px;margin-bottom:2px">表现</div>' + perf + '</div>' +
-    '<div style="flex:1;min-width:120px"><div class="muted" style="font-size:11px;margin-bottom:2px">基本面</div>' + fund + '</div>' +
-    '</div>' +
-    (an ? '<div style="margin-top:8px"><div class="muted" style="font-size:11px">分析师评级(近5)</div><table class="ztab" style="width:100%"><tr><th>日期</th><th>动作</th><th>机构</th><th>评级</th><th class="num">目标</th></tr>' + an + '</table></div>' : '') +
-    (fv.description ? '<details style="margin-top:8px"><summary class="muted" style="cursor:pointer;font-size:11px">公司简介</summary><div style="font-size:11px;line-height:1.6;margin-top:4px">' + fv.description.slice(0, 700) + '</div></details>' : '') +
-    '</div>';
+  const head = '<div class="blk"><h4>Finviz ' + hIcon('finviz') + '</h4>';
+  if (!Object.keys(f).length) return head + '<span class="muted">' + zt('没有拿到数据，可能是请求太频繁。点右上角的刷新再试。', 'No data, maybe too many requests. Try the refresh button at the top right.') + '</span></div>';
+  const tbl = (title, rows) => '<div><h5>' + title + '</h5><table class="ztab">' + rows.filter(x => f[x[1]] != null).map(x =>
+    '<tr><td class="muted">' + x[0] + '</td><td class="num">' + (x[2] ? _tdPct(f[x[1]]) : tip(x[1] === 'Market Cap' ? _tdCap(f[x[1]]) : f[x[1]])) + '</td></tr>').join('') + '</table></div>';
+  const an = (fv.analysts || []).slice(0, 5).map(a => '<tr><td class="muted">' + tip(a.date) + '</td><td>' + tip(a.category) +
+    '</td><td>' + tip(a.analyst) + '</td><td>' + tip(a.rating) + '</td><td class="num">' + tip(a.target_to || a.target) + '</td></tr>').join('');
+  return head + '<div class="three">' +
+    tbl(zt('技术', 'Technicals'), [['RSI 14', 'RSI (14)'], ['ATR 14', 'ATR (14)'], [zt('离 20 日线', 'vs 20-day'), 'SMA20', 1], [zt('离 50 日线', 'vs 50-day'), 'SMA50', 1], [zt('离 200 日线', 'vs 200-day'), 'SMA200', 1], [zt('波动率', 'Volatility'), 'Volatility']]) +
+    tbl(zt('涨跌', 'Performance'), [[zt('1 周', '1 week'), 'Perf Week', 1], [zt('1 个月', '1 month'), 'Perf Month', 1], [zt('3 个月', '3 months'), 'Perf Quarter', 1], [zt('6 个月', '6 months'), 'Perf Half Y', 1], [zt('1 年', '1 year'), 'Perf Year', 1], [zt('今年', 'This year'), 'Perf YTD', 1]]) +
+    tbl(zt('基本面', 'Fundamentals'), [['P/E', 'P/E'], ['Fwd P/E', 'Forward P/E'], ['PEG', 'PEG'], [zt('市值', 'Market cap'), 'Market Cap'], ['P/S', 'P/S'], ['P/B', 'P/B'], ['Beta', 'Beta'], [zt('股息', 'Dividend'), 'Dividend %']]) + '</div>' +
+    (an ? '<h5 style="margin-top:12px">' + zt('最近 5 条分析师评级', 'Last 5 analyst ratings') + '</h5><div class="scroll"><table class="ztab"><tr><th>' + zt('日期', 'Date') + '</th><th>' + zt('动作', 'Action') + '</th><th>' + zt('机构', 'Firm') + '</th><th>' + zt('评级', 'Rating') + '</th><th class="num">' + zt('目标价', 'Target') + '</th></tr>' + an + '</table></div>' : '') +
+    (fv.description ? '<details style="margin-top:12px"><summary style="cursor:pointer">' + zt('公司简介', 'About the company') + '</summary><div style="margin-top:4px">' + tip(String(fv.description).slice(0, 700)) + '</div></details>' : '') + '</div>';
 }
 
-function _tdSent(s) { return s > 0 ? '<span style="color:var(--green)" title="偏多">▲</span>' : s < 0 ? '<span style="color:var(--red)" title="偏空">▼</span>' : '<span class="muted">•</span>'; }
+function _tdSent(s) { return s > 0 ? '<span class="zpos" title="' + ztt('偏多', 'Bullish') + '">▲</span> ' : s < 0 ? '<span class="zneg" title="' + ztt('偏空', 'Bearish') + '">▼</span> ' : ''; }
 
 // 详情页新闻里的关联标的 → 点击切到该票详情(本页 iframe 内, 用 showTaDetail)。
 function _tdNewsTk(sym) {
   const raw = String(sym == null ? '' : sym).trim();
   const clean = raw.toUpperCase().replace(/^\$/, '').replace(/[^A-Z0-9.\-]/g, '');
-  const txt = raw.replace(/[<>&]/g, '');
+  const txt = tip(raw);
   if (!clean) return txt;
-  return '<span onclick="showTaDetail(\'' + clean + '\')" style="cursor:pointer;color:#58a6ff" title="切到 ' + clean + ' 详情">' + txt + '</span>';
+  return '<span class="lk" onclick="showTaDetail(\'' + clean + '\')">' + txt + '</span>';
 }
 
 function tdNewsPanel(news, fvNews) {
-  let h = '<div class="modcard"><h4>📰 Digest 新闻(' + news.length + ' · 近6天)</h4><div style="max-height:520px;overflow-y:auto">';
-  if (!news.length) h += '<div class="muted" style="font-size:12px">近 6 天 Digest 无该票新闻</div>';
-  else h += news.map(n => '<div style="border-top:1px solid var(--border);padding:6px 0;font-size:12px">' +
-    '<div>' + _tdSent(n.sentiment) + ' <span class="muted">' + n.date + ' ' + (n.hhmm || '') + '</span> ' +
-    (n.link ? '<a href="' + n.link + '" target="_blank" rel="noopener" style="color:var(--text);font-weight:600">' + (n.title || '') + '</a>' : '<b>' + (n.title || '') + '</b>') + '</div>' +
-    (n.title_en && n.title_en !== n.title ? '<div class="muted" style="font-size:10px">' + n.title_en + '</div>' : '') +
-    ((n.tickers && n.tickers.length > 1) ? '<div class="muted" style="font-size:10px">相关:' + n.tickers.slice(0, 6).map(_tdNewsTk).join(' · ') + '</div>' : '') +
-    '</div>').join('');
-  if (fvNews && fvNews.length) {
-    h += '<h4 style="margin-top:10px">📰 Finviz 新闻</h4>' + fvNews.slice(0, 12).map(n =>
-      '<div style="border-top:1px solid var(--border);padding:5px 0;font-size:12px"><span class="muted">' + (n.date || '') + '</span> ' +
-      '<a href="' + (n.url || '#') + '" target="_blank" rel="noopener" style="color:var(--text)">' + (n.title || '') + '</a> ' +
-      '<span class="muted" style="font-size:10px">' + (n.source || '') + '</span></div>').join('');
-  }
-  return h + '</div></div>';
+  const row = (meta, title, url, more) => {
+    const link = webLink(url);
+    return '<div class="news"><div class="m">' + meta + '</div>' +
+      (link ? '<a href="' + link + '" target="_blank" rel="noopener">' + tip(title) + '</a>' : '<span style="color:var(--text)">' + tip(title) + '</span>') + (more || '') + '</div>';
+  };
+  let h = '<div class="blk"><h4>' + zt('新闻', 'News') + ' <span class="n">' + zt('资讯页近 6 天，', 'Digest, last 6 days, ') + news.length + '</span></h4>' +
+    (news.length ? news.map(n => row(_tdSent(n.sentiment) + tip(n.date) + ' ' + tip(n.hhmm) + ((n.tickers && n.tickers.length > 1) ? ' ' + n.tickers.slice(0, 6).map(_tdNewsTk).join(' ') : ''), n.title, n.link,
+      n.title_en && n.title_en !== n.title ? '<div class="m">' + tip(n.title_en) + '</div>' : '')).join('') : '<span class="muted">' + zt('没有这只票的新闻', 'Nothing about this ticker') + '</span>') + '</div>';
+  if (fvNews && fvNews.length) h += '<div class="blk"><h4>' + zt('Finviz 新闻', 'Finviz news') + '</h4>' + fvNews.slice(0, 12).map(n => row(tip(n.date || n.created_at) + ' ' + tip(n.source), n.title, n.url)).join('') + '</div>';
+  return h;
 }
 
 load();
@@ -1157,18 +1131,17 @@ window.addEventListener('popstate', function (e) {
 (function () { try { const qt = new URLSearchParams(location.search).get('ticker'); if (qt) { history.replaceState({}, '', '/ta/'); showTaDetail(qt); } } catch (e) {} })();
 // 进来时如果有扫描在跑,接上进度条
 fetch('/api/ta/status').then(r => r.json()).then(st => {
-  if (st && st.running) { document.getElementById('progressWrap').style.display = 'flex'; document.getElementById('runBtn').disabled = true; poll(); }
+  if (st && st.running) { document.getElementById('progressWrap').style.display = 'inline-flex'; document.getElementById('runBtn').disabled = true; poll(); }
 }).catch(() => {});
 
 // 后台自动扫(交易日 9:40/10:30/12:00/15:00)产出新数据 → 自动重载,无需手动刷新。
 // 用 /api/ta/status 的 generated_at(轻量)判断,变了才重拉列表。保留筛选/排序/展开。
 async function maybeRefresh() {
+  if (document.hidden || !document.documentElement.clientWidth) return;      // a closed detail frame has no width
   try {
     const st = await fetch('/api/ta/status').then(r => r.json());
     if (st && !st.running && st.generated_at && _lastGen && st.generated_at !== _lastGen) {
       await load();
-      const m = document.getElementById('metaLine');
-      if (m) m.textContent = '🔄 已自动更新 · ' + m.textContent;
     }
   } catch (e) {}
 }
@@ -1179,7 +1152,7 @@ window.taFilterApi = {
   render: function () { try { render(); } catch (e) {} },
   filters: FILTERS,                       // TA 条件 Set(多选 AND, 与原 pill 同逻辑)
   rows: function () { return ROWS; },
-  setBarchart: function (tk) { _bcTickers = (tk && tk.length) ? tk : null; },
+  setBarchart: function (tk) { _bcTickers = tk || null; },      // an empty list means: ticked, but no stock matches
   syncChips: function () { try { syncChips(); } catch (e) {} },
 };
 </script>

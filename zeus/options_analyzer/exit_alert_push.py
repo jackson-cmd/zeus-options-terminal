@@ -115,10 +115,27 @@ def _intrinsic(p: float, strike: float, typ: str) -> float:
     return max(0.0, p - strike) if (typ or "").upper().startswith("C") else max(0.0, strike - p)
 
 
-def max_profit_progress(legs) -> Optional[float]:
+def _mixed_progress(strat: dict) -> Optional[float]:
+    """Legs with different expirations (calendar, diagonal): at the first expiration the later legs still
+    have time value, so the maximum comes from the same analyzer the page uses."""
+    import zeus_payoff as zp
+    try:
+        if not float(strat.get("current_price") or 0) > 0 or any(l.get("current") is None for l in strat["legs"]):
+            return None
+        a = zp.analyze({**strat, "risk_free_rate": strat.get("risk_free_rate") or 0.045})
+        if zp.is_unlimited(a["max_profit"]) or not a["max_profit"] > 0:
+            return None
+        return a["unrealized_pnl"] / a["max_profit"]
+    except Exception:
+        return None
+
+
+def max_profit_progress(legs, strat: dict | None = None) -> Optional[float]:
     """已实现浮盈 / 理论最大利润, 与 PWA analyzeStrategy 同口径。
     用到期 payoff(分段线性, 折点在各 strike + 两端)求最大利润, 无需 BSM。
     None = 数据缺失 / 上方无界(裸多腿) / 最大利润<=0。"""
+    if len({leg.get("exp") or (strat or {}).get("expiration") for leg in legs or []}) > 1:
+        return _mixed_progress({**strat, "legs": legs}) if strat else None
     rows, strikes = [], []
     for leg in legs or []:
         try:
@@ -149,6 +166,15 @@ def max_profit_progress(legs) -> Optional[float]:
         return None
     unreal = sum((cur - entry) * q * m for (K, typ, q, m, entry, cur) in rows)
     return unreal / max_profit
+
+
+def strategy_progress(strat) -> Optional[float]:
+    """The share of the most this position can make that it has made, as the page counts it.
+    None when a leg has no price at all, or when the most it can make has no limit."""
+    legs = strat.get("legs") or []
+    if any(leg.get("no_quote") for leg in legs):
+        return None
+    return max_profit_progress(legs, strat)
 
 
 def should_fire(prog: Optional[float], cfg: dict, regime: str | None = None) -> bool:
@@ -184,7 +210,7 @@ def evaluate(strategies, cfg, fired_today: dict, now: _dt.datetime,
             if tk in seen:
                 continue
             dte = float(s.get("dte", 0) or 0)
-            prog = max_profit_progress(s.get("legs", []))
+            prog = strategy_progress(s)
             if not should_fire(prog, cfg, regime):   # 进入 soft 区才推
                 continue
             last = fired_today.get(tk)

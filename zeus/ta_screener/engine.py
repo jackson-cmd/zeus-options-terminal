@@ -21,6 +21,10 @@ import math
 
 import numpy as np
 
+# Which rules a saved scan was made with; the page says so when they are older than these. 2 = a support the close
+# fell through earns nothing, and the win rate of a touch counts the 5 trading days after it.
+RULES = 2
+
 # ── 默认参数(与 PineScript inputs 对齐)────────────────────────────────────
 PARAMS = {
     "piv_len_d": 5,      # 日线 pivot strength(Pine 默认 5)
@@ -47,7 +51,8 @@ PARAMS = {
     "ssp_bear_thr": 0.01,    # Bear 胜:信号周桶 Low ≤ 入场×0.99
     "ssp_bull_min_n": 20, "ssp_bear_min_n": 15,
     "ssp_min_rate": 60.0,    # 达标线 %
-    # ── S/R 触及历史回测(walk-forward,结果口径同 SSP)──
+    # ── S/R 触及历史回测(walk-forward;只看碰到之后的几天,和 TradingView 脚本的整周口径不同)──
+    "sr_fwd_days": 5,        # 碰到之后看几个交易日;不满这么多天的不计入
     "sr_min_n": 12,          # 触及事件最少样本(比逐日采样信号稀,放宽)
     "sr_cooldown": 5,        # 同向触及事件冷却(交易日),去掉连续粘连重复计数
     # ── 抄底 setup 阈值(作者打法)──
@@ -302,11 +307,13 @@ def nearest_zones(close: float, zones: list) -> dict:
     return out
 
 
-def zone_touch(low_t: float, high_t: float, prev_close: float, zones: list):
+def zone_touch(low_t: float, high_t: float, prev_close: float, zones: list, close_t: float = None):
     """今日 K 线触及哪个 zone(Pine alert 同口径):low≤zone.hi && high≥zone.lo。
     昨收 < zone.lo → 阻力测试 'res';昨收 > zone.hi → 支撑测试 'sup';
-    在 zone 内 → 'inside'(归阻力,Pine 默认)。多个命中取 conf 最高。"""
-    best = None
+    在 zone 内 → 'inside'(归阻力,Pine 默认)。多个命中取 conf 最高。
+    With close_t, a support that the close fell through is marked broke. Pine has no such test. When the day also
+    touched a support that held, that one is returned: falling through one zone says nothing against the next."""
+    best = held = None
     for z in zones:
         if low_t <= z["hi"] and high_t >= z["lo"]:
             if prev_close < z["lo"]:
@@ -316,9 +323,14 @@ def zone_touch(low_t: float, high_t: float, prev_close: float, zones: list):
             else:
                 kind = "inside"
             cand = {"kind": kind, "conf": z["conf"], "zone": z}
+            if kind == "sup" and close_t is not None:
+                if close_t < z["lo"]:
+                    cand["broke"] = True
+                elif held is None or cand["conf"] > held["conf"]:
+                    held = cand
             if best is None or cand["conf"] > best["conf"]:
                 best = cand
-    return best
+    return held if held and best.get("broke") else best
 
 
 # ══════════════════ 概率 edge(条件频率统计)═══════════════════════════════
@@ -586,23 +598,48 @@ def _pivots_with_confirm(bh, bl, L, last_daily_idx=None):
     return out
 
 
-def sr_touch_stats(high, low, close, week_key, month_key, p: dict = None) -> Optional[dict]:
+def _after_touch(idxs, dirn: str, high, low, close, p: dict, last_done: bool = True) -> dict:
+    """What came after: entry at the close of day i, and only the next sr_fwd_days trading days count.
+    bull = a high at +5% or more, bear = a low at -1% or less. A day without all of them yet is left out, won or
+    not, and a bar that is still trading (last_done=False) does not complete one.
+    The TradingView script counts the whole calendar week of the touch, so the days before it too, and four
+    such weeks for support. Nobody could have traded those days (the user's decision, 2027-01-01)."""
+    d, end = int(p["sr_fwd_days"]), len(close) - (0 if last_done else 1)
+    n = wins = 0
+    for i in idxs:
+        if i + d >= end:
+            continue
+        n += 1
+        if dirn == "bull":
+            wins += bool(high[i + 1:i + d + 1].max() >= close[i] * (1.0 + p["ssp_bull_thr"]))
+        else:
+            wins += bool(low[i + 1:i + d + 1].min() <= close[i] * (1.0 - p["ssp_bear_thr"]))
+    return {"n": n, "wins": int(wins), "rate": round(wins * 100.0 / n, 1) if n else 0.0, "days": d}
+
+
+def sr_base_rates(high, low, close, p: dict = None, last_done: bool = True) -> Optional[dict]:
+    """The same count for an entry on every day: what a touch of support or resistance has to beat."""
+    p = {**PARAMS, **(p or {})}
+    if len(close) < 120:
+        return None
+    every = range(30, len(close))
+    b, r = (_after_touch(every, d, high, low, close, p, last_done) for d in ("bull", "bear"))
+    return {"bull": b["rate"], "bear": r["rate"], "n_bull": b["n"], "n_bear": r["n"]}
+
+
+def sr_touch_stats(high, low, close, week_key, month_key, p: dict = None, last_done: bool = True) -> Optional[dict]:
     """「触及 S/R」的逐票历史胜率(walk-forward,严格用当时已确认的 pivot 建 zone):
-    - 支撑测试(昨收在 zone 上方、今日 low 打进)→ 多头结果:信号周起 4 个周桶内
-      任一已完结周桶 High ≥ 入场×(1+5%)(与 SSP Bull 完全同口径);
-    - 阻力测试(昨收在下方/zone 内)→ 空头结果:信号周桶 Low ≤ 入场×(1−1%)(同 SSP Bear);
+    - 支撑测试(昨收在 zone 上方、今日 low 打进)→ 多头;阻力测试(昨收在下方/zone 内)→ 空头;
+      结果只看碰到之后的 5 个交易日,见 _after_touch;
     - pivot 确认滞后:日线 +5 根、周线 +3 桶、月线 +2 桶 —— zone 在确认日之后才存在;
     - 同向事件 5 个交易日冷却(连续粘连只记 1 次)。
-    返回 {"sup": {n,wins,rate,qualified}, "res": {...}};数据不足 → None。"""
+    返回 {"sup": {n,wins,rate,days,qualified}, "res": {...}};数据不足 → None。"""
     p = {**PARAMS, **(p or {})}
     n = len(close)
     if n < 120 or week_key is None or month_key is None:
         return None
-    wh, wl, wlast, wseq = _buckets(high, low, week_key)
+    wh, wl, wlast, _ = _buckets(high, low, week_key)
     mh, ml, mlast, _ = _buckets(high, low, month_key)
-    nweeks = len(wh)
-    last_w = nweeks - 1
-    completed = lambda w: w < last_w
 
     # 各 TF 的 (price, confirm_daily_idx),时间序
     piv_d = _pivots_with_confirm(high, low, p["piv_len_d"])
@@ -613,8 +650,7 @@ def sr_touch_stats(high, low, close, week_key, month_key, p: dict = None) -> Opt
     src = {"D": piv_d, "W": piv_w, "M": piv_m}
     avail = {"D": [], "W": [], "M": []}
     zones: list = []
-    bull_thr, bear_thr = p["ssp_bull_thr"], p["ssp_bear_thr"]
-    sup_n = sup_w = res_n = res_w = 0
+    touched = {"sup": [], "res": []}
     cool = {"sup": -10**9, "res": -10**9}
 
     for i in range(1, n):
@@ -638,29 +674,13 @@ def sr_touch_stats(high, low, close, week_key, month_key, p: dict = None) -> Opt
         if i - cool[kind] <= p["sr_cooldown"]:
             continue
         cool[kind] = i
-        w0, entry = int(wseq[i]), float(close[i])
-        if kind == "sup":
-            thr = entry * (1.0 + bull_thr)
-            win = False
-            for kk in range(w0, w0 + 4):
-                if kk < nweeks and completed(kk) and wh[kk] >= thr:
-                    win = True
-                    break
-            if win:
-                sup_n += 1; sup_w += 1
-            elif w0 + 3 < nweeks and completed(w0 + 3):
-                sup_n += 1
-        else:
-            if completed(w0):
-                res_n += 1
-                if wl[w0] <= entry * (1.0 - bear_thr):
-                    res_w += 1
+        touched[kind].append(i)
 
-    def pack(cnt, wins):
-        rate = round(wins * 100.0 / cnt, 1) if cnt > 0 else 0.0
-        return {"n": int(cnt), "wins": int(wins), "rate": rate,
-                "qualified": bool(cnt >= p["sr_min_n"] and rate >= p["ssp_min_rate"])}
-    return {"sup": pack(sup_n, sup_w), "res": pack(res_n, res_w)}
+    out = {}
+    for kind, dirn in (("sup", "bull"), ("res", "bear")):
+        st = _after_touch(touched[kind], dirn, high, low, close, p, last_done)
+        out[kind] = {**st, "qualified": bool(st["n"] >= p["sr_min_n"] and st["rate"] >= p["ssp_min_rate"])}
+    return out
 
 
 # ══════════════════ SSP(Spread Signal Pruned v1)EMA 胜率信号 ══════════════
@@ -787,12 +807,12 @@ def ssp_signals(open_, high, low, close, week_key, p: dict = None) -> Optional[d
 def score_parts(row: dict, p: dict = None, allow_bear: bool = True) -> dict:
     """allow_bear=False → 只算 bull 侧(牛市/中性时不推荐 bear,对应作者「尽量不开 bear」)。"""
     p = {**PARAMS, **(p or {})}
-    br = row.get("base_rates") or {}
+    br, sr_br = row.get("base_rates") or {}, row.get("sr_base") or {}
 
     def _base(dirn: str, kind: str) -> float:
         if kind == "edge":
             return 50.0                       # prob_edge 5日上下对称 → 基线 50%
-        b = br.get(dirn)
+        b = (sr_br if kind == "sr" else br).get(dirn)      # S/R counts other days than the signals do
         return float(b) if b is not None else 50.0
 
     def _adj(dirn, rate, n, kind):
@@ -812,7 +832,8 @@ def score_parts(row: dict, p: dict = None, allow_bear: bool = True) -> dict:
         # ── ① S/R 支撑阻力(0–25):触及同向 zone 给分,共振/多 pivot/历史达标加成 ──
         sr_pts = 0.0
         t_kind = (touch or {}).get("kind")
-        touch_match = bool(touch) and ((d == "bull" and t_kind == "sup")
+        # a support that the close fell through is no support any more: no points for it
+        touch_match = bool(touch) and ((d == "bull" and t_kind == "sup" and not touch.get("broke"))
                                        or (d == "bear" and t_kind in ("res", "inside")))
         if touch_match:
             sr_pts = p["sr_base"]
@@ -920,16 +941,18 @@ def analyze_ticker(daily: dict, weekly: dict, monthly: dict, p: dict = None) -> 
     close_t = float(c[-1])
     prev_close = float(c[-2]) if n >= 2 else close_t
     nearest = nearest_zones(close_t, zones)
-    touch = zone_touch(float(l[-1]), float(h[-1]), prev_close, zones)
+    touch = zone_touch(float(l[-1]), float(h[-1]), prev_close, zones, close_t)
+    last_done = not daily.get("last_open")      # a scan at 10:30 has today's bar, but not today's high and low
     edge = prob_edge(h, l, c, p)
     try:
         ssp = ssp_signals(daily.get("open"), h, l, c, daily.get("week_key"), p)
     except Exception:
         ssp = None
     try:
-        sr_stats = sr_touch_stats(h, l, c, daily.get("week_key"), daily.get("month_key"), p)
+        sr_stats = sr_touch_stats(h, l, c, daily.get("week_key"), daily.get("month_key"), p, last_done)
+        sr_base = sr_base_rates(h, l, c, p, last_done)
     except Exception:
-        sr_stats = None
+        sr_stats = sr_base = None
     try:
         tasig = tasig_signals(daily.get("open"), h, l, c, daily.get("volume"), daily.get("week_key"), p)
     except Exception:
@@ -949,9 +972,9 @@ def analyze_ticker(daily: dict, weekly: dict, monthly: dict, p: dict = None) -> 
             ssp["bear_alert"] = any(s.get("alert") for s in (ssp.get("bear") or []))
         for s in ((tasig or {}).get("signals") or []):
             apply_lift(s, s["dir"], base, p["tasig_min_n"], p)
-        if sr_stats:
-            apply_lift(sr_stats["sup"], "bull", base, p["sr_min_n"], p)
-            apply_lift(sr_stats["res"], "bear", base, p["sr_min_n"], p)
+    if sr_stats:
+        apply_lift(sr_stats["sup"], "bull", sr_base, p["sr_min_n"], p)
+        apply_lift(sr_stats["res"], "bear", sr_base, p["sr_min_n"], p)
     chg = (close_t / prev_close - 1.0) * 100.0 if prev_close else 0.0
     # 52 周位置(辅助显示)
     lookback = min(n, 252)
@@ -973,7 +996,8 @@ def analyze_ticker(daily: dict, weekly: dict, monthly: dict, p: dict = None) -> 
     ret20 = round((close_t / c[-21] - 1.0) * 100.0, 2) if n >= 21 else 0.0
     big_down_today = chg <= p["dip_drop_today"]
     pulled_back = ret10 <= p["dip_pullback_10d"]
-    at_support = bool(touch and touch.get("kind") == "sup")
+    fell_through = bool(touch and touch.get("broke"))
+    at_support = bool(touch and touch.get("kind") == "sup" and not fell_through)
     sup_q = bool(((sr_stats or {}).get("sup") or {}).get("qualified"))
     # 抄底 = 长期 bull(信趋势) + 跌到支撑 + 短/中回调(今日大跌或近10日跌一段)
     dip_buy = bool(long_bull and at_support and (big_down_today or pulled_back))
@@ -981,12 +1005,12 @@ def analyze_ticker(daily: dict, weekly: dict, monthly: dict, p: dict = None) -> 
         "trend": trend, "long_bull": long_bull, "above_sma200_pct": above_sma200_pct,
         "ret_10d": ret10, "ret_20d": ret20,
         "big_down_today": bool(big_down_today), "pulled_back": bool(pulled_back),
-        "at_support": at_support, "support_qualified": sup_q, "dip_buy": dip_buy,
+        "at_support": at_support, "fell_through": fell_through, "support_qualified": sup_q, "dip_buy": dip_buy,
     }
     return {
         "close": round(close_t, 2), "chg_pct": round(chg, 2), "bars": n,
         "zones": zones, "nearest": nearest, "touch": touch, "edge": edge,
-        "ssp": ssp, "sr_stats": sr_stats, "tasig": tasig, "base_rates": base, "setup": setup,
+        "ssp": ssp, "sr_stats": sr_stats, "sr_base": sr_base, "tasig": tasig, "base_rates": base, "setup": setup,
         "pos52": round(pos52, 1),
         "max_conf": max([z["conf"] for z in zones], default=0),
     }

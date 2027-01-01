@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 # SEC wants a real contact in the UA. Not a secret — it's their published rule.
@@ -80,7 +81,8 @@ def _load_cik_map() -> dict[str, str]:
 
 
 def _ticker_to_cik(ticker: str) -> Optional[str]:
-    return _load_cik_map().get(ticker.upper())
+    # The SEC writes share classes with a dash (BRK-B); quotes and brokers write BRK.B or BRK/B.
+    return _load_cik_map().get(re.sub(r"[./ ]", "-", ticker.strip().upper()))
 
 
 # ─── submissions (cached per CIK, short TTL) ─────────────────────────────────
@@ -115,7 +117,10 @@ def filings(ticker: str = Query(..., min_length=1, max_length=10),
             forms: str = Query("10-Q,10-K"),
             limit: int = Query(4, ge=1, le=60)):
     want = {f.strip().upper() for f in forms.split(",") if f.strip()}
-    cik = _ticker_to_cik(ticker)
+    try:
+        cik = _ticker_to_cik(ticker)
+    except Exception as e:  # the list of tickers comes from the SEC too
+        raise HTTPException(status_code=502, detail=f"SEC 没有回应，没取到代码名单，过一会儿再试: {e}")
     if not cik:
         raise HTTPException(status_code=404, detail=f"未找到 ticker «{ticker.upper()}» 对应的 SEC CIK")
     try:
@@ -159,6 +164,11 @@ def filings(ticker: str = Query(..., min_length=1, max_length=10),
     }
 
 
+def _sec_error(e: Exception) -> int:
+    """404 when the source does not have it, 502 when it did not answer."""
+    return 404 if getattr(e, "code", None) == 404 else 502
+
+
 @router.get("/document", response_class=HTMLResponse)
 def document(cik: str = Query(...), accession: str = Query(...), doc: str = Query(...)):
     # Strict validation — these go straight into a sec.gov URL, so guard against
@@ -176,7 +186,7 @@ def document(cik: str = Query(...), accession: str = Query(...), doc: str = Quer
     try:
         html = _fetch(url).decode("utf-8", errors="replace")
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"SEC 文档拉取失败: {e}")
+        raise HTTPException(status_code=_sec_error(e), detail=f"SEC 文档拉取失败: {e}")
 
     # Inject <base> so the document's relative images/CSS resolve against sec.gov
     # even though we're serving it from our own origin. The <base> also makes the
@@ -184,9 +194,16 @@ def document(cik: str = Query(...), accession: str = Query(...), doc: str = Quer
     # URLs — clicking one would navigate the iframe cross-origin and sec.gov's
     # X-Frame-Options gives "refused to connect". So also inject a click handler:
     # "#" links scroll within the iframe instead; any other link opens in a new tab.
+    #
+    # The page is served from ZEUS's own origin, so a script in it could call ZEUS's API. sec.gov adds one
+    # of its own to every file (it only failed here, with an error in the console). A filing needs none:
+    # they are taken out, and the header lets nothing run but the handler below.
+    html = re.sub(r"<script\b.*?</script\s*>", "", html, flags=re.IGNORECASE | re.DOTALL)
+    nonce = secrets.token_urlsafe(16)
     base_tag = f'<base href="{base}">'
     fix_js = (
-        '<script>(function(){document.addEventListener("click",function(e){'
+        f'<script nonce="{nonce}">'
+        '(function(){document.addEventListener("click",function(e){'
         'var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;'
         'var h=a.getAttribute("href");if(!h)return;'
         'if(h.charAt(0)==="#"){e.preventDefault();'
@@ -203,7 +220,7 @@ def document(cik: str = Query(...), accession: str = Query(...), doc: str = Quer
     else:
         html = inject + html
 
-    return HTMLResponse(content=html)
+    return HTMLResponse(content=html, headers={"Content-Security-Policy": f"script-src 'nonce-{nonce}'; object-src 'none'"})
 
 
 @router.get("/docs")
@@ -248,13 +265,17 @@ def transcript(ticker: str = Query(..., min_length=1, max_length=10),
     host transcripts; with an Equibles key the latest call comes from Equibles, else
     from YouTube (yt-dlp), rendered as an HTML page that loads in the same iframe so
     the bilingual translator just works."""
-    if not re.match(r"^[A-Za-z.]{1,10}$", ticker):
+    if not re.match(r"^[A-Za-z0-9./-]{1,10}$", ticker):
         raise HTTPException(status_code=400, detail="bad ticker")
-    from sec_filings.transcript import get_transcript_html
+    from sec_filings.transcript import NeedsYtDlp, NoAnswer, get_transcript_html, needs_yt_dlp_html, no_answer_html
     try:
         html = get_transcript_html(ticker, refresh=bool(refresh))
+    except NoAnswer as e:
+        return HTMLResponse(content=no_answer_html(ticker, e), status_code=502)
+    except NeedsYtDlp as e:             # nobody failed to answer: something has to be set up here
+        return HTMLResponse(content=needs_yt_dlp_html(ticker, e), status_code=503)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"transcript 获取失败: {e}")
+        raise HTTPException(status_code=_sec_error(e), detail=f"transcript 获取失败: {e}")
     return HTMLResponse(content=html)
 
 
@@ -410,5 +431,6 @@ def cache_open():
     try:
         subprocess.Popen(["open", str(_CACHE_DIR)])
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"无法打开缓存文件夹: {e}")
+        # no "open" on this computer (Linux, Windows, Docker): the page then says where the folder is
+        return JSONResponse(status_code=500, content={"detail": f"无法打开缓存文件夹: {e}", "path": str(_CACHE_DIR)})
     return {"ok": True, "path": str(_CACHE_DIR)}

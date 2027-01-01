@@ -1,24 +1,26 @@
-/* 📈 大盘图 — SPY/QQQ 全历史日线蜡烛(自绘 canvas, 无外部库)。
+/* 大盘图 — SPY/QQQ 全历史日线蜡烛(自绘 canvas, 无外部库)。
  *
- * 交互:拖动/滚轮/触控平移缩放(TradingView 手感)、crosshair 读数;
- * 点某根蜡烛 → 透明弹窗显示那天的 AI 新闻总结(复用页面全局 _dgAiMd 渲染 markdown)。
+ * 交互:拖动/滚轮/触控平移缩放、十字线读数;右边一栏是这段行情的数字和转折点,
+ * 点某根蜡烛或某个转折点 → 那一栏换成那天的新闻总结(复用页面全局 _dgAiMd 渲染)。窄屏没有这一栏,改用弹窗。
  *
- * 对外: window.MarketChart = { open, refresh, destroy, setSymbol }
+ * 对外: window.MarketChart = { open, refresh, setSymbol, ... }
  * 数据: GET /api/digest/market_chart?symbol=SPY  → { bars:[[YYYY-MM-DD,o,h,l,c,v]...], summary_days:[...] }
- * 弹窗: GET /api/digest/ai_summary/status?date=YYYY-MM-DD&scope=  → { status:done, summary, n, model, ts }
+ * 总结: GET /api/digest/ai_summary/status?date=YYYY-MM-DD&scope=  → { status:done, summary, n, model, ts }
  */
 (function () {
   'use strict';
 
-  var GREEN = '#26a69a', GREEN_D = '#1f8a7d';
-  var RED = '#ef5350', RED_D = '#c0392b';
-  var GRID = '#1c2330', AXIS = '#8b949e', BG = '#0d1117';
-  var SMA50C = '#e3b341', SMA200C = '#a371f7';
+  // 和页面同一套颜色(zeus_ui.css)。两条均线用蓝和琥珀,不和涨跌的红绿混
+  var GREEN = '#3fb950', RED = '#f85149';
+  var GRID = '#1b1f40', AXIS = '#a6acc4', TEXT = '#f2f4fa', BG = '#080a1e';
+  var SMA50C = '#3987e5', SMA200C = '#c98500';
+  var FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif';
   var MIN_BARS = 20, MAX_PAD = 0.06;
 
   var S = {
     sym: 'SPY',
-    cache: {},            // sym -> { bars, sumSet, pivots }
+    cache: {},            // sym -> { bars, sumSet, pivots, built, at }
+    built: 0,             // 这份日线是几点取的(毫秒)
     bars: [],
     sumSet: null,         // Set of date strings that have an AI summary
     pivots: [],           // ZigZag 转折点 [{i,date,price,kind,move_pct,prom}]
@@ -34,6 +36,7 @@
     vol: { x: 0, y: 0, w: 0, h: 0 },    // volume panel rect
     mouse: { x: -1, y: -1, in: false },
     drag: null,           // { x0, startAt, moved }
+    sel: '',              // 打开的那一天,图上画一条竖线
     ro: null, loading: false, err: '',
     inited: false
   };
@@ -46,8 +49,11 @@
     if (v >= 1e3) return (v / 1e3).toFixed(0) + 'K';
     return '' + v;
   }
-  function fmtPx(p) { return (+p).toFixed(2); }
+  function fmtPx(p) { return (+p).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function pct(v, d) { var t = (+v).toFixed(d == null ? 2 : d); return (v > 0 && +t ? '+' : '') + (+t ? t : t.replace('-', '')) + '%'; }
+  function etStamp(ms) { return typeof window._dgStamp === 'function' ? window._dgStamp(ms) : ''; }
+  function say(zh, en) { return typeof window.zt === 'function' ? window.zt(zh, en) : zh; }
   function esc(s) { return (s == null ? '' : String(s)).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
   function rollingMean(bars, n) {
@@ -61,43 +67,66 @@
   }
 
   // ── data ────────────────────────────────────────────────────────────────
-  function load(sym, cb, force) {
-    if (S.cache[sym] && !force) { cb(S.cache[sym]); return; }
-    S.loading = true; S.err = ''; render();
-    fetch('/api/digest/market_chart?symbol=' + encodeURIComponent(sym) + (force ? '&refresh=1' : '') + '&_t=' + Date.now())
-      .then(function (r) { return r.json(); })
+  // 盘中价格一直在变:页面里这份十分钟后重新问服务器(服务器那边盘中最多 15 分钟旧)
+  var KEEP_MS = 600000;
+  function load(sym, force) {
+    var have = S.cache[sym];
+    if (have) { use(have); S.loading = false; S.err = ''; render(); if (!force && Date.now() - have.at < KEEP_MS) return; }
+    if (!have) { S.bars = []; S.pivots = []; S.built = 0; S.loading = true; S.err = ''; sideSig = ''; render(); clearSide(); }
+    window._dgGet('/api/digest/market_chart?symbol=' + encodeURIComponent(sym) + (force ? '&refresh=1' : '') + '&_t=' + Date.now())
       .then(function (d) {
-        S.loading = false;
-        if (d.error || !d.bars || !d.bars.length) { S.err = d.error || '无数据'; render(); return; }
-        var obj = { bars: d.bars, sumSet: new Set(d.summary_days || []), pivots: d.pivots || [] };
-        S.cache[sym] = obj; cb(obj);
+        if (d.error || !d.bars || !d.bars.length) throw new Error(/[^\x00-\x7f]/.test(d.error || '') || !d.error ? say('没有取到 ' + sym + ' 的日线，行情源可能暂时不通。', 'No daily prices for ' + sym + '; the price source may be down.') : d.error);
+        S.cache[sym] = { bars: d.bars, sumSet: new Set(d.summary_days || []), pivots: d.pivots || [], built: d.built_at || 0, at: Date.now() };
+        if (sym !== S.sym) return;      // 取的时候又换了一只:存着,不画
+        S.loading = false; S.err = ''; use(S.cache[sym]); render();
       })
-      .catch(function (e) { S.loading = false; S.err = '加载失败: ' + e; render(); });
+      .catch(function (e) {
+        if (sym !== S.sym) return;
+        S.loading = false;
+        // 手里有旧的就接着用,说一声没更新成;什么都没有才占满整块
+        if (S.cache[sym]) window._dgSay(say('没有更新成功，还是 ' + etStamp(S.built) + ' 的数据。', 'Could not update; still the data of ' + etStamp(S.built) + '. ') + e.message);
+        else S.err = e.message;
+        render();
+      });
   }
 
-  function useData(obj) {
-    S.bars = obj.bars; S.sumSet = obj.sumSet; S.pivots = obj.pivots || [];
+  // 换数据时看的那一段不动:离最新一根多远、看几根都照旧。第一次才回到最近 120 天
+  function use(obj) {
+    if (S.bars === obj.bars) return;
+    var n0 = S.seen || 0, back = n0 - (S.view.start + S.view.count), n = obj.bars.length;
+    S.bars = obj.bars; S.sumSet = obj.sumSet; S.pivots = obj.pivots; S.built = obj.built; S.seen = n;
     S.sma50 = rollingMean(S.bars, 50);
     S.sma200 = rollingMean(S.bars, 200);
-    var n = S.bars.length;
-    S.view.count = clamp(120, MIN_BARS, n);
-    S.view.start = Math.max(0, n - S.view.count);
-    render();
+    S.view.count = clamp(n0 ? S.view.count : 120, MIN_BARS, n);
+    S.view.start = n - S.view.count - (n0 ? back : 0);
+    clampView(); sideSig = '';
+    var el = document.getElementById('mcAsOf');
+    if (el) {
+      el.textContent = S.built ? (unfinished(S.bars[n - 1]) ? say('盘中，' + etStamp(S.built) + ' 的价格', 'During the session, prices of ' + etStamp(S.built)) : say('截至 ' + S.bars[n - 1][0] + ' 收盘', 'As of the close on ' + S.bars[n - 1][0])) : '';
+      el.title = S.built ? say('Yahoo 的日线，没有按分红调整。' + etStamp(S.built) + ' 取的', 'Daily bars from Yahoo, not adjusted for dividends. Fetched ' + etStamp(S.built)) : '';
+    }
   }
+  // 最后一根是收盘前取的:价格和成交量都还没走完
+  function unfinished(bar) {
+    if (!bar || !S.built || bar !== S.bars[S.bars.length - 1]) return false;
+    var p = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(S.built));
+    return p.slice(0, 10) === bar[0] && p.slice(-5) < '16:00';
+  }
+  function clearSide() { var side = document.getElementById('mcSide'); if (side && !S.sel) side.replaceChildren(); }
 
   // ── layout / sizing ───────────────────────────────────────────────────────
   function resize() {
     if (!S.canvas || !S.wrap) return;
     var rect = S.wrap.getBoundingClientRect();
-    var cssW = Math.max(320, Math.floor(rect.width));
-    var cssH = Math.max(360, Math.floor(rect.height));
+    if (!rect.width || !rect.height) return;      // 面板还没显示,显示时 relayout() 会再来
+    var cssW = Math.floor(rect.width), cssH = Math.floor(rect.height);
     S.dpr = window.devicePixelRatio || 1;
     S.W = cssW; S.H = cssH;
     S.canvas.style.width = cssW + 'px';
     S.canvas.style.height = cssH + 'px';
     S.canvas.width = Math.round(cssW * S.dpr);
     S.canvas.height = Math.round(cssH * S.dpr);
-    var padL = 8, padR = 62, padT = 10, padB = 26;
+    var padL = 8, padR = 62, padT = 28, padB = 26;       // 上面一行留给图例和读数
     var volH = S.showVol ? Math.round((cssH - padT - padB) * 0.20) : 0;
     var gap = S.showVol ? 8 : 0;
     S.plot = { x: padL, y: padT, w: cssW - padL - padR, h: (cssH - padT - padB) - volH - gap };
@@ -139,12 +168,14 @@
     ctx.clearRect(0, 0, S.W, S.H);
     ctx.fillStyle = BG; ctx.fillRect(0, 0, S.W, S.H);
 
-    if (S.loading) { center('加载中…', AXIS); return; }
-    if (S.err) { center(S.err, RED); return; }
-    if (!S.bars.length) { center('无数据', AXIS); return; }
+    if (S.loading) { paintErr(); center(say('加载中', 'Loading'), AXIS); return; }
+    paintErr();
+    if (S.err) { clearSide(); return; }
+    if (!S.bars.length) { center(say('没有数据', 'No data'), AXIS); return; }
 
     var pr = priceRange();
     drawGrid(pr);
+    drawSel();
     drawCandles(pr);
     if (S.showSMA) { drawSMA(S.sma50, SMA50C, pr); drawSMA(S.sma200, SMA200C, pr); }
     if (S.showVol) drawVolume();
@@ -152,6 +183,16 @@
     drawAxes(pr);
     drawCrosshair(pr);
     drawLegend();
+    paintSide();
+  }
+
+  // 没加载出来:和别的视图一样,写原因,给一个重试按钮(画在画布上的字点不了,读屏也读不到)
+  function paintErr() {
+    var el = document.getElementById('mcErr');
+    if (!S.err) { if (el) el.remove(); return; }
+    if (el) el.remove();
+    el = window._dgFail(S.err, refresh); el.id = 'mcErr';
+    S.wrap.appendChild(el);
   }
 
   // 当前可见范围内、按突出度取前 N 的关节点(缩放自适应: 拉远只留大转折, 放大露出小转折)
@@ -170,37 +211,31 @@
     if (!ps.length) return;
     // 细 zigzag 骨架线(把显示的关节点按时间连起来)
     ctx.save();
-    ctx.strokeStyle = 'rgba(139,148,158,0.45)'; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = 'rgba(166,172,196,0.35)'; ctx.lineWidth = 1;
     ctx.beginPath();
     for (var i = 0; i < ps.length; i++) {
       var x = xOfIdx(ps[i].i), y = yOfPx(ps[i].price, pr);
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
-    ctx.stroke(); ctx.setLineDash([]);
-    // 标记 + 标签
-    ctx.font = '10px ui-monospace,monospace'; ctx.textBaseline = 'middle';
-    for (var k = 0; k < ps.length; k++) {
-      var p = ps[k], px = xOfIdx(p.i), py = yOfPx(p.price, pr);
-      var high = p.kind === 'high';
-      var mcol = high ? RED : GREEN;
+    ctx.stroke();
+    // 标记 + 标签。标签放不下就不画,大的转折优先
+    ctx.font = '11px ' + FONT; ctx.textBaseline = 'middle'; ctx.textAlign = 'center';
+    var taken = [];
+    ps.slice().sort(function (a, b) { return (b.prom || 0) - (a.prom || 0); }).forEach(function (p) {
+      var px = xOfIdx(p.i), py = yOfPx(p.price, pr), high = p.kind === 'high';
       var ty = high ? py - 12 : py + 12;   // top 的标记在蜡烛上方, bottom 在下方
-      // 三角标记
-      ctx.fillStyle = mcol; ctx.beginPath();
+      ctx.fillStyle = high ? RED : GREEN; ctx.beginPath();
       if (high) { ctx.moveTo(px, ty + 6); ctx.lineTo(px - 5, ty - 2); ctx.lineTo(px + 5, ty - 2); }
       else { ctx.moveTo(px, ty - 6); ctx.lineTo(px - 5, ty + 2); ctx.lineTo(px + 5, ty + 2); }
       ctx.closePath(); ctx.fill();
-      // 标签: 日期 + swing%(只在标记够稀疏时画, 避免重叠)
-      if (ps.length <= 10) {
-        var lbl = (p.date || '').slice(2) + (p.move_pct != null ? ('  ' + (p.move_pct >= 0 ? '+' : '') + Math.round(p.move_pct) + '%') : '');
-        ctx.textAlign = 'center';
-        var lw = ctx.measureText(lbl).width;
-        var lx = Math.max(S.plot.x + lw / 2 + 2, Math.min(px, S.plot.x + S.plot.w - lw / 2 - 2));
-        var ly = high ? ty - 12 : ty + 12;
-        ctx.fillStyle = 'rgba(13,17,23,0.7)'; ctx.fillRect(lx - lw / 2 - 3, ly - 7, lw + 6, 14);
-        ctx.fillStyle = high ? '#ff8079' : '#56d364';
-        ctx.fillText(lbl, lx, ly);
-      }
-    }
+      var lbl = (p.date || '').slice(2) + (p.move_pct != null ? '  ' + pct(p.move_pct, 0) : '');
+      var lw = ctx.measureText(lbl).width;
+      var lx = Math.max(S.plot.x + lw / 2 + 2, Math.min(px, S.plot.x + S.plot.w - lw / 2 - 2)), ly = high ? ty - 12 : ty + 12;
+      if (taken.some(function (o) { return Math.abs(o.x - lx) < (o.w + lw) / 2 + 8 && Math.abs(o.y - ly) < 16; })) return;
+      taken.push({ x: lx, y: ly, w: lw });
+      ctx.fillStyle = 'rgba(8,10,30,0.75)'; ctx.fillRect(lx - lw / 2 - 3, ly - 8, lw + 6, 16);
+      ctx.fillStyle = AXIS; ctx.fillText(lbl, lx, ly);
+    });
     ctx.restore();
   }
 
@@ -220,10 +255,10 @@
     return best;
   }
 
-  function center(txt, color) {
-    var ctx = S.ctx; ctx.fillStyle = color; ctx.font = '13px ui-sans-serif,system-ui';
+  function center(txt, color, dy) {
+    var ctx = S.ctx; ctx.fillStyle = color; ctx.font = '13px ' + FONT;
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(txt, S.W / 2, S.H / 2); ctx.textAlign = 'left';
+    ctx.fillText(txt, S.W / 2, S.H / 2 + (dy || 0), S.W - 24); ctx.textAlign = 'left';
   }
 
   function niceTicks(min, max, n) {
@@ -239,7 +274,7 @@
 
   function drawGrid(pr) {
     var ctx = S.ctx;
-    ctx.strokeStyle = GRID; ctx.lineWidth = 1; ctx.font = '10px ui-monospace,monospace';
+    ctx.strokeStyle = GRID; ctx.lineWidth = 1;
     var ticks = niceTicks(pr[0], pr[1], 6);
     ctx.beginPath();
     for (var i = 0; i < ticks.length; i++) {
@@ -258,10 +293,10 @@
       var b = S.bars[i]; if (!b) continue;
       var x = xOfIdx(i);
       var up = b[4] >= b[1];
-      var body = up ? GREEN : RED, edge = up ? GREEN_D : RED_D;
+      var body = up ? GREEN : RED;
       var yO = yOfPx(b[1], pr), yC = yOfPx(b[4], pr), yH = yOfPx(b[2], pr), yL = yOfPx(b[3], pr);
       // wick
-      ctx.strokeStyle = edge; ctx.lineWidth = 1;
+      ctx.strokeStyle = body; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, yH); ctx.lineTo(Math.round(x) + 0.5, yL); ctx.stroke();
       // body
       if (thin) {
@@ -277,7 +312,7 @@
 
   function drawSMA(arr, color, pr) {
     var ctx = S.ctx, r = visRange(), started = false;
-    ctx.strokeStyle = color; ctx.lineWidth = 1.2; ctx.beginPath();
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.beginPath();
     for (var i = r[0]; i <= r[1]; i++) {
       if (arr[i] == null) { started = false; continue; }
       var x = xOfIdx(i), y = yOfPx(arr[i], pr);
@@ -295,26 +330,26 @@
       var bb = S.bars[j]; if (!bb) continue;
       var x = xOfIdx(j), up = bb[4] >= bb[1];
       var h = (bb[5] / maxV) * S.vol.h;
-      ctx.fillStyle = up ? 'rgba(38,166,154,0.45)' : 'rgba(239,83,80,0.45)';
+      ctx.fillStyle = up ? 'rgba(63,185,80,0.42)' : 'rgba(248,81,73,0.42)';
       ctx.fillRect(Math.round(x - cw / 2), Math.round(S.vol.y + S.vol.h - h), Math.round(cw), Math.round(h));
     }
   }
 
   function drawAxes(pr) {
     var ctx = S.ctx;
-    ctx.font = '10px ui-monospace,monospace'; ctx.textBaseline = 'middle';
+    ctx.font = '11px ' + FONT; ctx.textBaseline = 'middle';
     // price labels (right)
-    ctx.fillStyle = AXIS; ctx.textAlign = 'left';
+    ctx.fillStyle = AXIS; ctx.textAlign = 'right';
     var ticks = niceTicks(pr[0], pr[1], 6);
     for (var i = 0; i < ticks.length; i++) {
       var y = yOfPx(ticks[i], pr);
       if (y < S.plot.y - 1 || y > S.plot.y + S.plot.h + 1) continue;
-      ctx.fillText(fmtPx(ticks[i]), S.plot.x + S.plot.w + 6, y);
+      ctx.fillText(fmtPx(ticks[i]), S.W - 10, y);
     }
     // date labels (bottom)
     ctx.textAlign = 'center'; ctx.textBaseline = 'top';
     var r = visRange(), span = S.view.count;
-    var every = Math.max(1, Math.round(span / 7));
+    var every = Math.max(1, Math.round(span / clamp(Math.floor(S.plot.w / 90), 2, 9)));
     var lastLabel = '';
     for (var k = r[0]; k <= r[1]; k++) {
       if (k % every !== 0) continue;
@@ -328,55 +363,55 @@
     }
   }
 
-  function drawLegend() {
-    var ctx = S.ctx;
-    var last = S.bars[S.bars.length - 1];
-    ctx.font = '11px ui-monospace,monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
-    var t = S.sym + '  ' + (last ? last[0] : '') + '  C ' + (last ? fmtPx(last[4]) : '');
-    ctx.fillStyle = '#c9d1d9'; ctx.fillText(t, S.plot.x + 4, S.plot.y + 2);
-    if (S.showSMA) {
-      ctx.fillStyle = SMA50C; ctx.fillText('— MA50', S.plot.x + 4, S.plot.y + 18);
-      ctx.fillStyle = SMA200C; ctx.fillText('— MA200', S.plot.x + 62, S.plot.y + 18);
+  // 打开的那一天
+  function drawSel() {
+    if (!S.sel) return;
+    var r = visRange();
+    for (var i = r[0]; i <= r[1]; i++) {
+      if (!S.bars[i] || S.bars[i][0] !== S.sel) continue;
+      var w = Math.max(3, barW());
+      S.ctx.fillStyle = 'rgba(77,181,245,0.18)';
+      S.ctx.fillRect(Math.round(xOfIdx(i) - w / 2), S.plot.y, Math.round(w), S.vol.y + S.vol.h - S.plot.y);
+      return;
     }
+  }
+
+  // 上面一行:指着哪一天就是那天的开高低收,没有指着就是最新一天;后面是均线图例
+  function drawLegend() {
+    var ctx = S.ctx, b = S.bars[S.bars.length - 1], i = S.bars.length - 1;
+    if (S.mouse.in && S.mouse.x >= S.plot.x && S.mouse.x <= S.plot.x + S.plot.w) { i = clamp(Math.round(idxOfX(S.mouse.x)), 0, i); b = S.bars[i]; }
+    var prev = S.bars[i - 1], chg = prev ? (b[4] / prev[4] - 1) * 100 : 0, x = S.plot.x + 4, y = 14, narrow = S.W < 700;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    function put(txt, color, font, gap) { ctx.font = (font || '') + '12px ' + FONT; ctx.fillStyle = color; ctx.fillText(txt, x, y); x += ctx.measureText(txt).width + (gap == null ? 12 : gap); }
+    put(S.sym, TEXT, '600 '); put(b[0], AXIS);
+    if (!narrow) [[say('开', 'O'), b[1]], [say('高', 'H'), b[2]], [say('低', 'L'), b[3]]].forEach(function (p) { put(p[0], '#8088a6', '', 4); put(fmtPx(p[1]), TEXT); });
+    put(say('收', 'C'), '#8088a6', '', 4); put(fmtPx(b[4]), TEXT, '', 6);
+    if (prev) put(pct(chg), chg >= 0 ? GREEN : RED);
+    if (!narrow) { put(say('量', 'Vol'), '#8088a6', '', 4); put(fmtVol(b[5]), TEXT, '', 20); }
+    if (S.showSMA) [[say('50 日', narrow ? '50d' : '50-day'), SMA50C, S.sma50[i]], [say('200 日', narrow ? '200d' : '200-day'), SMA200C, S.sma200[i]]].forEach(function (p) {
+      ctx.strokeStyle = p[1]; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 12, y); ctx.stroke(); x += 17;
+      put(p[0], AXIS, '', 4); if (!narrow && p[2] != null) put(fmtPx(p[2]), TEXT); else x += 6;
+    });
   }
 
   function drawCrosshair(pr) {
     if (!S.mouse.in) return;
     var mx = S.mouse.x, my = S.mouse.y, ctx = S.ctx;
     if (mx < S.plot.x || mx > S.plot.x + S.plot.w) return;
-    var idx = Math.round(idxOfX(mx));
-    idx = clamp(idx, 0, S.bars.length - 1);
-    var b = S.bars[idx]; if (!b) return;
+    var idx = clamp(Math.round(idxOfX(mx)), 0, S.bars.length - 1);
+    if (!S.bars[idx]) return;
     var cx = xOfIdx(idx);
     ctx.save();
-    ctx.strokeStyle = '#4b5563'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = '#8088a6'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(Math.round(cx) + 0.5, S.plot.y); ctx.lineTo(Math.round(cx) + 0.5, S.vol.y + S.vol.h); ctx.stroke();
     if (my >= S.plot.y && my <= S.plot.y + S.plot.h) {
       ctx.beginPath(); ctx.moveTo(S.plot.x, Math.round(my) + 0.5); ctx.lineTo(S.plot.x + S.plot.w, Math.round(my) + 0.5); ctx.stroke();
-      var pxv = pxOfY(my, pr);
-      ctx.setLineDash([]); ctx.fillStyle = '#30363d';
-      ctx.fillRect(S.plot.x + S.plot.w, my - 8, 60, 16);
-      ctx.fillStyle = '#e6edf3'; ctx.font = '10px ui-monospace,monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-      ctx.fillText(fmtPx(pxv), S.plot.x + S.plot.w + 6, my);
+      ctx.setLineDash([]); ctx.fillStyle = '#343a63';
+      ctx.fillRect(S.plot.x + S.plot.w, my - 9, S.W - S.plot.x - S.plot.w, 18);
+      ctx.fillStyle = TEXT; ctx.font = '11px ' + FONT; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText(fmtPx(pxOfY(my, pr)), S.W - 10, my);
     }
     ctx.restore();
-    // OHLC readout box (top-left)
-    var up = b[4] >= b[1], chg = b[4] - b[1], chgp = b[1] ? (chg / b[1] * 100) : 0;
-    var has = !S.sumSet || S.sumSet.has(b[0]);
-    var lines = [
-      b[0] + (has ? '   📰 点击看新闻总结' : ''),
-      'O ' + fmtPx(b[1]) + '  H ' + fmtPx(b[2]) + '  L ' + fmtPx(b[3]) + '  C ' + fmtPx(b[4]),
-      (up ? '▲ ' : '▼ ') + (chg >= 0 ? '+' : '') + fmtPx(chg) + ' (' + (chgp >= 0 ? '+' : '') + chgp.toFixed(2) + '%)   Vol ' + fmtVol(b[5])
-    ];
-    ctx.font = '11px ui-monospace,monospace'; ctx.textBaseline = 'top'; ctx.textAlign = 'left';
-    var bw2 = 0;
-    for (var i = 0; i < lines.length; i++) bw2 = Math.max(bw2, ctx.measureText(lines[i]).width);
-    var bx = S.plot.x + 4, by = S.plot.y + 34;
-    ctx.fillStyle = 'rgba(13,17,23,0.82)'; ctx.fillRect(bx, by, bw2 + 14, 50);
-    ctx.strokeStyle = '#30363d'; ctx.strokeRect(bx + 0.5, by + 0.5, bw2 + 14, 50);
-    ctx.fillStyle = '#9cc3ff'; ctx.fillText(lines[0], bx + 7, by + 5);
-    ctx.fillStyle = '#c9d1d9'; ctx.fillText(lines[1], bx + 7, by + 19);
-    ctx.fillStyle = up ? GREEN : RED; ctx.fillText(lines[2], bx + 7, by + 34);
   }
 
   // ── interaction ─────────────────────────────────────────────────────────
@@ -487,6 +522,7 @@
   }
   function onTouchEnd(e) {
     if (_touch && _touch.mode === 'pan' && _touch.moved <= 5) {
+      e.preventDefault();      // 不然浏览器补发的那次点击落在刚弹出的窗口上,立刻把它关掉
       var piv = pivotAt(_touch.downX, _touch.downY);
       if (piv) { openPivotPopup(piv); }
       else {
@@ -497,118 +533,156 @@
     _touch = null;
   }
 
-  // ── popup (透明弹窗) ───────────────────────────────────────────────────────
+  // ── 右边一栏:平时是这段行情的数字和转折点,点了某天就是那天 ──────────────
+  var sideSig = '', sideWas;
+  // 右边一栏看得见:窗口够宽,用户也没有把它藏起来(data-zside)
+  function sideOn() { var e = document.getElementById('mcSide'); return !!e && window.innerWidth >= 760 && !e.classList.contains('zside-off'); }
+  function sideSync() { var on = sideOn(); if (on === sideWas) return; sideWas = on; sideSig = ''; if (S.sel) place(); render(); }
+  function paintSide() {
+    var side = document.getElementById('mcSide');
+    if (!sideOn() || S.sel || !S.bars.length) return;
+    var n = S.bars.length, a = clamp(Math.round(S.view.start), 0, n - 1), z = clamp(Math.round(S.view.start + S.view.count) - 1, a, n - 1);
+    var ps = visiblePivots().slice().reverse();
+    var sig = [S.sym, n, S.built, a, z, ps.map(function (p) { return p.date; })].join();
+    if (sig === sideSig) return;
+    sideSig = sig;
+    var hi = S.bars[a], lo = S.bars[a], last = S.bars[z];
+    var from = a ? S.bars[a - 1][4] : S.bars[a][1];      // 涨跌从前一天收盘算,和行情软件一样;最早那根没有前一天,用开盘
+    for (var i = a; i <= z; i++) { if (S.bars[i][2] > hi[2]) hi = S.bars[i]; if (S.bars[i][3] < lo[3]) lo = S.bars[i]; }
+    var vols = S.bars.slice(Math.max(0, z - 19), z + 1), av = vols.reduce(function (s, b) { return s + b[5]; }, 0) / vols.length;
+    function sign(v) { return '<span class="' + (v >= 0 ? 'zpos' : 'zneg') + '">' + pct(v) + '</span>'; }
+    function line(k, v, note) { return '<dt>' + k + '</dt><dd>' + v + (note ? ' <span class="note">' + note + '</span>' : '') + '</dd>'; }
+    var h = '<div class="dg-rd"><h3>' + esc(S.sym) + '<span class="note">' + esc(S.bars[a][0]) + say(' 到 ', ' to ') + esc(last[0]) + '</span></h3><dl class="mc-nums">'
+      + line(say('区间涨跌', 'Change'), sign((last[4] / from - 1) * 100), a ? say(esc(S.bars[a - 1][0]) + ' 收盘起', 'from the ' + esc(S.bars[a - 1][0]) + ' close') : say('第一根开盘起', 'from the first open'))
+      + line(say('最高', 'High'), fmtPx(hi[2]), esc(hi[0])) + line(say('最低', 'Low'), fmtPx(lo[3]), esc(lo[0]))
+      + line(say('离最高', 'From the high'), sign((last[4] / hi[2] - 1) * 100));
+    if (S.sma50[z] != null) h += line(say('比 50 日均线', 'Against the 50-day'), sign((last[4] / S.sma50[z] - 1) * 100));
+    if (S.sma200[z] != null) h += line(say('比 200 日均线', 'Against the 200-day'), sign((last[4] / S.sma200[z] - 1) * 100));
+    h += line(unfinished(last) ? say('到现在的成交量', 'Volume so far') : say('成交量', 'Volume'), fmtVol(last[5]), say('20 日平均 ', '20-day average ') + fmtVol(av)) + '</dl>';
+    if (S.showPivots) h += '<h3>' + say('转折点', 'Turning points') + '<span class="note">' + say('点一行看那几天的新闻', 'Click a row for the news around it') + '</span></h3><div id="mcPivList"></div>';
+    side.innerHTML = h + '</div>';
+    var list = document.getElementById('mcPivList');
+    if (!list) return;
+    if (!ps.length) list.innerHTML = '<div class="dg-quiet">' + say('这一段没有大的转折。', 'No big turn in this stretch.') + '</div>';
+    ps.forEach(function (p) {
+      var b = document.createElement('button'), high = p.kind === 'high';
+      b.className = 'mc-piv';
+      b.innerHTML = '<span>' + esc(p.date) + '</span><span><i class="' + (high ? 'zneg' : 'zpos') + '">' + (high ? '▼' : '▲') + '</i> ' + (high ? say('见顶', 'Top') : say('见底', 'Bottom')) + '</span><span>' + fmtPx(p.price) + '</span><span>' + (p.move_pct == null ? '' : pct(p.move_pct, 0)) + '</span>';
+      b.title = high ? say('按收盘价算：之前涨了多少，然后转跌', 'By closing prices: how far it had risen before it turned down') : say('按收盘价算：之前跌了多少，然后转涨', 'By closing prices: how far it had fallen before it turned up');
+      b.onclick = function () { openPivotPopup(p); };
+      list.appendChild(b);
+    });
+  }
+
+  // 那天的内容放在同一张卡里:右边一栏看得见就放那里,窄屏或栏藏起来时放弹窗
   function ensurePopup() {
     var ov = document.getElementById('mcPopOverlay');
-    if (ov) return ov;
-    ov = document.createElement('div');
-    ov.id = 'mcPopOverlay';
-    ov.style.cssText = 'display:none;position:fixed;inset:0;z-index:100001;background:rgba(0,0,0,0.35);align-items:center;justify-content:center;backdrop-filter:blur(1.5px)';
-    ov.onclick = function (e) { if (e.target === ov) closePopup(); };
-    ov.innerHTML =
-      '<div id="mcPopCard" style="background:rgba(22,27,34,0.86);border:1px solid #30363d;border-radius:14px;max-width:720px;width:90%;max-height:82vh;display:flex;flex-direction:column;box-shadow:0 16px 50px rgba(0,0,0,.65);backdrop-filter:blur(9px)">'
-      + '<div style="display:flex;align-items:center;gap:10px;padding:13px 18px;border-bottom:1px solid rgba(48,54,61,0.7)">'
-      + '<span id="mcPopTitle" style="font-size:15px;font-weight:700;color:#e6edf3"></span>'
-      + '<span id="mcPopSub" style="font-size:11px;color:#8b949e"></span>'
-      + '<button onclick="MarketChart._closePopup()" style="margin-left:auto;background:none;border:none;color:#8b949e;font-size:24px;cursor:pointer;line-height:1;padding:0 4px">&times;</button>'
-      + '</div>'
-      + '<div id="mcPopBody" style="padding:15px 20px;overflow-y:auto;font-size:13px"></div>'
-      + '</div>';
-    document.body.appendChild(ov);
+    if (!ov) {
+      ov = document.createElement('div');
+      ov.id = 'mcPopOverlay'; ov.className = 'dg-win';
+      ov.onclick = function (e) { if (e.target === ov) closePopup(); };
+      ov.innerHTML = '<div id="mcPopCard" class="dg-card"><div class="dg-card-h"><span id="mcPopTitle"></span><span id="mcPopSub" class="note"></span>'
+        + '<button class="zb icon quiet" onclick="MarketChart._closePopup()" title="' + esc(say('关闭（Esc）', 'Close (Esc)')) + '"><i class="zi zi-close"></i></button></div>'
+        + '<div id="mcPopBody" class="dg-card-b"></div></div>';
+      document.body.appendChild(ov);
+    }
     return ov;
   }
-  function closePopup() { var ov = document.getElementById('mcPopOverlay'); if (ov) ov.style.display = 'none'; if (_pivPoll) { clearTimeout(_pivPoll); _pivPoll = null; } }
+  function place() {
+    var ov = ensurePopup(), card = document.getElementById('mcPopCard'), side = document.getElementById('mcSide');
+    if (sideOn()) { side.replaceChildren(card); side.scrollTop = 0; ov.style.display = 'none'; }
+    else { ov.appendChild(card); ov.style.display = 'flex'; }
+  }
+  function show(date) { S.sel = date; place(); render(); }
+  function closePopup() {
+    var ov = document.getElementById('mcPopOverlay');
+    if (ov) { ov.appendChild(document.getElementById('mcPopCard')); ov.style.display = 'none'; }
+    if (_pivPoll) { clearTimeout(_pivPoll); _pivPoll = null; }
+    S.sel = ''; sideSig = ''; render();
+  }
+  function note(title, sub) { return '<div class="zempty" style="min-height:140px"><b>' + esc(title) + '</b>' + (sub ? '<span>' + esc(sub) + '</span>' : '') + '</div>'; }
+  function md(s) { return '<div class="dg-ai" data-no-i18n>' + (typeof window._dgAiMd === 'function' ? window._dgAiMd(s) : '<p style="white-space:pre-wrap">' + esc(s) + '</p>') + '</div>'; }
+  function head(title, sub) { document.getElementById('mcPopTitle').innerHTML = title; document.getElementById('mcPopSub').textContent = sub; }
 
   function openPopup(bar) {
-    var date = bar[0];
-    var ov = ensurePopup();
-    var up = bar[4] >= bar[1], chg = bar[4] - bar[1], chgp = bar[1] ? chg / bar[1] * 100 : 0;
-    var col = up ? '#3fb950' : '#f85149';
-    document.getElementById('mcPopTitle').innerHTML = '📅 ' + esc(date) + ' · ' + esc(S.sym)
-      + ' <span style="color:' + col + ';font-weight:600;font-size:13px">' + fmtPx(bar[4])
-      + ' (' + (chgp >= 0 ? '+' : '') + chgp.toFixed(2) + '%)</span>';
-    document.getElementById('mcPopSub').textContent = 'O ' + fmtPx(bar[1]) + ' H ' + fmtPx(bar[2]) + ' L ' + fmtPx(bar[3]) + ' · Vol ' + fmtVol(bar[5]);
+    if (_pivPoll) { clearTimeout(_pivPoll); _pivPoll = null; }
+    var date = bar[0], i = S.bars.indexOf(bar), prev = S.bars[i - 1], chg = prev ? (bar[4] / prev[4] - 1) * 100 : 0;
+    show(date);
+    head(esc(date), '');
+    var facts = '<div class="mc-day">' + esc(S.sym) + ' ' + fmtPx(bar[4]) + (prev ? ' <span class="' + (chg >= 0 ? 'zpos' : 'zneg') + '">' + pct(chg) + '</span>' : '')
+      + '<span class="note">' + [say('开 ', 'O ') + fmtPx(bar[1]), say('高 ', 'H ') + fmtPx(bar[2]), say('低 ', 'L ') + fmtPx(bar[3]), say('量 ', 'Vol ') + fmtVol(bar[5])].join('  ') + '</span></div>';
     var body = document.getElementById('mcPopBody');
-    body.innerHTML = '<div style="color:#8b949e;padding:26px;text-align:center">读取当天 AI 新闻总结…</div>';
-    ov.style.display = 'flex';
-    var mdFn = (typeof window._dgAiMd === 'function') ? window._dgAiMd : fallbackMd;
-    fetch('/api/digest/ai_summary/status?date=' + encodeURIComponent(date) + '&scope=&_t=' + Date.now())
-      .then(function (r) { return r.json(); })
+    body.innerHTML = facts + note(say('正在找这一天的新闻总结', 'Looking for this day’s news summary'));
+    window._dgGet('/api/digest/ai_summary/status?date=' + encodeURIComponent(date) + '&scope=&_t=' + Date.now())
       .then(function (d) {
+        if (S.sel !== date) return;                     // 已经点了别的一天
         if (d && d.status === 'done' && d.summary) {
-          var when = d.ts ? (' · ' + esc(d.ts.replace('T', ' '))) : '';
-          document.getElementById('mcPopSub').textContent += '  ·  ' + (d.n || 0) + ' 条新闻' + when;
-          body.innerHTML = mdFn(d.summary);
+          head(esc(date), say((d.n || 0) + ' 条新闻', (d.n || 0) + ' stories') + (d.at ? '  ' + etStamp(d.at) : ''));
+          body.innerHTML = facts + md(d.summary);
         } else if (d && d.status === 'running') {
-          body.innerHTML = '<div style="color:#e3b341;padding:26px;text-align:center">这天的总结正在后台生成，稍后再点。</div>';
+          body.innerHTML = facts + note(say('这天的总结正在生成', 'This day’s summary is being written'), say('过一会儿再点一次。', 'Click the day again in a moment.'));
         } else {
-          body.innerHTML = '<div style="color:#8b949e;padding:26px;text-align:center">这天没有缓存的新闻总结。<br><span style="font-size:11px">(周末/休市或当天清单内无新闻)</span></div>';
+          body.innerHTML = facts + note(say('这一天没有新闻总结', 'No news summary for this day'), say('在「日历」里打开这一天，再点 AI 总结，就会存下来。', 'Open the day in Calendar and press AI summary; it is kept from then on.'));
         }
       })
-      .catch(function (e) {
-        body.innerHTML = '<div style="color:#f85149;padding:26px;text-align:center">读取失败：' + esc('' + e) + '</div>';
-      });
-  }
-  function fallbackMd(md) {
-    return '<div style="white-space:pre-wrap;color:#c9d1d9;line-height:1.6">' + esc(md) + '</div>';
+      .catch(function (e) { if (S.sel === date) body.innerHTML = facts + note(say('没有加载出来', 'Could not load'), e.message); });
   }
 
-  // 📍 关节点转折归因弹窗:POST 起后台归因任务 → 轮询进度 → 渲染「是什么消息导致这个转折」
+  // 转折点归因:POST 起后台任务 → 轮询进度 → 显示「是什么消息导致这个转折」
   var _pivPoll = null;
   function openPivotPopup(p) {
     if (_pivPoll) { clearTimeout(_pivPoll); _pivPoll = null; }
-    var ov = ensurePopup();
     var high = p.kind === 'high';
-    var kindTxt = high ? '见顶 · 涨转跌' : '见底 · 跌转涨';
-    var col = high ? '#f85149' : '#3fb950';
-    var mv = (p.move_pct != null) ? ((p.move_pct >= 0 ? '+' : '') + Math.round(p.move_pct) + '%') : '';
-    document.getElementById('mcPopTitle').innerHTML = '📍 <span style="color:#a371f7;font-weight:700">关节点</span> · ' + esc(S.sym) + ' · ' + esc(p.date)
-      + ' <span style="color:' + col + ';font-weight:600;font-size:13px">' + kindTxt + '</span>';
-    document.getElementById('mcPopSub').textContent = '大盘历史转折点 · 非今日新闻总结 · ' + (high ? '此前涨幅 ' : '此前跌幅 ') + mv + ' · 收 ' + fmtPx(p.price) + ' · 分析导致转折的新闻催化…';
+    show(p.date);
+    var facts = '<div class="mc-day">' + esc(S.sym) + ' ' + fmtPx(p.price)
+      + (p.move_pct == null ? '' : '<span class="note">' + (high ? say('之前涨了 ', 'after a rise of ') : say('之前跌了 ', 'after a fall of ')) + Math.abs(Math.round(p.move_pct)) + '%</span>') + '</div>';
+    head(esc(p.date) + ' <span class="' + (high ? 'zneg' : 'zpos') + '">' + (high ? say('见顶转跌', 'Top, then down') : say('见底转涨', 'Bottom, then up')) + '</span>', '');
     var body = document.getElementById('mcPopBody');
-    var mdFn = (typeof window._dgAiMd === 'function') ? window._dgAiMd : fallbackMd;
-    ov.style.display = 'flex';
-
-    function paint(pct, note) {
-      body.innerHTML = '<div style="padding:24px 8px">'
-        + '<div style="color:#8b949e;font-size:12px;margin-bottom:10px;text-align:center">' + esc(note || '') + '</div>'
-        + '<div style="height:6px;background:#21262d;border-radius:3px;overflow:hidden">'
-        + '<div style="height:100%;width:' + Math.round(pct * 100) + '%;background:linear-gradient(90deg,#6e40c9,#a371f7);transition:width .4s"></div></div>'
-        + '<div style="color:#6e7681;font-size:11px;margin-top:8px;text-align:center">Haiku 读取转折点前后几天的新闻摘要中，可关窗口后台继续</div></div>';
+    function paint(part, sec) {
+      body.innerHTML = facts + '<div class="zempty" style="min-height:140px"><b>' + say('正在找推动这次转折的新闻', 'Looking for the news behind this turn') + '</b>'
+        + '<div class="dg-bar" style="width:min(280px,80%)"><i style="width:' + Math.round(part * 100) + '%"></i></div><span>' + (sec ? Math.round(sec) + 's ' : '') + say('关掉也会在后台继续。', 'It keeps going if you close this.') + '</span></div>';
     }
-    paint(0.08, '正在分析这个转折点的新闻催化…');
-
-    var t0 = Date.now();
+    paint(0.08);
+    var t0 = Date.now(), fails = 0, idle = 0, failed = '';
     function poll() {
+      if (S.sel !== p.date) return;      // 已经关掉,或点了别的一天
       var q = '?symbol=' + encodeURIComponent(S.sym) + '&date=' + encodeURIComponent(p.date) + '&kind=' + encodeURIComponent(p.kind) + '&_t=' + Date.now();
-      fetch('/api/digest/pivot_summary/status' + q)
-        .then(function (r) { return r.json(); })
+      window._dgGet('/api/digest/pivot_summary/status' + q)
         .then(function (d) {
-          if (ov.style.display === 'none') return;      // 用户已关
+          if (S.sel !== p.date) return;
           if (d.status === 'done' && d.summary) {
-            var sub = document.getElementById('mcPopSub');
-            if (sub) sub.textContent = '大盘历史转折点 · 非今日新闻总结 · ' + (high ? '此前涨幅 ' : '此前跌幅 ') + mv + ' · 收 ' + fmtPx(p.price) + '  ·  据 ' + (d.n_days || 0) + ' 天摘要归因';
-            body.innerHTML = mdFn(d.summary);
+            document.getElementById('mcPopSub').textContent = say('根据前后 ' + (d.n_days || 0) + ' 天的新闻总结', 'From ' + (d.n_days || 0) + ' days of news summaries');
+            body.innerHTML = facts + md(d.summary);
           } else if (d.status === 'error') {
-            body.innerHTML = '<div style="color:#f85149;padding:24px;text-align:center">归因失败：' + esc(d.error || '') + '</div>';
+            body.innerHTML = facts + note(say('没有找出原因', 'Could not work out why'), window._dgReason(d.error));
+          } else if (d.status === 'idle' && ++idle > 4) {
+            // 服务器那边根本没有这个任务(没接上,或者中途重启了):别让进度条一直转
+            body.innerHTML = facts + note(say('没有开始总结', 'The summary did not start'), failed || say('再点一次这个转折点试试。', 'Click the turning point again.'));
           } else {
             var el = (Date.now() - t0) / 1000;
-            paint(1 - Math.exp(-el / 10), '正在分析这个转折点的新闻催化…（' + Math.round(el) + 's）');
+            paint(1 - Math.exp(-el / 10), el);
             _pivPoll = setTimeout(poll, 1500);
           }
         })
-        .catch(function () { _pivPoll = setTimeout(poll, 2000); });
+        .catch(function (e) {
+          if (S.sel !== p.date) return;
+          if (++fails > 5) body.innerHTML = facts + note(say('没有加载出来', 'Could not load'), e.message);
+          else _pivPoll = setTimeout(poll, 2000);
+        });
     }
-    fetch('/api/digest/pivot_summary', {
+    window._dgGet('/api/digest/pivot_summary', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ symbol: S.sym, date: p.date, kind: p.kind, move_pct: p.move_pct })
-    }).then(function (r) { return r.json(); }).then(function (d) {
-      if (d && d.status === 'done') poll();      // 已有缓存 → 立即取
-      else poll();
-    }).catch(function () { poll(); });
+    }).catch(function (e) { failed = e.message; }).then(poll);      // 已有缓存也走 poll,立即取到
   }
 
-  function onKey(e) { if (e.key === 'Escape') closePopup(); }
+  // 在 zeus.js 的 Esc 之前跑(window 捕获):开着某一天就先关它,不退回上一页
+  function onKey(e) {
+    if (e.key !== 'Escape' || !S.sel || !S.canvas || !S.canvas.offsetParent || (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) return;
+    var at = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+    if (at && !at.closest('#tab-digest, #mcPopOverlay')) return;      // 上面还盖着别的窗口
+    closePopup(); e.preventDefault();
+  }
 
   // ── public ────────────────────────────────────────────────────────────────
   function bind() {
@@ -620,7 +694,8 @@
     S.canvas.addEventListener('touchstart', onTouchStart, { passive: true });
     S.canvas.addEventListener('touchmove', onTouchMove, { passive: false });
     S.canvas.addEventListener('touchend', onTouchEnd);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    sideWas = sideOn(); window.addEventListener('resize', sideSync);
     S.ro = new ResizeObserver(function () { resize(); render(); });
     S.ro.observe(S.wrap);
   }
@@ -634,15 +709,16 @@
     S.canvas.style.cursor = 'crosshair';
     bind();
     resize();
-    load(S.sym, function (obj) { useData(obj); });
+    load(S.sym);
     syncSymBtns();
   }
 
   function setSymbol(sym) {
     sym = (sym || 'SPY').toUpperCase();
-    if (sym === S.sym && S.bars.length) return;
+    if (sym === S.sym && (S.bars.length || S.loading)) return;
     S.sym = sym; syncSymBtns();
-    load(sym, function (obj) { useData(obj); });
+    if (S.sel) closePopup();
+    load(sym);
   }
   function syncSymBtns() {
     document.querySelectorAll('#mcSymBar .mc-sym').forEach(function (b) {
@@ -651,15 +727,16 @@
   }
   function toggleSMA() { S.showSMA = !S.showSMA; syncToggleBtns(); render(); }
   function toggleVol() { S.showVol = !S.showVol; resize(); syncToggleBtns(); render(); }
-  function togglePivots() { S.showPivots = !S.showPivots; syncToggleBtns(); render(); }
+  function togglePivots() { S.showPivots = !S.showPivots; sideSig = ''; syncToggleBtns(); render(); }
   function resetZoom() { var n = S.bars.length; S.view.count = clamp(120, MIN_BARS, n); S.view.start = Math.max(0, n - S.view.count); render(); }
   function fitAll() { S.view.count = S.bars.length; S.view.start = 0; render(); }
   function syncToggleBtns() {
-    var a = document.getElementById('mcSMABtn'); if (a) a.classList.toggle('active', S.showSMA);
-    var b = document.getElementById('mcVolBtn'); if (b) b.classList.toggle('active', S.showVol);
-    var c = document.getElementById('mcPivBtn'); if (c) c.classList.toggle('active', S.showPivots);
+    [['mcSMABtn', S.showSMA], ['mcVolBtn', S.showVol], ['mcPivBtn', S.showPivots]].forEach(function (p) {
+      var b = document.getElementById(p[0]);
+      if (b) { b.classList.toggle('on', p[1]); b.setAttribute('aria-pressed', p[1] ? 'true' : 'false'); }
+    });
   }
-  function refresh() { load(S.sym, function (obj) { useData(obj); }, true); }
+  function refresh() { load(S.sym, true); }
   function relayout() { if (!S.ctx) return; resize(); render(); }   // 面板刚 display 后重新量尺寸
 
   window.MarketChart = {

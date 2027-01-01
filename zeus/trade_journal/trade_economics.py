@@ -7,15 +7,25 @@ what-if engine so the math lives in exactly one place.
 """
 from __future__ import annotations
 import datetime
+import math
 from typing import Optional
+
+
+def _lots(legs: list[dict]) -> list[float]:
+    """Contracts of each leg in one spread: 1 and 1 for a vertical of any size, 1-2-1 for a butterfly. A contract
+    that a split or a spin-off made different counts by its shares: 1.5 for one on 150."""
+    q = [abs(float(l.get("quantity") or 1)) for l in legs]
+    whole = [round(x) for x in q]
+    one = math.gcd(*whole) if whole and all(w and abs(x - w) < 1e-6 for x, w in zip(q, whole)) else min(q, default=1)
+    return [x / one * (float(l.get("multiplier") or 100) / 100) for x, l in zip(q, legs)]
 
 
 def _signed_premium_per_share(legs: list[dict]) -> float:
     """Net premium per 1-lot spread, per share. Convention: cash OUT (debit)
     is POSITIVE cost. = Σ (buy price) − Σ (sell price)."""
     total = 0.0
-    for l in legs:
-        price = float(l.get("price") or 0)
+    for l, n in zip(legs, _lots(legs)):
+        price = float(l.get("price") or 0) * n
         action = l.get("action") or ""
         if action.startswith("Buy"):
             total += price
@@ -32,7 +42,7 @@ def _payoff_at(legs: list[dict], spot: float) -> float:
     """Intrinsic value of the whole position at expiry for underlying=spot,
     per 1-lot, per share. Long(+)/short(−) by action."""
     val = 0.0
-    for l in legs:
+    for l, n in zip(legs, _lots(legs)):
         k = float(l.get("strike") or 0)
         typ = (l.get("type") or "").upper()
         sign = 1 if (l.get("action") or "").startswith("Buy") else -1
@@ -42,14 +52,15 @@ def _payoff_at(legs: list[dict], spot: float) -> float:
             intrinsic = max(0.0, k - spot)
         else:
             intrinsic = 0.0
-        val += sign * intrinsic
+        val += sign * intrinsic * n
     return val
 
 
 def spread_economics(legs: list[dict]) -> dict:
     """Return {net_premium, is_credit, max_profit, max_loss, spread_width, note}.
     All dollar fields per 1-lot spread in DOLLARS (×100). max_profit/max_loss
-    are POSITIVE magnitudes. Calendars → max_* = None, note='calendar_na'."""
+    are POSITIVE magnitudes. Calendars → max_* = None, note='calendar_na'. A side
+    without a limit (a bought call's profit, a naked call's loss) is None too."""
     legs = [l for l in (legs or []) if l.get("strike") is not None]
     if not legs:
         return {"net_premium": None, "is_credit": None, "max_profit": None,
@@ -67,10 +78,12 @@ def spread_economics(legs: list[dict]) -> dict:
                 "max_profit": None, "max_loss": None,
                 "spread_width": width, "note": "calendar_na"}
 
-    test_pts = [0.0] + strikes + [max(strikes) * 2 + 1]
-    pls = [(_payoff_at(legs, s) - prem_share) * 100 for s in test_pts]
-    max_profit = round(max(pls), 2)
-    max_loss = round(abs(min(pls)), 2)
+    pls = [(_payoff_at(legs, s) - prem_share) * 100 for s in [0.0] + strikes]
+    # Above the last strike the payoff is a straight line: where it rises the profit has no limit,
+    # where it falls the loss has none.
+    slope = _payoff_at(legs, max(strikes) + 1) - _payoff_at(legs, max(strikes))
+    max_profit = None if slope > 1e-9 else round(max(pls), 2)
+    max_loss = None if slope < -1e-9 else round(max(0.0, -min(pls)), 2)
     return {"net_premium": net_premium, "is_credit": is_credit,
             "max_profit": max_profit, "max_loss": max_loss,
             "spread_width": width, "note": "ok"}

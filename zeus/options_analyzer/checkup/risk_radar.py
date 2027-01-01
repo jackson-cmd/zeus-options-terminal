@@ -256,9 +256,11 @@ def annotate_landmines(events, held_tickers=None) -> list:
     """给 /api/major-events 的日历逐条贴 lift 徽章 + 板块级财报提示。
 
     events: [{date, type, name, ticker, tier, days?}, ...](type 约定 'macro'|'earnings')
-    held_tickers: 当前持仓标的(集合);命中则提级为"你的持仓"。
+    held_tickers: 当前持仓标的(期权和股票都算);命中则提级为"你的持仓"。
     """
-    held = {t.upper() for t in (held_tickers or [])}
+    def _key(t):                # BRK.B / BRK/B / BRK-B 是同一只
+        return (t or "").upper().replace("/", "-").replace(".", "-")
+    held = {_key(t) for t in (held_tickers or [])}
     out = []
     for ev in (events or []):
         e = dict(ev)
@@ -276,17 +278,22 @@ def annotate_landmines(events, held_tickers=None) -> list:
             elif tkr in AI_INFRA_BELLWETHER:
                 lift, sev = 1.8, "warn"
                 note = "AI基建/网络龙头财报:可拖累整个 AI/科技 trade(如 CSCO 2026-02-12 砸 QQQ)"
-            elif tkr in held:
+            elif _key(tkr) in held:
                 lift, sev = 1.2, "info"
                 note = "个股财报:只影响这一仓(对大盘/板块无溢出)"
             else:
                 continue   # 非龙头、非持仓的个股财报(KO 这种)忽略——实证:对指数/板块无用
-            if tkr in held:
+            if _key(tkr) in held:
                 sev = "red"; note = "⚠️ 你的持仓 · " + note
         else:  # 宏观
-            if any(k in name for k in ("fomc", "fed", "rate decision", "interest rate")):
+            if "fomc day 1" in name:
+                # 第一天没有决议。以前它和决议日一样算一次 1.78×, 一次会议在密度分里算了两次
+                lift, sev, note = None, "info", "会议第一天，不公布决议"
+            elif "pce" in name:
+                lift, sev, note = 1.50, "warn", "PCE 公布日，和 CPI 同算通胀数据：饱和时 SPY 跌≥1% 概率 ~1.5×"
+            elif any(k in name for k in ("fomc", "fed", "rate decision", "interest rate")):
                 lift, sev, note = 1.78, "warn", "FOMC 当天 SPY 跌≥1% 概率 ~1.3-1.8×;别前一天开新单/满仓撞"
-            elif any(k in name for k in ("cpi", "inflation", "pce", "ppi")):
+            elif any(k in name for k in ("cpi", "inflation", "ppi")):
                 lift, sev, note = 1.50, "warn", "CPI 印刷日:饱和时 SPY 跌≥1% 概率 ~1.5×"
             elif any(k in name for k in ("payroll", "jobs", "employment", "nonfarm", "nfp")):
                 lift, sev, note = 1.43, "warn", "非农日:SPY 跌≥1% 概率 ~1.3-1.4×(最显著的计划内日)"

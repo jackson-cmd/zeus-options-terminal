@@ -266,9 +266,10 @@ JOB: dict = {"running": False, "phase": None, "pct": 0, "msg": "", "error": None
 _job_lock = threading.Lock()
 
 
-def command(n_dte: int | None = None, src: str | None = None) -> list[str]:
+def command(n_dte: int | None = None, src: str | None = None, day: dt.date | None = None) -> list[str]:
+    """With a day, the crawler replaces what it has of that day; without one it skips a day it already has."""
     return [sys.executable, "crawl_server.py", "--once", "--symbols-file", str(SYMBOLS_FILE),
-            "--max-dte", str(n_dte or max_dte()), "--source", src or source()]
+            "--max-dte", str(n_dte or max_dte()), "--source", src or source()] + (["--date", day.isoformat()] if day else [])
 
 
 def running() -> bool:
@@ -278,8 +279,9 @@ def running() -> bool:
     return bool(prog.get("running") and _fresh(prog))
 
 
-def start(by: str = "manual") -> dict:
-    """Save today's chain in the background. Returns at once; JOB carries the progress."""
+def start(by: str = "manual", again: bool = False) -> dict:
+    """Save today's chain in the background. Returns at once; JOB carries the progress.
+    again: replace today's chain when there is one, for example one saved while the market was open."""
     with _job_lock:
         if JOB.get("running"):
             return {"ok": True, "attached": True}
@@ -294,7 +296,9 @@ def start(by: str = "manual") -> dict:
         SYMBOLS_FILE.write_text("\n".join(syms) + "\n", encoding="utf-8")
         JOB.update(running=True, phase="crawl", pct=0, msg="启动爬取…", error=None, done=0, total=len(syms),
                    current=None, by=by, started_at=time.time(), finished_at=None)
-    threading.Thread(target=_run, args=(command(),), daemon=True, name="chain_archive").start()
+    today = _now_et().date()
+    day = today if again and last_saved() == today.isoformat() and is_trading_day(today) else None
+    threading.Thread(target=_run, args=(command(day=day),), daemon=True, name="chain_archive").start()
     return {"ok": True, "tickers": len(syms)}
 
 

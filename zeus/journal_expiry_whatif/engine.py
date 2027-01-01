@@ -125,10 +125,23 @@ def compute_hold_pnl(trade: dict, ohlc: pd.DataFrame) -> dict:
     }
 
 
+def _rows(path: Path) -> list[dict]:
+    """The records of the file; a line that cannot be read stays in it and is stepped over."""
+    rows = []
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").split("\n"):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
 def whatif_all(closes_path: Path = DEFAULT_CLOSES,
                 ohlc_path: Path = DEFAULT_OHLC) -> pd.DataFrame:
     """全部平仓单跑一遍 what-if。返回 DataFrame 含所有原始字段 + what-if 列。"""
-    trades = [json.loads(l) for l in open(closes_path)]
+    trades = _rows(closes_path)
     ohlc = pd.read_parquet(ohlc_path)
     ohlc.index = pd.to_datetime(ohlc.index)
 

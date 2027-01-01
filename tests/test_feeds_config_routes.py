@@ -64,6 +64,73 @@ def test_finviz_time_parsing():
     assert zn._finviz_time("Nov-09", now).day == 9
 
 
+FINVIZ_NEWS = ('<tr class="news_table-row"><td class="news_date-cell">{when}</td><td><a href="{url}" class="nn-tab-link">{title}</a></td></tr>')
+
+
+def test_finviz_day_without_a_time(monkeypatch):
+    """Older rows carry a day only. They were listed at 12:00, a time nobody gave."""
+    page = FINVIZ_NEWS.format(when="Dec-30", url="https://x.com/1", title="Old") + FINVIZ_NEWS.format(when="10:13AM", url="https://x.com/2", title="New")
+    monkeypatch.setattr(zn, "_get", lambda url, timeout=20: page)
+    old, new = zn.fetch_finviz()
+    assert old["dayOnly"] is True and "dayOnly" not in new
+
+
+def test_a_publisher_that_does_not_answer_is_an_error(monkeypatch):
+    """Every section failed and the status still said "ok 0"."""
+    def broken(url, timeout=20):
+        raise OSError("HTTP 403")
+    for name in ("_health", "_last_status"):
+        monkeypatch.setattr(zn, name, {})
+    monkeypatch.setattr(zn, "_get", broken)
+    monkeypatch.setattr(zn, "enabled_sources", lambda: ["wsj"])
+    state, report = zn.refresh({"articles": []})
+    assert "403" in report["wsj"] and state["articles"] == []
+    st = zn.status()
+    assert st["health"]["wsj"] == {"ok": 0, "error": "HTTP 403"} and "error" in st["last"]["wsj"]
+    # one broken section is not a broken publisher
+    one = [True]
+    monkeypatch.setattr(zn, "_get", lambda url, timeout=20: broken(url) if one and one.pop() else "<rss><channel/></rss>")
+    zn.refresh({"articles": []})
+    assert zn.status()["health"]["wsj"]["error"] == ""
+
+
+def test_missing_translations_are_asked_for_again(monkeypatch):
+    """A headline was translated once, when it arrived. If the translator was down it stayed English for good."""
+    now = int(datetime.now().timestamp() * 1000)
+    asked, answer, clock = [], [""], [now / 1000]
+    monkeypatch.setattr(zn.time, "time", lambda: clock[0])
+    monkeypatch.setattr(zn, "enabled_sources", lambda: ["wsj"])
+    monkeypatch.setitem(zn.FETCHERS, "wsj", lambda: [{"url": "u1", "title": "Oil jumps", "teaser": "", "source": "WSJ", "section": "", "ts": now, "date": ""}])
+    monkeypatch.setattr(zn, "_translate", lambda texts: asked.append(list(texts)) or [answer[0]] * len(texts))
+    st, _ = zn.refresh({"articles": []})
+    assert asked == [["Oil jumps"]] and st["articles"][0]["titleZh"] == ""
+    st, _ = zn.refresh(st)                            # asked again, and then it waits
+    st, _ = zn.refresh(st)
+    assert len(asked) == 2
+    clock[0] += 301
+    answer[0] = "油价跳涨"
+    st, _ = zn.refresh(st)
+    assert st["articles"][0]["titleZh"] == "油价跳涨" and "zhTries" not in st["articles"][0]
+    st, _ = zn.refresh(st)
+    assert len(asked) == 3
+    answer[0] = ""
+    for _ in range(40):
+        clock[0] += 86400 / 4
+        st["articles"][0]["titleZh"] = ""
+        st, _ = zn.refresh(st)
+    assert len(asked) == 3 + zn.TRANSLATE_TRIES       # not for ever
+
+
+def test_a_rewritten_headline_replaces_the_stored_one(monkeypatch):
+    now = int(datetime.now().timestamp() * 1000)
+    base = {"url": "u1", "teaser": "", "source": "WSJ", "section": "", "ts": now, "date": ""}
+    monkeypatch.setattr(zn, "enabled_sources", lambda: ["wsj"])
+    monkeypatch.setitem(zn.FETCHERS, "wsj", lambda: [{**base, "title": "Fed holds rates"}, {**base, "title": "Other section"}])
+    monkeypatch.setattr(zn, "_translate", lambda texts: ["译：" + t for t in texts])
+    st, report = zn.refresh({"articles": [{**base, "title": "Fed to decide", "titleZh": "旧"}]})
+    assert [(a["title"], a["titleZh"]) for a in st["articles"]] == [("Fed holds rates", "译：Fed holds rates")] and report["new"] == 0
+
+
 def test_rss_parse(monkeypatch):
     xml = ("<?xml version='1.0'?><rss><channel>"
            "<item><title>Stocks &amp; bonds rally</title><link>https://www.wsj.com/a?mod=rss</link>"
@@ -222,3 +289,35 @@ def test_links_left_at_the_old_place_are_removed(tmp_path, monkeypatch):
     assert not os.path.lexists(top / "data") and not os.path.lexists(top / "trade_journal" / "data")
     assert (top / "options_analyzer" / "data").is_dir() and (top / "stock_picker" / "data").is_symlink()
     assert (code / "data").is_symlink() and (code / "data" / "keep.txt").read_text(encoding="utf-8") == "my data"
+
+
+# --------------------------------------------------------------------------- settings that cannot work
+def test_a_port_or_address_that_cannot_work_is_refused(monkeypatch):
+    for values in ({"port": "abc"}, {"port": "99999"}, {"port": "0"}, {"port": "80.5"}, {"email_smtp_port": "x"}):
+        with pytest.raises(zc.BadSetting) as e:
+            zc.update({**values, "language": "en"})
+        assert "1 到 65535" in e.value.zh
+    monkeypatch.setattr(zc.socket, "getaddrinfo", lambda *a: (_ for _ in ()).throw(OSError("unknown name")))
+    with pytest.raises(zc.BadSetting):
+        zc.update({"host": "abc"})
+    assert (zc.get("port"), zc.get("language")) == ("8765", "auto")      # nothing of a refused page is stored
+    for host in ("0.0.0.0", "127.0.0.1", "::1"):
+        assert zc._host(host) == host
+
+
+def test_an_old_bad_port_does_not_keep_zeus_from_starting(monkeypatch):
+    """Saved by an older version, or typed into config.json: the settings page must still open."""
+    monkeypatch.setattr(zc.socket, "getaddrinfo", lambda *a: (_ for _ in ()).throw(OSError("unknown name")))
+    p = zc.config_path()
+    old = p.read_text() if p.exists() else None
+    try:
+        p.write_text(json.dumps({"port": "abc", "host": "nowhere"}))
+        zc._cache = None
+        assert (zc.listen_port(), zc.listen_host()) == (8765, "127.0.0.1")
+        zc.update({"port": "abc", "language": "en"})                     # unchanged: the rest can be saved
+        assert zc.get("language") == "en"
+        zc.update({"port": "8770", "host": "127.0.0.1"})
+        assert (zc.listen_port(), zc.listen_host()) == (8770, "127.0.0.1")
+    finally:
+        p.write_text(old) if old is not None else p.unlink()
+        zc._cache = None

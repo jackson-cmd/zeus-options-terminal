@@ -3,11 +3,16 @@ Paper Trade API — storage CRUD, option chain fetching, batch quotes.
 """
 
 import json
+import math
 import os
+import threading
 import time
 import uuid
 import datetime as _dt
+from contextlib import contextmanager
 from pathlib import Path
+
+import paper_trade_book as book
 
 DATA_DIR = Path(__file__).parent / "data"
 STORE_PATH = DATA_DIR / "paper_trades.json"
@@ -17,129 +22,289 @@ STORE_PATH = DATA_DIR / "paper_trades.json"
 _chain_cache: dict = {}   # (ticker, exp) -> (timestamp, data)
 _CHAIN_TTL = 60
 
+DAMAGED = "The record of this trade is damaged, so it cannot be changed. You can delete it."
+START_CASH = 100_000     # of the practice account until the user sets another amount
+
 
 # ── Storage Layer ─────────────────────────────────────────────────
+#
+# The trades live in one JSON file. Three things keep them from getting lost:
+#   - every change is load + change + save under one lock, so two requests at the
+#     same time cannot overwrite each other;
+#   - each save goes to a temporary file first and is then copied to a second file
+#     (paper_trades.last-good.json);
+#   - a file that cannot be read is renamed and kept, never overwritten. The list
+#     comes back from the second file, and "notice" tells the page to say so.
+# A number that is not one (NaN, infinity) is never saved: no browser can read a list with it. A file that
+# already holds some still opens: the number becomes empty, and its trade is listed apart as damaged.
+
+_LOCK = threading.RLock()
+
+
+class StoreError(Exception):
+    """The trades could not be read or saved right now. The files on disk are untouched."""
+
+
+def _last_good() -> Path:
+    return STORE_PATH.with_name(STORE_PATH.stem + ".last-good.json")
+
+
+def _read(path: Path):
+    """The store in `path`, or None when there is no such file. ValueError: not a store."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        # No permission or a disk problem says nothing about the content: do not touch the file.
+        raise StoreError(f"Cannot read {path.name}: {e.strerror or e}")
+    store = json.loads(raw)
+    if not isinstance(store, dict) or not isinstance(store.get("trades"), list):
+        raise ValueError("not a paper trade store")
+    if not isinstance(store.get("groups"), list):
+        store["groups"] = ["Default"]
+    for t in store["trades"]:
+        lost = []
+        _drop_odd(t, lost)
+        if lost and isinstance(t, dict):
+            t["damaged"] = (t.get("damaged") or []) + lost
+    _drop_odd(store, [])
+    account = store.get("account")
+    if account is not None and not (isinstance(account, dict) and isinstance(account.get("cash"), (int, float))):
+        store.pop("account")
+    return store
+
+
+def _drop_odd(x, lost: list, field: str = "", leg=None):
+    """Empty every number in `x` that is not finite, and note in `lost` where it was."""
+    for k, v in list(x.items() if isinstance(x, dict) else enumerate(x) if isinstance(x, list) else ()):
+        name = k if isinstance(k, str) else field
+        if isinstance(v, float) and not math.isfinite(v):
+            x[k] = None
+            lost.append({"leg": leg, "field": name})
+        else:
+            _drop_odd(v, lost, name, k + 1 if field == "legs" and isinstance(k, int) else leg)
+
+
+def _dump(store: dict) -> str:
+    try:
+        return json.dumps(store, indent=2, default=str, allow_nan=False)
+    except ValueError:
+        raise book.BookError("One of the numbers is not a finite number. Nothing was saved.")
+
+
+def _write(path: Path, data: str):
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())   # otherwise a power cut can leave an empty file under the final name
+        os.replace(tmp, path)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        raise StoreError(f"Cannot save {path.name}: {e.strerror or e}")
+
+
+def _recover() -> dict:
+    """The main file is missing or damaged: keep what is there, go on with the last good copy."""
+    kept = None
+    if STORE_PATH.exists():
+        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        kept = STORE_PATH.with_name(f"{STORE_PATH.stem}.unreadable-{stamp}.json")
+        try:
+            os.replace(STORE_PATH, kept)
+        except OSError as e:
+            raise StoreError(f"Cannot set the damaged {STORE_PATH.name} aside: {e.strerror or e}")
+    try:
+        store = _read(_last_good())
+    except ValueError:
+        store = None
+    restored = len(store["trades"]) if store else None
+    for t in store["trades"] if store else []:
+        if isinstance(t, dict):
+            book.set_utc(t)
+    store = store or {"groups": ["Default"], "trades": []}
+    store["notice"] = {"kept": kept.name if kept else None, "restored": restored,
+                       "at": book.now()}
+    _write(STORE_PATH, _dump(store))
+    return store
+
 
 def _load_store() -> dict:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if STORE_PATH.exists():
+    with _LOCK:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            return json.loads(STORE_PATH.read_text())
-        except (json.JSONDecodeError, IOError):
-            pass
-    return {"groups": ["Default"], "trades": []}
+            store = _read(STORE_PATH)
+        except ValueError:
+            return _recover()
+        if store is None:
+            return _recover() if _last_good().exists() else {"groups": ["Default"], "trades": []}
+        if not _last_good().exists():      # a store from before the second copy existed
+            _write(_last_good(), _dump(store))
+        if any([book.set_utc(t) for t in store["trades"] if isinstance(t, dict)]):
+            # Saved at once, as this computer may be in another time zone next week. The second copy stays as it was.
+            try:
+                _write(STORE_PATH, _dump(store))
+            except (StoreError, book.BookError) as e:
+                print(f"  [paper-trade] the times keep their old form on disk: {e}")
+        return store
 
 
 def _save_store(store: dict):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STORE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(store, indent=2, default=str))
-    os.replace(str(tmp), str(STORE_PATH))
+    with _LOCK:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        data = _dump(store)
+        _write(STORE_PATH, data)
+        _write(_last_good(), data)
+
+
+@contextmanager
+def _edit():
+    """Load the store, let the caller change it, save it; one caller at a time.
+    Leaving with an exception saves nothing."""
+    with _LOCK:
+        store = _load_store()
+        yield store
+        _save_store(store)
+
+
+def dismiss_notice():
+    with _edit() as store:
+        store.pop("notice", None)
 
 
 def list_trades(group: str = None, status: str = None) -> dict:
     store = _load_store()
-    trades = store["trades"]
+    bad = {i: p for i, p in ((i, book.problems(t)) for i, t in enumerate(store["trades"])) if p}   # must not hide the rest
+    trades = [t for i, t in enumerate(store["trades"]) if i not in bad]
     if group:
         trades = [t for t in trades if t.get("group") == group]
     if status and status != "all":
         trades = [t for t in trades if t.get("status") == status]
-    trades.sort(key=lambda t: t.get("created_at", ""), reverse=True)
-    return {"groups": store["groups"], "trades": trades}
+    trades.sort(key=lambda t: t.get("created_at") or "", reverse=True)
+    out = {"groups": store["groups"], "trades": trades, "account": store.get("account") or {"cash": START_CASH, "default": True}}
+    if store.get("notice"):
+        out["notice"] = store["notice"]
+    if bad:
+        odd = [(t if isinstance(t, dict) else {}, bad[i]) for i, t in enumerate(store["trades"]) if i in bad and t is not None]
+        out["damaged"] = [{"id": t.get("id"), "underlying": str(t.get("underlying") or ""), "name": str(t.get("name") or ""),
+                           "created_at": t.get("created_at"), "problems": p} for t, p in odd]
+    return out
+
+
+def set_cash(cash: float) -> dict:
+    with _edit() as store:
+        store["account"] = {"cash": cash}
+        return store["account"]
 
 
 def open_trade(trade_data: dict) -> dict:
-    store = _load_store()
     trade = {
         "id": str(uuid.uuid4()),
         "group": trade_data.get("group", "Default"),
         "status": "active",
         "underlying": trade_data["underlying"],
-        "name": trade_data.get("name", "Custom"),
+        "name": trade_data.get("name") or "Custom",
         "current_price": trade_data.get("current_price", 0),
         "iv": trade_data.get("iv", 0.3),
         "risk_free_rate": trade_data.get("risk_free_rate", 0.045),
         "earnings_date": trade_data.get("earnings_date", ""),
         "earnings_time": trade_data.get("earnings_time", ""),
+        "div_date": trade_data.get("div_date", ""),
         "expiration": trade_data["expiration"],
-        "created_at": _dt.datetime.now().isoformat(),
+        "created_at": book.now(),
         "closed_at": None,
         "close_price": None,
         "legs": trade_data["legs"],
+        "commission": trade_data.get("commission") or {"contract": 0, "trade": 0},
+        "fees": trade_data.get("fees", 0),
         "notes": trade_data.get("notes", ""),
     }
-    # Ensure group exists
-    if trade["group"] not in store["groups"]:
-        store["groups"].append(trade["group"])
-    store["trades"].append(trade)
-    _save_store(store)
+    book.start(trade)       # the opening fills, and each leg's share of the commission
+    with _edit() as store:
+        # Ensure group exists
+        if trade["group"] not in store["groups"]:
+            store["groups"].append(trade["group"])
+        store["trades"].append(trade)
     return trade
 
 
+def _by_id(store: dict, trade_id: str):
+    return next((t for t in store["trades"] if isinstance(t, dict) and t.get("id") == trade_id), None)
+
+
+def change_trade(trade_id: str, change) -> dict:
+    """Let `change(trade)` edit one trade and save it. When it raises (book.BookError), nothing is saved."""
+    with _edit() as store:
+        t = _by_id(store, trade_id)
+        if t is None:
+            return {"error": f"Trade {trade_id} not found"}
+        if book.problems(t):
+            raise book.BookError(DAMAGED)
+        change(t)
+        return t
+
+
 def close_trade(trade_id: str, close_prices: dict) -> dict:
-    store = _load_store()
-    for t in store["trades"]:
-        if t["id"] == trade_id:
-            t["status"] = "closed"
-            t["closed_at"] = _dt.datetime.now().isoformat()
-            # Update leg current prices from close_prices
-            for leg in t["legs"]:
-                sym = leg.get("symbol", "")
-                if sym in close_prices:
-                    leg["current"] = close_prices[sym]
-                    leg["mid"] = close_prices[sym]
-            if "close_stock_price" in close_prices:
-                t["close_price"] = close_prices["close_stock_price"]
-            _save_store(store)
-            return t
-    return {"error": f"Trade {trade_id} not found"}
+    """Close everything that is open. Prices by symbol; "close_stock_price" is the underlying's."""
+    def close(t):
+        if t.get("status") == "closed":     # a second click must not change the closing price
+            return
+        before = close_prices.get("prev_close") or {}
+        book.adjust(t, [{"leg": i, "symbol": leg.get("symbol"), "qty": abs(leg["qty"]), "prev_close": before.get(leg.get("symbol")),
+                         "price": close_prices.get(leg.get("symbol"), leg.get("current") or 0)}
+                        for i, leg in enumerate(t["legs"])], [], book.now())
+        if "close_stock_price" in close_prices:
+            t["close_price"] = close_prices["close_stock_price"]
+    return change_trade(trade_id, close)
 
 
 def delete_trade(trade_id: str) -> bool:
-    store = _load_store()
-    before = len(store["trades"])
-    store["trades"] = [t for t in store["trades"] if t["id"] != trade_id]
-    if len(store["trades"]) < before:
-        _save_store(store)
-        return True
-    return False
+    with _edit() as store:
+        t = _by_id(store, trade_id)
+        if t is not None:
+            store["trades"].remove(t)
+        return t is not None
 
 
 def update_trade(trade_id: str, updates: dict) -> dict:
-    store = _load_store()
     allowed = {"group", "notes", "name"}
-    for t in store["trades"]:
-        if t["id"] == trade_id:
-            for k, v in updates.items():
-                if k in allowed:
-                    t[k] = v
-            if "group" in updates and updates["group"] not in store["groups"]:
-                store["groups"].append(updates["group"])
-            _save_store(store)
-            return t
-    return {"error": f"Trade {trade_id} not found"}
+    with _edit() as store:
+        t = _by_id(store, trade_id)
+        if t is None:
+            return {"error": f"Trade {trade_id} not found"}
+        for k, v in updates.items():
+            if k in allowed:
+                t[k] = v
+        if "group" in updates and updates["group"] not in store["groups"]:
+            store["groups"].append(updates["group"])
+        return t
 
 
 def manage_groups(action: str, name: str, new_name: str = None) -> list:
-    store = _load_store()
-    if action == "create":
-        if name not in store["groups"]:
-            store["groups"].append(name)
-    elif action == "rename" and new_name:
-        if name in store["groups"]:
-            idx = store["groups"].index(name)
-            store["groups"][idx] = new_name
-            for t in store["trades"]:
-                if t.get("group") == name:
-                    t["group"] = new_name
-    elif action == "delete":
-        if name in store["groups"] and name != "Default":
-            store["groups"].remove(name)
-            for t in store["trades"]:
-                if t.get("group") == name:
-                    t["group"] = "Default"
-    _save_store(store)
-    return store["groups"]
+    with _edit() as store:
+        if action == "create":
+            if name not in store["groups"]:
+                store["groups"].append(name)
+        elif action == "rename" and new_name:
+            if name == "Default":
+                raise book.BookError("The Default group keeps its name: trades without a group go there.")
+            if new_name != name and new_name in store["groups"]:
+                raise book.BookError(f"There is already a group called {new_name}.")
+            if name in store["groups"]:
+                idx = store["groups"].index(name)
+                store["groups"][idx] = new_name
+                for t in store["trades"]:
+                    if isinstance(t, dict) and t.get("group") == name:
+                        t["group"] = new_name
+        elif action == "delete":
+            if name in store["groups"] and name != "Default":
+                store["groups"].remove(name)
+                for t in store["trades"]:
+                    if isinstance(t, dict) and t.get("group") == name:
+                        t["group"] = "Default"
+        return store["groups"]
 
 
 # ── Option Chain Fetching ─────────────────────────────────────────
@@ -312,15 +477,12 @@ def fetch_chain_for_builder(client, ticker: str, expiration: str = None,
 
                 def _num(v, default=0):
                     try:
-                        return float(v)
+                        return float(v) if math.isfinite(float(v)) else default
                     except (TypeError, ValueError):
                         return default
 
                 def _int(v):
-                    try:
-                        return int(float(v))
-                    except (TypeError, ValueError):
-                        return 0
+                    return int(_num(v))
 
                 for r in rows:
                     for side, sym_key in [("call", "call_sym"), ("put", "put_sym")]:
@@ -349,7 +511,9 @@ def fetch_chain_for_builder(client, ticker: str, expiration: str = None,
         import traceback
         traceback.print_exc()
 
-    _chain_cache[cache_key] = (now, result)
+    # An answer without strikes means the source failed: keep nothing, so the next try asks again.
+    if result["strikes"] if expiration else result["expirations"]:
+        _chain_cache[cache_key] = (now, result)
     return result
 
 

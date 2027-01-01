@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio, datetime
 from fastapi import Request
 
+import zeus_ai
+
 from . import runner, store
 
 # 单例后台 job 状态(供前端轮询)
@@ -45,6 +47,9 @@ def register(app):
         # auto 模式: 当天已有缓存则不重复跑
         if mode == "auto" and store.load(date):
             return {"status": "done", "date": date}
+        # without an AI every batch fails one after another, and the empty answer would replace the day's picks
+        if not zeus_ai.available():
+            return {"status": "no_ai", "date": date}
         global _TASK
         _JOB.update(running=True, pct=0, n_total=0, n_done=0, error=None,
                     date=date, started=datetime.datetime.now().isoformat(timespec="seconds"),

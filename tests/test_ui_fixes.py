@@ -98,8 +98,9 @@ def test_tab_strip_still_brings_the_active_tab_into_view():
     assert "zs-more-l" in got["classes"]
 
 
-def test_phone_width_gives_the_tabs_a_line_of_their_own():
-    phone = SERVER.split("@media (max-width: 640px) {", 1)[1].split("\n}", 1)[0]
+def test_narrow_width_gives_the_tabs_a_line_of_their_own():
+    # up to 900 px, not only on a phone: at 756 px (half a laptop screen) one line left three tabs in view
+    phone = SERVER.split("@media (max-width: 900px) {", 1)[1].split("\n}", 1)[0]
     assert re.search(r"\.top-nav \{[^}]*flex-wrap: wrap[^}]*height: auto", phone)
     assert re.search(r"\.top-nav-tabs \{[^}]*flex: 0 0 100%", phone)
     assert re.search(r"\.top-nav-right \{[^}]*flex-wrap: wrap", phone), "the buttons wrap, they do not run off the edge"
@@ -172,16 +173,20 @@ def test_price_column_fits_the_current_price_marker():
     assert f"left: {width}px" in pct, "the % column sticks right after the price column"
 
 
-def test_sidebar_handle_follows_the_sidebar():
-    narrow = ANALYZER.split("@media (max-width: 900px) {", 1)[1].split("\n}", 1)[0]
-    side = int(re.search(r"\.sidebar \{ width: (\d+)px", narrow).group(1))
-    assert f".sidebar-toggle {{ left: {side}px; }}" in narrow
-    toggle = ANALYZER.split("function toggleSidebar() {", 1)[1].split("\n}", 1)[0]
-    assert "150px" not in toggle, "a fixed 150px put the handle over the table when the sidebar is 140px"
+def test_the_list_lies_over_the_page_only_below_the_side_panels_width():
+    # from 760 px on the list is a side panel (data-zside); its handle on the page's edge is for narrower ones
+    narrow = ANALYZER.split("/* narrow: the list lies over the page", 1)[1].split("\n}", 1)[0]
+    assert "@media (max-width: 759px) {" in narrow
+    side = int(re.search(r"\.sidebar \{[^}]*width: (\d+)px", narrow).group(1))
+    handle = re.search(r"\n\.sidebar-toggle \{([^}]*)\}", ANALYZER).group(1)
+    assert f"left: {side}px" in handle and "display: none" in handle
+    assert ".sidebar-toggle { display: flex; }" in narrow
+    assert ".sidebar.collapsed ~ .main .sidebar-toggle { left: 0; }" in narrow
 
 
 def test_unrealized_pl_label_names_no_broker():
-    assert "entry vs mid (TastyTrade)" not in ANALYZER and '<div class="summary-sub">entry vs mid</div>' in ANALYZER
+    figures = ANALYZER.split("function renderSummary(", 1)[1].split("\n}", 1)[0]
+    assert "zt('浮动盈亏', 'Open P/L')" in figures and "tastytrade" not in figures.lower()
 
 
 # ------------------------------------------------------------------ trade journal
@@ -209,7 +214,7 @@ def test_a_bought_option_is_named_long_in_the_journal(tmp_path):
 
 # ------------------------------------------------------------------ events: filings and filters
 def test_empty_filings_frame_is_dark_and_hints_are_not_cut_off():
-    assert "#secFrame:not([src]):not([srcdoc]) { background: #0d1117 !important; }" in SEC
+    assert "#secFrame:not([src]):not([srcdoc]), #secFrame.wait { background: var(--bg) !important; }" in SEC   # empty or still loading
     assert "#secTicker::placeholder { text-transform: none;" in SEC
     assert "#meTickers::placeholder{text-transform:none}" in EVENTS
     for box, zh in ((SEC, "输入 ticker，回车拉取（如 AAPL）"), (EVENTS, "过滤 ticker(逗号;留空=全部)")):
@@ -222,7 +227,6 @@ def test_reworded_english_labels():
     assert EN["现在盘后爬取"] == "Crawl after-hours data now"          # a button, not a status
     assert EN["本周规则违反"] == "Rule violations this week"
     assert EN["全时段砍单复盘"] == "Review all early exits"
-    prompt = "输入单个 ticker 做流动性扫描:"
-    assert f"prompt('{prompt}')" in ANALYZER and EN[prompt] == "Enter one ticker for the liquidity scan:"
-    empty = "还没生成过 — 点按钮让 AI 复盘"
+    assert "zt('先填一只股票的代码', 'Enter one ticker first')" in ANALYZER      # the liquidity window without a ticker
+    empty = "还没生成过，点按钮让 AI 复盘"
     assert empty in SERVER and EN[empty].startswith("Nothing generated yet.")

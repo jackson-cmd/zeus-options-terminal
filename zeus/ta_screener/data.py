@@ -278,6 +278,12 @@ def download_history(tickers, progress_cb=None, period: str = PERIOD, use_cache:
     return {t: out[t] for t in tickers if t in out}
 
 
+def _still_trading(index) -> bool:
+    """The last bar is today's in New York and the close is not in yet."""
+    now = pd.Timestamp.now(tz="America/New_York")
+    return bool(len(index)) and index[-1].date() == now.date() and now.hour < 16
+
+
 def to_arrays(df: pd.DataFrame) -> dict:
     iso = df.index.isocalendar()  # ISO 年×100+周 → SSP 周桶(与 Pine weekofyear 同粒度)
     return {
@@ -288,6 +294,7 @@ def to_arrays(df: pd.DataFrame) -> dict:
         "volume": (df["Volume"].fillna(0).to_numpy(dtype=float) if "Volume" in df.columns else None),
         "week_key": (iso["year"].to_numpy(dtype=int) * 100 + iso["week"].to_numpy(dtype=int)),
         "month_key": (df.index.year.to_numpy(dtype=int) * 100 + df.index.month.to_numpy(dtype=int)),
+        "last_open": _still_trading(df.index),
     }
 
 

@@ -75,6 +75,13 @@ def _read_txt(path: Path) -> list[tuple[str, str]]:
     return out
 
 
+def _saved_at(path: Path) -> str | None:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).strftime("%m-%d %H:%M")
+    except OSError:
+        return None
+
+
 def build(screeners_dir=None, out_path=None) -> dict:
     """遍历 screeners 目录, 合并成统一 JSON 并落盘, 返回产物 dict。
 
@@ -87,6 +94,7 @@ def build(screeners_dir=None, out_path=None) -> dict:
     # stem → [(SYMBOL, code), ...]; 优先 csv, 记录已处理 stem 避免 txt 重复
     per_screener: dict[str, list[tuple[str, str]]] = {}
     handled: set[str] = set()
+    saved: dict[str, str] = {}          # when each list was downloaded; the chart wall shows it beside the list
 
     # 1) csv 优先
     for csv_path in sorted(sdir.glob("*.csv")) if sdir.is_dir() else []:
@@ -94,6 +102,7 @@ def build(screeners_dir=None, out_path=None) -> dict:
         if R.is_excluded(stem):
             continue
         per_screener[stem] = _read_csv(csv_path)
+        saved[stem] = _saved_at(csv_path)
         handled.add(stem)
 
     # 2) 只有 txt 无 csv 的 screener 退 txt(去掉 _tickers 后缀当 stem)
@@ -102,6 +111,7 @@ def build(screeners_dir=None, out_path=None) -> dict:
         if stem in handled or R.is_excluded(stem):
             continue
         per_screener[stem] = _read_txt(txt_path)
+        saved[stem] = _saved_at(txt_path)
         handled.add(stem)
 
     # 3) 组装 screeners + by_ticker + ai_universe_add
@@ -117,7 +127,7 @@ def build(screeners_dir=None, out_path=None) -> dict:
             "name": meta["name"], "slug": slug, "category": meta["category"],
             "category_label": meta["category_label"], "bias": meta["bias"],
             "color": meta["color"], "desc": meta["desc"],
-            "count": len(tickers), "tickers": tickers,
+            "count": len(tickers), "tickers": tickers, "asof": saved.get(stem),
         })
         for sym, code in rows:
             slugs = by_ticker.setdefault(sym, [])

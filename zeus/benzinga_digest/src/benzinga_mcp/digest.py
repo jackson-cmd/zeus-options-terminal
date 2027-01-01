@@ -671,6 +671,17 @@ def _tr_looks_untranslated(en: str, zh: str) -> bool:
     return False
 
 
+def _news_ai():
+    """zeus_ai when Settings has an AI for news and headline translation may use it, else None."""
+    try:
+        import zeus_ai
+        import zeus_config as hc
+        mode = str(hc.get("news_translate") or "auto").lower()
+        return zeus_ai if mode in ("auto", "ai") and zeus_ai.news_ready() else None
+    except Exception:                  # this package also runs alone, outside ZEUS
+        return None
+
+
 def translate_lines(texts: list) -> list:
     """批量英→简中:**google(translate-pa)/bing/argos 三家轮换当首选**(每次调用换一家、分摊负载→
     任一端点都到不了限流;UA 也每请求轮换),**冷却中的远程家直接跳过**,**只把没翻成的**顺次交其它
@@ -681,17 +692,18 @@ def translate_lines(texts: list) -> list:
     → 视为失败让下一家翻;全家都退化 → 保底留原文)。"""
     if not texts:
         return []
+    ai = _news_ai()                   # 配了新闻专用 AI: 先问它, 没翻成的再交给下面三家
     primary = _TR_PRIMARIES[_tr_turn[0] % len(_TR_PRIMARIES)]
     _tr_turn[0] += 1
     base = [primary] + [p for p in _TR_ALL if p != primary]
-    order = [p for p in base if not _tr_cooled(p)]   # 冷却中的远程家直接跳过(argos 从不冷却→永远在列)
+    order = ([ai] if ai else []) + [p for p in base if not _tr_cooled(p)]   # 冷却中的远程家直接跳过(argos 从不冷却→永远在列)
     out = [None] * len(texts)
     pending = list(range(len(texts)))
     for prov in order:
         if not pending:
             break
         sub = [texts[i] for i in pending]
-        res = _tr_dispatch(prov, sub)
+        res = ai.translate(sub) if prov is ai else _tr_dispatch(prov, sub)
         nxt = []
         for k, idx in enumerate(pending):
             zh = res[k]
@@ -735,6 +747,10 @@ def translate_status() -> dict:
     if _tr_cooldown.get(nxt, 0) > now:                      # 但它若在冷却,真实代码会跳到下一个健康家
         nxt = next((p for p in _TR_ALL if _ok(p)), nxt)
     cur = _TR_LABEL.get(nxt, nxt)
+    ai = _news_ai()
+    if ai:
+        st = ai.news_status()
+        cur = cur if st["resting"] else st["model"]
     return {"providers": provs, "current": cur}
 
 

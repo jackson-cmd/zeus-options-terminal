@@ -18,8 +18,12 @@ Any module can do:
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
+import re
+import socket
 import stat
 import threading
 from pathlib import Path
@@ -27,7 +31,7 @@ from typing import Any
 
 APP_NAME = "ZEUS Terminal"
 APP_NAME_ZH = "宙斯期权终端"
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.12.0"
 APP_TAGLINE = "Self-hosted, all-in-one options trading terminal"
 APP_TAGLINE_ZH = "本地部署的全方位期权交易终端"
 REPO_ROOT = Path(__file__).resolve().parent
@@ -173,9 +177,9 @@ SCHEMA: dict[str, tuple] = {
     "free_news_sources": ("finviz,wsj,marketwatch", False, "news", "Free news sources", "免费新闻源",
                           "Comma list of: finviz, wsj, marketwatch.",
                           "逗号分隔：finviz、wsj、marketwatch。"),
-    "news_translate": ("google", False, "news", "Headline translation", "标题翻译",
-                       "google / bing / ai / off. Makes every headline bilingual (google rotates Google, Bing and local engines).",
-                       "google / bing / ai / off，把每条标题做成中英双语（google 会在 Google、Bing 和本地引擎之间轮换）。"),
+    "news_translate": ("auto", False, "news", "Headline translation", "标题翻译",
+                       "auto / google / bing / ai / off. Makes every headline bilingual. auto uses the news AI when one is set (AI tab), otherwise google, which rotates Google, Bing and local engines.",
+                       "auto / google / bing / ai / off，把每条标题做成中英双语。auto：在 AI 页配了新闻专用 AI 就用它，没配就用 google（在 Google、Bing 和本地引擎之间轮换）。"),
     "google_translate_key": ("", True, "news", "Google translate key (optional)", "Google 翻译 key（可选）",
                              "Without it headlines are translated with Bing (free) or your AI provider.",
                              "不填也能翻：会用 Bing（免费）或你配置的 AI。"),
@@ -204,6 +208,13 @@ SCHEMA: dict[str, tuple] = {
     "ai_schedules": ("on", False, "ai", "Scheduled AI jobs", "定时 AI 任务",
                      "on / off. Morning digest summary, market brief, AI picks, position review.",
                      "on / off：早盘新闻总结、市场判断、AI 选股、持仓点评。"),
+    "news_ai_base_url": ("", False, "ai", "News AI: base URL", "新闻 AI：Base URL",
+                         "Any OpenAI-compatible address, without /chat/completions. Empty = the AI above does everything.",
+                         "任何 OpenAI 兼容地址，不带 /chat/completions。留空就全部用上面的 AI。"),
+    "news_ai_key": ("", True, "ai", "News AI: API key", "新闻 AI：API key",
+                    "Kept in config.json on this computer, never shown again.", "只存在本机的 config.json，不再显示。"),
+    "news_ai_model": ("", False, "ai", "News AI: model", "新闻 AI：模型名",
+                      "The model name exactly as that service lists it.", "照该服务列出的名字填。"),
     # ---- AI agents (MCP) ----
     "mcp_server": ("on", False, "agents", "MCP server for AI agents", "给 AI 智能体的 MCP 接口",
                    "on / off. Lets agents on this computer (Claude, GPT through Codex, Gemini, your own) read ZEUS "
@@ -300,7 +311,113 @@ GROUPS = [
 _ENV = {k: "ZEUS_" + k.upper() for k in SCHEMA}
 
 
+class ConfigDamaged(RuntimeError):
+    """config.json is there but cannot be read: nothing may be written over it."""
+
+
+class BadSetting(ValueError):
+    """A value that cannot work. The page shows `zh` or the English text."""
+
+    def __init__(self, en: str, zh: str):
+        super().__init__(en)
+        self.zh = zh
+
+
+_BLANK = {"", "-", "--", "n/a", "na", "none", "null"}
+_NUMBER = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{2,3})*,\d{3})?(?:\.\d*)?(?:e[+-]?\d+)?", re.I)
+
+
+def number(v: Any) -> float | None:
+    """A number as people and brokers write it: 1,250.50, $130, (12.00), $(12.00). None when there is nothing;
+    ValueError for anything else, such as USD 130, 1.300,50 (a European comma), nan or inf."""
+    s = ("" if v is None else str(v)).strip().replace("\u2212", "-")
+    if s.lower() in _BLANK:
+        return None
+    s = s.replace("$", "", 1).strip()
+    neg = s.startswith("(") and s.endswith(")")
+    s = s[1:-1].strip() if neg else s
+    if not _NUMBER.fullmatch(s):
+        raise ValueError(f"not a number: {v!r}")
+    x = float(s.replace(",", ""))
+    if not math.isfinite(x):
+        raise ValueError(f"not a number: {v!r}")
+    return -x if neg else x
+
+
+def _port(v: Any) -> int | None:
+    s = str(v or "").strip()
+    return int(s) if s.isascii() and s.isdigit() and 0 < int(s) < 65536 else None
+
+
+def _host(v: Any) -> str | None:
+    s = str(v or "").strip()
+    try:
+        ipaddress.ip_address(s)
+        return s
+    except ValueError:
+        pass
+    try:
+        return s if s and socket.getaddrinfo(s, None) else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def listen_port() -> int:
+    """The port in the settings. One that cannot work would keep ZEUS, and so the settings page, from
+    starting, so it counts as not filled in."""
+    return _port(get("port")) or int(SCHEMA["port"][0])
+
+
+def listen_host() -> str:
+    return _host(get("host")) or SCHEMA["host"][0]
+
+
+def _checked(key: str, v: str) -> str:
+    """The value to store, or BadSetting."""
+    if key == "manual_starting_cash":
+        try:
+            x = number(v)
+        except ValueError:
+            x = -1.0
+        if x is not None and x < 0:
+            raise BadSetting(f"Starting cash: {v!r} is not an amount. Write it like 50000 or 50,000.",
+                             f"初始现金：看不懂“{v}”。请写成 50000 或 50,000。")
+        return v.replace("$", "").replace(",", "").strip()
+    if key in ("port", "email_smtp_port") and _port(v) is None:
+        raise BadSetting(f"Port: {v!r} is not a port. Use a whole number from 1 to 65535.",
+                         f"端口：“{v}”不能用。请填 1 到 65535 的整数。")
+    if key == "host" and _host(v) is None:
+        raise BadSetting(f"Listen address: {v!r} is not an address of this computer. Use 127.0.0.1.",
+                         f"监听地址：“{v}”不是可用的地址。一般填 127.0.0.1。")
+    return v
+
+
+def _read_config() -> dict:
+    p = config_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise ConfigDamaged(f"{p} cannot be read ({type(e).__name__}). Nothing was changed. "
+                            "Repair the file, or move it away to start again.") from e
+    if not isinstance(data, dict):
+        raise ConfigDamaged(f"{p} does not hold settings. Nothing was changed. "
+                            "Repair the file, or move it away to start again.")
+    return data
+
+
+def config_error() -> str | None:
+    """What is wrong with config.json, or None."""
+    try:
+        _read_config()
+    except ConfigDamaged as e:
+        return str(e)
+    return None
+
+
 def _load() -> dict:
+    """For reading. update() uses _read_config(), which refuses a damaged file."""
     global _cache, _cache_mtime
     p = config_path()
     try:
@@ -311,10 +428,8 @@ def _load() -> dict:
     if _cache is not None and mt == _cache_mtime:
         return _cache
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
+        data = _read_config()
+    except ConfigDamaged:
         data = {}
     _cache, _cache_mtime = data, mt
     return data
@@ -338,14 +453,14 @@ def get_bool(key: str) -> bool:
 
 
 def update(values: dict) -> dict:
-    """Merge `values` into the config file. Empty string clears a key.
-    Unknown keys are ignored. Returns the public view."""
+    """Merge `values` into the config file. Empty string clears a key. Unknown keys are ignored; a value
+    that cannot work raises BadSetting and nothing is stored. Returns the public view."""
     with _lock:
-        data = dict(_load())
-        for k, v in (values or {}).items():
-            if k not in SCHEMA:
-                continue
-            v = "" if v is None else str(v).strip()
+        data = _read_config()
+        values = {k: "" if v is None else str(v).strip() for k, v in (values or {}).items() if k in SCHEMA}
+        # a value that is already stored does not block saving the rest of the page
+        values = {k: v if v == "" or v == data.get(k) else _checked(k, v) for k, v in values.items()}
+        for k, v in values.items():
             if v == "":
                 data.pop(k, None)
             else:
@@ -375,7 +490,7 @@ def public_view() -> dict:
         else:
             item["value"] = v
         out[k] = item
-    return {"settings": out, "groups": GROUPS, "status": status()}
+    return {"settings": out, "groups": GROUPS, "status": status(), "error": config_error()}
 
 
 # ---------------------------------------------------------------------------
@@ -455,10 +570,11 @@ def email_configured() -> bool:
                 and get("email_app_password") and get("email_smtp_server"))
 
 
-def ai_schedules_enabled() -> bool:
+def ai_schedules_enabled(task: str = "") -> bool:
+    """May scheduled AI jobs run? task="news": the AI for news alone is enough."""
     try:
         import zeus_ai
-        return get_bool("ai_schedules") and zeus_ai.available()
+        return get_bool("ai_schedules") and zeus_ai.available(task)
     except Exception:
         return False
 

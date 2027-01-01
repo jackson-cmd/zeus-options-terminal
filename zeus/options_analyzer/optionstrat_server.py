@@ -18,10 +18,11 @@ import subprocess
 import glob
 import re
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect, Body
+from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect, Body, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -58,6 +59,9 @@ from api_client import TastyClient
 from optionstrat_analyzer import (
     group_into_strategies,
     build_opening_order_map,
+    opened_this_session,
+    changed_contract,
+    session_day,
     enrich_with_mid_prices,
     _safe_float,
     historical_vol,
@@ -66,6 +70,7 @@ from optionstrat_analyzer import (
     _parse_option_type,
     _name_strategy,
     HTML_TEMPLATE,
+    script_json,
     RISK_FREE_RATE,
 )
 # strategy_builder tab removed 2026-07-30 (lightweight refactor)
@@ -79,6 +84,9 @@ from history_news import HISTORY_NEWS_HTML, HISTORY_NEWS_JS
 # --- paper trade (simulated option + stock trades with live P/L) ---
 from paper_trade import PAPER_TRADE_JS
 import paper_trade_routes as _pt_routes
+import paper_trade_market as _pt_market
+import paper_trade_history as _pt_history
+import paper_trade_candles as _pt_candles
 # --- /paper trade ---
 
 # --- heatmap ---
@@ -248,12 +256,20 @@ app.include_router(_backtest_routes.router)
 # --- /backtest ---
 
 # --- paper trade: same quotes as the Positions tab (fetch_* are defined further down) ---
+_pt_history.feed = lambda: _pt_candles.candles if _hc.market_source() == "tastytrade" else None
 _pt_routes.configure(
     client=lambda: state.client,
     option_marks=lambda c, syms: fetch_option_marks(c, syms),
     equity_quotes=lambda c, tickers: fetch_equity_quotes(c, tickers),
     quotes=lambda: state.quotes,
     metrics=lambda: state.metrics_data,
+    rate=_pt_market.tbill_rate,
+    events=_pt_market.events,
+    close_on=_pt_history.close_on,
+    closes_before=_pt_history.closes_before,
+    since_open=_pt_history.since_open,
+    strategy=_pt_history.strategy,
+    delayed=lambda: _hc.market_source() == "free",   # Cboe's public quotes
 )
 app.include_router(_pt_routes.router)
 # --- /paper trade ---
@@ -292,7 +308,7 @@ REPORTS_DIR = PROJECT_ROOT / "trading_assistant" / "reports"
 def fetch_option_marks(client, option_symbols):
     """Fetch mark (theoretical), last-trade, and prev-close from TastyTrade REST.
 
-    Returns dict: OCC symbol -> {"mark", "last", "prev_close"}.
+    Returns dict: OCC symbol -> {"mark", "last", "prev_close", "iv", "estimated", "modelled"}.
     `mark` drives current unrealized P/L; `prev_close` drives today's P/L
     (current - prev_close = today's change).
     """
@@ -303,6 +319,10 @@ def fetch_option_marks(client, option_symbols):
             return float(v or 0)
         except (TypeError, ValueError):
             return 0.0
+
+    def _unquoted(it):
+        """A contract that a split changed, priced without a bid or an ask: nobody quotes it."""
+        return bool(changed_contract(it.get("symbol")) and not (_f(it.get("bid")) > 0 or _f(it.get("ask")) > 0))
     try:
         resp = client.get("/market-data/by-type", params={"equity-option": ",".join(option_symbols)})
         items = resp.get("data", {}).get("items", [])
@@ -316,6 +336,10 @@ def fetch_option_marks(client, option_symbols):
                 # vega-weighted spread IV — replaces the underlying-level IV
                 # index that misses skew.
                 "iv": _f(it.get("volatility") or it.get("implied-volatility")),
+                "estimated": _unquoted(it),
+                # Worked out on this computer, which takes a stock price and leaves a volatility behind. Then a
+                # price of 0 says that the option is worth nothing, not that the quote is missing.
+                "modelled": bool(getattr(client, "local", False) and _unquoted(it) and _f(it.get("volatility")) > 0),
             }
             for it in items
         }
@@ -406,6 +430,31 @@ def _current_from_mark(mark: float, last: float) -> Optional[float]:
     return None
 
 
+def _apply_mark(leg: dict, m: dict) -> bool:
+    """Put a fresh mark on a leg. False when it brought no price: the leg keeps the one it had."""
+    leg["mark"], leg["last"], leg["estimated"] = m["mark"], m["last"], m.get("estimated", False)
+    cv = _current_from_mark(m["mark"], m["last"])
+    if m.get("modelled"):
+        cv = cv or 0.0
+        leg["prev_close"], leg["prev_known"] = m["prev_close"], True      # from the same model, and 0 is a price there too
+    # Otherwise prev_close stays as group_into_strategies set it, from the position's close-price (yesterday's
+    # settle): the prev-close of /market-data/by-type is unreliable for illiquid options.
+    if cv is None:
+        return False
+    leg["current"], leg["no_quote"] = cv, False
+    return True
+
+
+def quote_mid(bid: float, ask: float, last: float = 0.0, stock: bool = False) -> float:
+    """One price for a quote. With a side missing the half sum is no price: a stock without an ask was
+    shown at half its bid. An option without a bid is worth little, so there half the ask stands."""
+    if bid > 0 and ask > 0:
+        return round((bid + ask) / 2, 2)
+    if ask > 0:
+        return round(last if 0 < last <= ask or (stock and last > 0) else ask if stock else ask / 2, 2)
+    return round(max(bid, last), 2)
+
+
 def _compute_live_nlv():
     """实时 NLV = 现金 + Σ(期权腿 signed_qty × current × mult) + Σ(股票 signed_qty × current)。
 
@@ -431,7 +480,7 @@ def _compute_live_nlv():
                     px = l.get("mark")
                 if px is None:
                     px = l.get("mid")
-                if px is None:
+                if px is None or l.get("no_quote"):
                     return booked_f          # 任一腿缺价 → 回退 booked,别给半截数
                 opt += float(l.get("qty") or 0) * float(px) * float(l.get("mult") or 100)
         eq = 0.0
@@ -439,7 +488,10 @@ def _compute_live_nlv():
             q = e.get("quantity") or 0
             if e.get("direction") == "Short":
                 q = -q
-            eq += q * float(e.get("current") or 0)
+            px = float(e.get("current") or 0)
+            if q and not px > 0:
+                return booked_f              # shares without a price are not worth 0
+            eq += q * px
         live = float(cash) + opt + eq
         if live <= 0:
             return booked_f
@@ -540,6 +592,7 @@ def fetch_positions_and_strategies():
             "derivative_buying_power": _f("derivative-buying-power"),
             "equity_buying_power": _f("equity-buying-power"),
             "maintenance_requirement": _f("maintenance-requirement"),
+            "prices_missing": bal.get("prices-missing") or [],   # counted at cost in the value above
         }
         print(f"  NLV: ${state.balance['net_liquidating_value']:,.0f}")
     except Exception as e:
@@ -561,23 +614,24 @@ def fetch_positions_and_strategies():
     underlyings = sorted(set(p.get("underlying-symbol", "") for p in option_positions if p.get("underlying-symbol")))
     print(f"Found {len(option_positions)} option legs across {len(underlyings)} underlyings")
 
-    # Initial equity prices — reuse cached prices from prior fetch so the 60s
-    # periodic_refresh doesn't blow real prices back to 100 (the yfinance loop
-    # only ticks every 5 min, and DXLink may be silent pre-market or for thin
-    # tickers, so without this safety net Positions BE/COP stay empty).
-    prev_quotes = getattr(state, "quotes", None) or {}
-    quotes = {}
-    for und in underlyings:
-        cached = prev_quotes.get(und, 0) or 0
-        quotes[und] = cached if cached > 0 else 100
-    if getattr(client, "local", False):
-        # manual mode has no streaming: price the underlyings right away (Yahoo Finance)
-        try:
-            quotes.update({k: v for k, v in fetch_stock_marks(client, underlyings).items() if v > 0})
-        except Exception as e:
-            print(f"  [WARN] manual-mode quotes: {e}")
-    fresh_count = sum(1 for v in quotes.values() if v != 100)
-    print(f"  {len(underlyings)} underlyings queued ({fresh_count} reused cached prices)")
+    # Stock prices and yesterday's closes, in one request for everything on the page. A price the stream
+    # has delivered is newer, so it is kept. A price nobody has is 0 = not known, never a made-up one.
+    _mp_syms = {"SPY", "QQQ", "IWM"}
+    _eq_syms = {p.get("symbol", "") for p in equity_positions if p.get("symbol")}
+    try:
+        stock_quotes = fetch_equity_quotes(client, sorted(set(underlyings) | _mp_syms | _eq_syms))
+    except Exception as e:
+        print(f"  [WARN] stock quotes failed: {e}")
+        stock_quotes = {}
+    for sym, rec in stock_quotes.items():
+        if rec.get("prev_close"):
+            state.equity_prev_close[sym] = rec["prev_close"]
+    streamed = {} if getattr(client, "local", False) else (getattr(state, "quotes", None) or {})
+
+    def stock_price(sym):
+        return streamed.get(sym) or (stock_quotes.get(sym) or {}).get("price") or (getattr(state, "quotes", None) or {}).get(sym) or 0
+    quotes = {und: stock_price(und) for und in underlyings}
+    print(f"  {sum(1 for v in quotes.values() if v)}/{len(underlyings)} underlyings priced")
 
     # Market metrics
     metrics_data = {}
@@ -607,18 +661,21 @@ def fetch_positions_and_strategies():
     # different days. Opening order-id is the reliable strategy key. Any failure
     # here degrades gracefully to date-based grouping (opening_orders stays {}).
     opening_orders = {}
+    txns = []
     try:
-        start_date = _txn_window_start(option_positions)
-        txns = fetch_recent_transactions(client, acct_num, start_date) if option_positions else []
+        start_date = _txn_window_start(option_positions) or session_day().isoformat()
+        txns = fetch_recent_transactions(client, acct_num, start_date)
         opening_orders = build_opening_order_map(txns, option_positions)
         print(f"  Opening-order map: {len(opening_orders)}/{len(option_positions)} legs "
               f"resolved (txn window from {start_date})")
     except Exception as e:
         print(f"  [WARN] opening-order grouping unavailable, using open-date fallback: {e}")
 
+    new_lots = opened_this_session(txns, raw_positions)      # today's P/L of these counts from the fill
+
     # Group into strategies
     strategies = group_into_strategies(option_positions, quotes, metrics_data,
-                                       opening_orders=opening_orders)
+                                       opening_orders=opening_orders, new_lots=new_lots)
     print(f"Identified {len(strategies)} option strategies")
 
     # Fetch authoritative marks from TastyTrade REST (matches app's unrealized P/L).
@@ -632,16 +689,7 @@ def fetch_positions_and_strategies():
             m = marks.get(leg["symbol"])
             if not m:
                 continue
-            leg["mark"] = m["mark"]
-            leg["last"] = m["last"]
-            # NOTE: `prev_close` is set from position's `close-price` (yesterday's
-            # settle) in group_into_strategies. The `prev-close` from
-            # /market-data/by-type is unreliable for illiquid options so we don't
-            # overwrite here.
-            cv = _current_from_mark(m["mark"], m["last"])
-            if cv is not None:
-                leg["current"] = cv
-                applied_marks += 1
+            applied_marks += _apply_mark(leg, m)
             # Per-leg IV from TastyTrade (skew-aware). Falls back to the
             # underlying-level IV from market-metrics when TT didn't supply it.
             iv_leg = m.get("iv", 0) or 0
@@ -689,12 +737,17 @@ def fetch_positions_and_strategies():
     # Equity data
     equity_data = []
     for ep in equity_positions:
+        sym = ep.get("symbol", "")
+        qty = float(ep.get("quantity", 0) or 0)              # brokers sell fractions of a share
+        new_qty, new_price = new_lots.get(sym.strip(), (0, 0.0))
         equity_data.append({
-            "symbol": ep.get("symbol", ""),
-            "quantity": int(ep.get("quantity", 0)),
+            "symbol": sym,
+            "quantity": int(qty) if qty.is_integer() else qty,
             "direction": ep.get("quantity-direction", "Long"),
             "entry": float(ep.get("average-open-price", 0) or 0),
-            "current": float(ep.get("close-price", 0) or 0),
+            # the price now; the position's own close-price is yesterday's
+            "current": stock_price(sym) or float(ep.get("mark") or 0) or float(ep.get("close-price") or 0),
+            "new_qty": min(new_qty, qty), "new_price": round(new_price, 4),
         })
 
     # Build symbols map for DXLink streaming using TastyTrade's streamer-symbol
@@ -734,19 +787,7 @@ def fetch_positions_and_strategies():
     state.symbols_map = symbols_map
     # DXLink equity streaming — include market pulse symbols + pure-stock holdings
     # (so their live price gets pulled and flows into _compute_live_nlv).
-    _mp_syms = {"SPY", "QQQ", "IWM"}
-    _eq_syms = {e.get("symbol", "") for e in equity_data if e.get("symbol")}
     state.equity_symbols = list(set(underlyings) | _mp_syms | _eq_syms)  # DXLink equity streaming
-    # Seed AUTHORITATIVE prev-close from TastyTrade so the FIRST page load shows
-    # correct underlying day-change% (equity_price_loop then refreshes every 5 min).
-    try:
-        _eq = fetch_equity_quotes(client, sorted(set(underlyings) | _mp_syms))
-        for _sym, _rec in _eq.items():
-            if _rec.get("prev_close"):
-                state.equity_prev_close[_sym] = _rec["prev_close"]
-        print(f"  Seeded TastyTrade prev-close for {len(state.equity_prev_close)} equities")
-    except Exception as e:
-        print(f"  [WARN] prev-close seed failed: {e}")
     state.last_refresh = time.time()
     state.ready = True
     print(f"Server ready with {len(strategies)} strategies, {len(symbols_map)} option symbols, {len(underlyings)} equities")
@@ -936,12 +977,7 @@ async def dxlink_stream():
                                     # If bid=0, don't fall back to ask alone (overvalues long legs) —
                                     # use last_trade if it's within the quote, else (0+ask)/2.
                                     lt = state.live_quotes.get(sym, {}).get("last_trade", 0)
-                                    if b > 0 and a > 0:
-                                        mid = round((b + a) / 2, 2)
-                                    elif a > 0 and lt > 0 and lt <= a:
-                                        mid = round(lt, 2)
-                                    else:
-                                        mid = round((b + a) / 2, 2)
+                                    mid = quote_mid(b, a, lt, sym in state.equity_symbols)
                                     state.live_quotes.setdefault(sym, {}).update({"bid": b, "ask": a})
 
                                     # Update bid/ask/mid for display. `current` is NOT touched —
@@ -1089,12 +1125,7 @@ def reapply_cached_quotes():
         if b <= 0 and a <= 0:
             continue
         lt = quote.get("last_trade", 0)
-        if b > 0 and a > 0:
-            mid = round((b + a) / 2, 2)
-        elif a > 0 and lt > 0 and lt <= a:
-            mid = round(lt, 2)
-        else:
-            mid = round((b + a) / 2, 2)
+        mid = quote_mid(b, a, lt, sym in state.equity_symbols)
         if sym in state.symbols_map:
             for si, li in state.symbols_map[sym]:
                 if si < len(state.strategies) and li < len(state.strategies[si]["legs"]):
@@ -1231,6 +1262,7 @@ async def balance_refresh_loop():
                     "derivative_buying_power": _f("derivative-buying-power"),
                     "equity_buying_power": _f("equity-buying-power"),
                     "maintenance_requirement": _f("maintenance-requirement"),
+                    "prices_missing": bal.get("prices-missing") or [],   # counted at cost in the value above
                 }
             newbal = await _a.get_running_loop().run_in_executor(None, _pull)
             nlv = newbal.get("net_liquidating_value", 0)
@@ -1273,7 +1305,9 @@ async def hourly_journal_refresh():
                 # Sync decision-log entries (open + close) for any new trades
                 try:
                     je = _journal_entries_module()
-                    r = je.sync_entries_from_trades_raw()
+                    # In a thread: new records get their Greeks from a price download, and on the
+                    # event loop that stopped every page and the live quotes until it was done.
+                    r = await asyncio.to_thread(je.sync_entries_from_trades_raw)
                     if r.get("open_added") or r.get("close_added"):
                         print(f"[Journal] Decision-log entries: +{r.get('open_added',0)} open, "
                               f"+{r.get('close_added',0)} close")
@@ -1527,10 +1561,7 @@ async def option_price_snapshot_loop():
                         marks.update(await loop.run_in_executor(
                             None, fetch_option_marks, state.client, chunk))
                     # Underlying spot prices — needed to solve IV + Greeks
-                    underlyings = sorted({
-                        s.split()[0] for s in symbols
-                        if s.split()
-                    })
+                    underlyings = sorted({pt.stock_of(s) for s in symbols} - {""})
                     spots = await loop.run_in_executor(
                         None, fetch_stock_marks, state.client, underlyings)
                     if marks:
@@ -1561,15 +1592,8 @@ async def periodic_mark_refresh():
                 for strat in state.strategies:
                     for leg in strat["legs"]:
                         m = marks.get(leg["symbol"])
-                        if not m:
-                            continue
-                        leg["mark"] = m["mark"]
-                        leg["last"] = m["last"]
-                        # prev_close stays as set in group_into_strategies (from position close-price)
-                        cv = _current_from_mark(m["mark"], m["last"])
-                        if cv is not None:
-                            leg["current"] = cv
-                            updated += 1
+                        if m:
+                            updated += _apply_mark(leg, m)
                 if updated and state.ws_clients:
                     msg = json.dumps({"type": "marks_refresh"})
                     dead = []
@@ -1668,14 +1692,12 @@ async def initial_midprice_fetch():
                                         mid = round(last_trade, 2)
                                     else:
                                         mid = simple_mid
-                                elif a > 0 and last_trade > 0 and last_trade <= a:
-                                    mid = round(last_trade, 2)
                                 else:
-                                    mid = round((b + a) / 2, 2)
+                                    mid = quote_mid(b, a, last_trade)
                                 state.live_quotes.setdefault(sym, {}).update({"bid": b, "ask": a})
                                 # Update equity prices
                                 if sym in state.equity_symbols:
-                                    eq_mid = round((b + a) / 2, 2)
+                                    eq_mid = quote_mid(b, a, last_trade, stock=True)
                                     state.quotes[sym] = eq_mid
                                     for strat in state.strategies:
                                         if strat["underlying"] == sym:
@@ -1812,7 +1834,7 @@ async def calendar_events_refresh_loop():
                 stale = True
             if stale:
                 _loop = asyncio.get_event_loop()
-                await _loop.run_in_executor(None, mod.refresh)
+                await _loop.run_in_executor(None, _calendar_refresh_once)
                 print("[calendar] 自动刷新财报/经济日历缓存完成")
         except Exception as e:
             print("[calendar] 自动刷新出错:", e)
@@ -1845,8 +1867,9 @@ async def startup():
     asyncio.create_task(missing_gtc_loop())           # working orders on tastytrade / Alpaca / Public
     if _ai:
         asyncio.create_task(positions_ai_scheduler())
-        asyncio.create_task(digest_ai_morning_loop())   # daily 8:30 AI news summary
         asyncio.create_task(market_brief_daily_loop())  # daily 9:00 market brief
+    asyncio.create_task(digest_ai_morning_loop())     # daily 8:30 AI news summary   } both look at the AI settings
+    asyncio.create_task(news_report_loop())           # morning report, 8:00 New York } every round, so a key works at once
     asyncio.create_task(option_price_snapshot_loop())
     if _bz:
         asyncio.create_task(benzinga_daily_refresh())
@@ -1913,7 +1936,7 @@ async def index():
         "equity_prev_close": state.equity_prev_close,
         "balance": state.balance,
     }
-    data_json = json.dumps(data, indent=2)
+    data_json = script_json(data)
 
     # Build the HTML with live WebSocket overlay
     html = HTML_TEMPLATE.replace("/*__DATA_PLACEHOLDER__*/", data_json)
@@ -1944,13 +1967,11 @@ async def index():
     # Add LIVE indicator + top-nav CSS
     live_css = """
 .live-badge {
-  display: inline-flex; align-items: center; gap: 5px;
-  background: rgba(63,185,80,0.15); color: var(--green);
-  padding: 3px 10px; border-radius: 4px; font-size: 11px;
-  font-weight: 700; letter-spacing: 0.5px;
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--text2); padding: 0 4px 0 8px; font-size: 12px; font-weight: 500;
 }
 .live-dot {
-  width: 8px; height: 8px; border-radius: 50%;
+  width: 7px; height: 7px; border-radius: 50%;
   background: var(--green); animation: pulse 2s infinite;
 }
 @keyframes pulse {
@@ -1960,26 +1981,20 @@ async def index():
   from { transform: translateX(100px); opacity: 0; }
   to { transform: translateX(0); opacity: 1; }
 }
-.live-bar {
-  display: flex; align-items: center; gap: 12px;
-  padding: 6px 16px; background: var(--bg2);
-  border-bottom: 1px solid var(--border); font-size: 12px;
-}
-.live-bar .stock-price { font-size: 14px; font-weight: 700; }
-.live-bar .last-update { color: var(--text2); font-size: 11px; margin-left: auto; }
+.live-bar .last-update { color: var(--text3); font-size: 11px; white-space: nowrap; }
 
 /* Top navigation tabs */
 .top-nav {
   display: flex; align-items: center; gap: 0;
-  background: #0a0e14; border-bottom: 2px solid #1f6feb;
-  padding: 0 16px; height: 38px; flex-shrink: 0;
+  background: var(--bg); border-bottom: 1px solid var(--border);
+  padding: 0 14px; height: 44px; flex-shrink: 0;
   position: sticky; top: 0; z-index: 1000;
 }
-.top-nav-brand { font-size: 14px; font-weight: 800; color: #58a6ff; margin-right: 14px; flex-shrink: 0; white-space: nowrap; }
+.top-nav-brand { font-size: 14px; font-weight: 700; color: var(--text); margin-right: 14px; flex-shrink: 0; white-space: nowrap; }
 /* Every item stays on one line in every language. Tabs that do not fit scroll sideways (wheel or
    trackpad, zeus.js) instead of wrapping: wrapped labels grew taller than the bar and were cut off. */
 .top-nav-tabs {
-  display: flex; align-self: stretch; flex: 1 1 auto; min-width: 0; margin-bottom: -2px;
+  display: flex; align-self: stretch; flex: 1 1 auto; min-width: 0; margin-bottom: -1px;
   overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain;
 }
 .top-nav-tabs::-webkit-scrollbar { display: none; }
@@ -1988,19 +2003,19 @@ async def index():
 .top-nav-tabs.zs-more-l.zs-more-r { -webkit-mask-image: linear-gradient(90deg, transparent, #000 32px, #000 calc(100% - 32px), transparent); mask-image: linear-gradient(90deg, transparent, #000 32px, #000 calc(100% - 32px), transparent); }
 .top-nav-tab {
   display: flex; align-items: center; gap: 4px; flex-shrink: 0; white-space: nowrap;
-  padding: 0 13px; font-size: 12px; font-weight: 600;
-  color: #8b949e; cursor: pointer; border-bottom: 2px solid transparent;
+  padding: 0 13px; font-size: 13px; font-weight: 500;
+  color: var(--text2); cursor: pointer; border-bottom: 2px solid transparent;
 }
-.top-nav-tab:hover { color: #e6edf3; }
-.top-nav-tab.active { color: #58a6ff; border-bottom-color: #1f6feb; }
-.top-nav-right { margin-left: 10px; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.top-nav-tab:hover { color: var(--text); }
+.top-nav-tab.active { color: var(--text); border-bottom-color: var(--blue); }
+.top-nav-right { margin-left: 10px; display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 .top-nav-right > * { flex-shrink: 0; white-space: nowrap; }
 #trStatusPanel { white-space: normal; }
 /* narrower windows: tighter tabs first, then the status text and the brand's subtitle go */
 @media (max-width: 1240px) {
   .top-nav-tab { padding: 0 9px; }
   html.zs-lang-bi .top-nav-tab { padding: 0 6px; }   /* bilingual labels carry an English word too */
-  .top-nav-right { margin-left: 6px; gap: 6px; }
+  .top-nav-right { margin-left: 6px; }
   /* the translation engine's name beside 🌐 (filled in about 2 s after load) needs room the tabs
      don't have here; its tooltip and pop-up still name it */
   #trStatusCur { display: none; }
@@ -2010,124 +2025,291 @@ async def index():
   .top-nav-tab { padding: 0 8px; }
   html.zs-lang-bi .top-nav-tab { padding: 0 6px; }
 }
-/* a phone: the buttons on the right fill the first line and squeezed the tabs to nothing, so the
-   tabs get a line of their own under it (they still scroll sideways), and the buttons wrap instead
-   of running off the right edge */
-@media (max-width: 640px) {
+/* a phone, or half a laptop screen: the buttons on the right take most of the first line (at 756 px
+   only three tabs were left in view), so the tabs get a line of their own under it (they still
+   scroll sideways), and the buttons wrap instead of running off the right edge */
+@media (max-width: 900px) {
   .top-nav { flex-wrap: wrap; height: auto; padding: 0 10px; }
-  .top-nav-brand { line-height: 38px; margin-right: 8px; }
-  .top-nav-right { flex: 1 1 0; min-width: 0; margin-left: 0; flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding: 5px 0; }
+  .top-nav-brand { line-height: 40px; margin-right: 8px; }
+  .top-nav-right { flex: 1 1 0; min-width: 0; margin-left: 0; flex-wrap: wrap; justify-content: flex-end; gap: 2px; padding: 5px 0; }
   .top-nav-tabs { order: 3; flex: 0 0 100%; height: 34px; margin-bottom: 0; }
 }
 .top-tab-panel { display: none; flex: 1; min-height: 0; }
 .top-tab-panel.active { display: flex; flex-direction: column; }
-/* Benzinga Digest rendered markdown */
-.digest-body { font-size: 13px; line-height: 1.7; color: #c9d1d9; max-width: 920px; }
-.digest-body h1 { font-size: 20px; color: #e6edf3; margin: 0 0 6px; }
-.digest-body h2 { font-size: 14.5px; color: #e6edf3; margin: 16px 0 4px; scroll-margin-top: 64px; font-weight: 650; }
-.digest-body blockquote { color: #8b949e; border-left: 3px solid #30363d; margin: 6px 0 14px; padding: 2px 12px; font-size: 12px; }
-.digest-body a { color: #58a6ff; text-decoration: none; }
-.digest-body a:hover { text-decoration: underline; }
-.digest-body ul { padding-left: 16px; margin: 6px 0; }
-.digest-body li { margin: 2px 0; }
-.digest-body code { background: #161b22; padding: 1px 5px; border-radius: 4px; font-size: 12px; color: #79c0ff; }
-.digest-body sub { color: #6e7681; font-size: 11px; }
-.digest-body strong { color: #e6edf3; }
-.digest-body hr { border: none; border-top: 1px solid #21262d; margin: 12px 0; }
-.digest-body .dg-toc { list-style: none; padding-left: 0; margin: 6px 0; }
-.digest-body .dg-toc li { margin: 2px 0; }
-.digest-body .dg-tk { color: #6e7681; font-size: 11px; }
-.digest-body .dg-art { margin: 14px 0; padding-bottom: 10px; border-bottom: 1px solid #21262d; }
-.digest-body .dg-art h3 { font-size: 14.5px; color: #e6edf3; margin: 0 0 4px; scroll-margin-top: 64px; font-weight: 650; }
-.digest-body .dg-meta { color: #8b949e; font-size: 12px; margin: 2px 0; }
-.digest-body .dg-cn { margin: 6px 0; }
-.digest-body .dg-en { display: none; color: #8b949e; font-size: 12px; margin: 2px 0 8px; padding-left: 8px; border-left: 2px solid #30363d; }
-.digest-body.bilingual .dg-en { display: block; }
-.digest-body .dg-title-en { font-style: italic; }
-.digest-body .dg-back { font-size: 11px; color: #6e7681; }
-.digest-body .dg-img { max-width: 100%; height: auto; border-radius: 6px; margin: 8px 0; border: 1px solid #21262d; }
-.digest-body .dg-chan { display: inline-block; background: #1f2937; color: #9cc3ff; border: 1px solid #30417a; border-radius: 10px; padding: 0 7px; margin-right: 4px; font-size: 11px; }
-.digest-body .dg-teaser { color: #adbac7; font-size: 12.5px; font-style: italic; margin: 4px 0 6px; padding-left: 8px; border-left: 2px solid #30363d; }
-.digest-body .dg-sent { font-size: 11px; font-weight: 600; padding: 1px 6px; border: 1px solid; border-radius: 10px; margin-left: 6px; vertical-align: middle; }
-/* back-btn 默认 display:none — 在 Digest 面板里强制显示(年/月跳转、双语、刷新按钮) */
-#tab-digest .back-btn { display: inline-flex !important; }
-#digestBiBtn { color: #58a6ff; }
-#digestFilter { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; font-size: 12px; }
-/* 统一 digest 里所有筛选按钮/输入: 同一高度(28px)、圆角、内距, 一致美观。
-   (原来 .df-chip/.df-pill 的样式被限定在 #digestChanChips/#digestFilter, 本日筛选条
-   #digestInDayBar 里的没匹配到 → 渲染成默认丑灰按钮、大小随文字变。改 #tab-digest 作用域。) */
-#tab-digest .df-in { height: 28px; box-sizing: border-box; background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 0 9px; font-size: 12px; }
-#tab-digest .df-in:focus { outline: none; border-color: #58a6ff; }
-#tab-digest .df-pill { display: inline-flex; align-items: center; height: 28px; box-sizing: border-box; background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px; padding: 0 12px; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; white-space: nowrap; }
-#tab-digest .df-pill:hover { background: #30363d; border-color: #3d444d; }
-#tab-digest .df-go { display: inline-flex; align-items: center; height: 28px; box-sizing: border-box; background: #238636; color: #fff; border: none; border-radius: 6px; padding: 0 16px; font-size: 12px; font-weight: 600; cursor: pointer; }
-#tab-digest .df-go:hover { background: #2ea043; }
-#tab-digest .df-chip { display: inline-flex; align-items: center; height: 28px; box-sizing: border-box; background: #161b22; color: #9cc3ff; border: 1px solid #30417a; border-radius: 6px; padding: 0 12px; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; white-space: nowrap; }
-#tab-digest .df-chip:hover { background: #1f2937; border-color: #3d4f8a; }
-#tab-digest .df-chip.active, #tab-digest .df-pill.active { background: #1f6feb !important; color: #fff !important; border-color: #1f6feb !important; }
-#tab-digest .df-chip.dg-mustread { color: #e3b341; border-color: #9e7a1e; }
-#tab-digest .df-chip.dg-mustread.active { background: #bb8009 !important; color: #fff !important; border-color: #bb8009 !important; }
-#tab-digest .dg-mrbadge { display: inline-block; margin-left: 6px; padding: 0 6px; height: 16px; line-height: 16px; border-radius: 8px; font-size: 10px; font-weight: 700; vertical-align: middle; }
-#tab-digest .dg-mrbadge.a { background: #3a2d05; color: #e3b341; border: 1px solid #9e7a1e; }
-#tab-digest .dg-mrbadge.b { background: #0d2b3e; color: #58a6ff; border: 1px solid #1f6feb; }
-/* 两模式按钮 — 同样 28px 高度对齐 */
-#tab-digest .dg-mode { display: inline-flex; align-items: center; height: 28px; box-sizing: border-box; background: #21262d; color: #8b949e; border: 1px solid #30363d; border-radius: 6px; padding: 0 14px; font-size: 12px; font-weight: 600; cursor: pointer; }
-#tab-digest .dg-mode.active { background: #1f6feb; color: #fff; border-color: #1f6feb; }
-/* 目录列表 + 点开展开 */
-.dg-list { max-width: 1100px; }
-.dg-list .dg-row { border-bottom: 1px solid #1b2129; }
-.dg-list .dg-rowhead { display: flex; align-items: baseline; gap: 8px; padding: 7px 4px; cursor: pointer; }
-.dg-list .dg-rowhead:hover { background: #11161d; }
-.dg-list .dg-rowhead .t { color: #6e7681; font-size: 11px; font-family: ui-monospace, monospace; flex: 0 0 auto; min-width: 86px; }
-.dg-list .dg-rowhead .ttl { color: #cdd9e5; font-size: 13px; flex: 1 1 auto; }
-.dg-list .dg-row.open .dg-rowhead .ttl { color: #58a6ff; font-weight: 600; }
-.dg-list .dg-rowhead .tags { font-size: 10px; color: #6e7681; flex: 0 0 auto; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dg-list .dg-rowbody { padding: 4px 4px 14px 18px; border-left: 2px solid #21262d; margin: 0 0 6px 8px; }
-.dg-list .dg-rowbody p { margin: 6px 0; color: #adbac7; font-size: 13px; }
-.dg-list .dg-rowbody .dg-meta { color: #8b949e; font-size: 12px; margin: 3px 0; }
-.dg-list .dg-rowbody .dg-chan { display: inline-block; background: #1f2937; color: #9cc3ff; border: 1px solid #30417a; border-radius: 10px; padding: 0 7px; margin-right: 4px; font-size: 11px; }
-.dg-list .dg-rowbody .dg-teaser { color: #adbac7; font-size: 12.5px; font-style: italic; margin: 4px 0 6px; }
-.dg-list .dg-rowbody img.dg-img { max-width: 100%; height: auto; border-radius: 6px; margin: 8px 0; border: 1px solid #21262d; }
-.dg-list .dg-rowbody a { color: #58a6ff; }
-.dg-list .dg-sent { font-size: 11px; font-weight: 600; padding: 1px 6px; border: 1px solid; border-radius: 10px; }
-/* 双语标题：英文主、中文次(灰、稍小、另起一行) */
-.dg-list .dg-rowhead .ttl { display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; }
-.dg-list .dg-rowhead .ttl-en { color: #cdd9e5; font-size: 13px; }
-.dg-list .dg-row.open .dg-rowhead .ttl-en { color: #58a6ff; font-weight: 600; }
-.dg-list .dg-rowhead .ttl-cn { color: #8b949e; font-size: 12px; }
-.dg-list .dg-reload { flex-shrink: 0; cursor: pointer; padding: 0 5px; margin-left: 6px; font-size: 12px; color: #6e7681; border: 1px solid transparent; border-radius: 3px; user-select: none; opacity: .55; transition: opacity .15s, color .15s, border-color .15s; }
-.dg-list .dg-reload:hover { opacity: 1; color: #1f6feb; border-color: #1f6feb; }
-.dg-list .dg-reload.busy { color: #1f6feb; opacity: 1; }
-/* Tickers 排行榜: 时间 chip + ticker 卡片 */
-#digestPaneTickers .dg-tk-day { background: #21262d; color: #8b949e; border: 1px solid #30363d; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }
-#digestPaneTickers .dg-tk-day.active { background: #1f6feb; color: #fff; border-color: #1f6feb; }
-#digestPaneTickers .dg-tk-day:hover:not(.active) { background: #2d333b; color: #cdd9e5; }
-#digestPaneTickers .dg-tk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
-#digestPaneTickers .dg-tk-card { display: flex; align-items: center; justify-content: space-between; background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 8px 12px; cursor: pointer; transition: background .1s, border-color .1s; }
-#digestPaneTickers .dg-tk-card:hover { background: #1f2733; border-color: #58a6ff; }
-#digestPaneTickers .dg-tk-sym { color: #58a6ff; font-weight: 700; font-size: 13px; }
-#digestPaneTickers .dg-tk-cnt { color: #cdd9e5; font-size: 11px; background: #21262d; border-radius: 10px; padding: 1px 8px; font-variant-numeric: tabular-nums; }
-#digestPaneTickers .dg-tk-latest { color: #6e7681; font-size: 10px; font-family: ui-monospace, monospace; margin-top: 2px; }
-#digestPaneTickers .dg-tk-px { color: #cdd9e5; font-size: 11px; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; margin-top: 2px; letter-spacing: 0.2px; }
-/* 💼 持仓 news: 时间 chip 复用 dg-tk-day 样式; ticker count chip */
-#digestPanePositions .dg-pos-day { background: #21262d; color: #8b949e; border: 1px solid #30363d; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }
-#digestPanePositions .dg-pos-day.active { background: #238636; color: #fff; border-color: #2ea043; }
-#digestPanePositions .dg-pos-day:hover:not(.active) { background: #2d333b; color: #cdd9e5; }
-#digestPanePositions .dg-pos-tk { display: inline-flex; align-items: center; gap: 4px; background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 2px 8px; font-size: 11px; color: #58a6ff; cursor: pointer; user-select: none; transition: background .1s, border-color .1s; }
-#digestPanePositions .dg-pos-tk:hover { background: #1f2733; border-color: #58a6ff; }
-#digestPanePositions .dg-pos-tk.active { background: #1f6feb; border-color: #1f6feb; color: #fff; }
-#digestPanePositions .dg-pos-tk.active .n { background: rgba(255,255,255,0.2); color: #fff; }
-#digestPanePositions .dg-pos-tk .n { color: #cdd9e5; background: #21262d; border-radius: 8px; padding: 0 5px; font-variant-numeric: tabular-nums; font-size: 10px; }
-#digestPanePositions .dg-pos-all { color: #8b949e; }
-.dg-list .dg-trbar { margin: 2px 0 6px; }
-.dg-list .dg-trbtn { background: #1f6feb; color: #fff; border: none; border-radius: 6px; padding: 2px 10px; font-size: 11px; cursor: pointer; }
-.dg-list .dg-trbtn:hover { background: #388bfd; }
-/* 对照：英文白、紧跟中文灰，成对 */
-.dg-list .dg-paras .dg-p-en { color: #adbac7; margin: 8px 0 1px; }
-.dg-list .dg-paras .dg-p-cn { color: #8b949e; margin: 0 0 4px; font-size: 12.5px; }
-/* 紧凑段:多个短标题 term(P/E, 公司, ROE) 合并 · 分隔, 减小 margin */
-.dg-list .dg-paras .dg-p-en.dg-p-tight { margin: 4px 0 0; font-size: 12.5px; color: #9ba9b8; }
-.dg-list .dg-paras .dg-p-cn.dg-p-tight { margin: 0 0 4px; font-size: 12px; }
+/* ── Digest: a line of views, a line of filters, then side | list | reader. Each column scrolls by itself. ── */
+#tab-digest { position: relative; overflow: hidden; }
+#tab-digest [hidden] { display: none !important; }
+.dg-top { display: flex; flex-shrink: 0; border-bottom: 1px solid var(--line); }
+.dg-top .zsub { flex: 1 1 auto; min-width: 0; border-bottom: 0; }
+#dgReadShowBtn { gap: 0; white-space: pre; }
+.dg-stat { display: flex; align-items: center; gap: 10px; flex-shrink: 0; padding: 0 12px 0 8px; color: var(--text3); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#digestLiveDot { width: 7px; height: 7px; border-radius: 50%; background: var(--text3); }
+#digestLiveDot.off { background: var(--yellow); }
+.dg-stat .dg-note { height: 24px; padding: 0 8px; border: 0; background: transparent; color: var(--text2); font: inherit; cursor: pointer; text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: 3px; }
+.dg-stat .warn { color: var(--yellow); }
+#tab-digest .dg-srcf.bad { color: var(--yellow); }
+#dgSay { position: absolute; left: 50%; bottom: 20px; z-index: 5; max-width: min(560px, 90%); transform: translateX(-50%); padding: 9px 14px; border: 1px solid var(--yellow); border-radius: var(--r); background: var(--bg2); color: var(--text); font-size: 13px; line-height: 1.5; }
+.dg-stat .dg-note:hover { color: var(--text); text-decoration-color: currentColor; }
+#tab-digest .ztool { gap: 6px; padding: 8px 12px; min-height: 45px; box-sizing: border-box; }
+#tab-digest .ztool .zb { padding: 0 9px; }
+#tab-digest .ztool .zb.icon { padding: 0; }
+#tab-digest .dg-fg { display: contents; }
+#tab-digest .dg-sep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
+#dgFiltBtn, #digestTkBackBtn, #dgCalToggle { display: none; }
+#digestInDayInfo { color: var(--text3); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#digestInTk { width: 132px; }
+.dg-main { flex: 1 1 auto; min-height: 0; display: flex; }
+.dg-none { display: none !important; }
+.dg-report { flex: 1 1 auto; min-width: 0; overflow-y: auto; }
+#dgRepNote { min-width: 0; overflow: hidden; color: var(--text3); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+#dgRepNote.warn { color: var(--yellow); }
+.dg-pane { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; }
+/* the columns beside the list: widened, hidden and moved by data-zside (zeus_ui.js) */
+.dg-side { flex: 0 0 300px; min-width: 0; min-height: 0; display: flex; flex-direction: column; box-sizing: border-box; overflow-y: auto; container: dgside / inline-size; }
+.dg-sidein { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.dg-reader { display: none; min-width: 0; box-sizing: border-box; overflow-y: auto; container: dgread / inline-size; }
+@media (min-width: 760px) { .dg-main:not(.noread) > .dg-reader, #digestPaneChart > .dg-reader { display: block; } }
+#digestMain.zside-row > .dg-pane { min-width: min(320px, 36%); }
+#bzContent.zside-row > .bz-col:not(.zside) { min-width: min(220px, 30%); }      /* there can be three of them */
+/* both columns moved to one side: the side panel stays outermost and each divider stays beside its own column */
+#digestMain > .dg-side.zside:has(+ .zside-bar:not(.right)) { order: -4 !important; }
+#digestMain > .dg-side.zside + .zside-bar:not(.right) { order: -3 !important; }
+#digestMain > .dg-side.zside + .zside-bar.right { order: 3 !important; }
+#digestMain > .dg-side.zside:has(+ .zside-bar.right) { order: 4 !important; }
+/* a column this view does not have, or has nothing in, takes its divider with it */
+.dg-side:has(> .dg-sidein:not([hidden]):empty), .dg-side:has(> .dg-sidein:not([hidden]):empty) + .zside-bar, .dg-side[hidden] + .zside-bar,
+.zside-bar:has(+ .dg-reader[hidden]), .noread > .zside-bar:has(+ .dg-reader) { display: none !important; }
+@container (max-width: 290px) { #tab-digest .dg-tkrow { grid-template-columns: minmax(0, 1fr) 41px 68px 50px; padding: 0 6px; } .dg-tkrow > :first-child { font-size: 12px; } .dg-tkrow.head > * { font-size: 11px !important; }
+  #tab-digest #digestFilter .zb { padding: 0 4px; } }
+@container (max-width: 262px) { #digestFilter .dg-line:has(#dfStart) { flex-wrap: wrap; } #dfStart, #dfEnd { flex-basis: 100% !important; } }
+@container dgread (max-width: 380px) { .dg-rd { padding-left: 14px; padding-right: 14px; } }
+
+/* list: the headline first, then time, source and tickers in quiet columns */
+.dg-list { flex: 1 1 0; min-width: 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; container: dglist / inline-size; outline: none; }
+.dg-row { flex: none; outline: none; }
+.dg-row[data-day]::before { content: attr(data-day); display: block; padding: 12px 12px 5px 36px; color: var(--text2); font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--line); }
+.dg-rowhead { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto 24px; column-gap: 6px; align-items: start; padding: 6px 8px 6px 6px; border-bottom: 1px solid var(--line); cursor: pointer; line-height: 18px; }
+.dg-rowhead:hover { background: var(--bg2); }
+.dg-row.sel .dg-rowhead { background: var(--sel); box-shadow: inset 2px 0 0 var(--blue); }
+.dg-row:focus-visible .dg-rowhead { box-shadow: inset 0 0 0 1px var(--blue); }
+.dg-rowhead .ttl { min-width: 0; }
+.dg-rowhead .ttl-en { color: var(--text); font-size: 13px; font-weight: 500; text-decoration: none; overflow-wrap: anywhere; }
+.dg-row.seen .ttl-en { color: var(--text2); font-weight: 400; }
+.dg-rowhead .ttl-cn { display: block; color: var(--text2); font-size: 12px; }
+.dg-rowhead .ttl-cn:empty { display: none; }
+.dg-sent { margin-left: 7px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dg-mrbadge { display: inline-block; margin-left: 7px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--text2); font-size: 11px; line-height: 15px; white-space: nowrap; }
+.dg-mrbadge.a { color: var(--text); border-color: var(--text3); }
+.dg-rowhead .meta { display: flex; justify-content: flex-end; gap: 10px; margin-left: 10px; color: var(--text3); font-size: 12px; white-space: nowrap; }
+.dg-rowhead .meta > * { overflow: hidden; text-overflow: ellipsis; }
+.dg-rowhead .meta .t { order: 3; min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+.dg-rowhead .meta .src { order: 2; width: 76px; }
+.dg-rowhead .meta .tags { max-width: 110px; }
+.dg-rowhead .meta .tags:empty { display: none; }
+.dg-list.dated .dg-rowhead .meta .t { min-width: 72px; }
+.dg-tk-link { cursor: pointer; }
+.dg-tk-link:hover { color: var(--blue); }
+.dg-ck { display: flex; justify-content: center; align-items: center; height: 18px; cursor: pointer; }
+.dg-ck input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); color-scheme: dark; cursor: pointer; }
+#tab-digest input[type=date] { color-scheme: dark; }
+.dg-like { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 18px; padding: 0; border: 0; background: transparent; color: var(--text3); cursor: pointer; }
+.dg-like:hover, .dg-like.on { color: var(--text); }
+.zi-heart-on { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000' stroke='%23000' stroke-width='1.7' stroke-linejoin='round'%3E%3Cpath d='M12 20S3.5 15 3.5 9.2A4.6 4.6 0 0 1 12 6.8a4.6 4.6 0 0 1 8.5 2.4C20.5 15 12 20 12 20z'/%3E%3C/svg%3E"); }
+.zi-spark { --zi: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6.5h11M4 11.5h7M4 16.5h5M16.5 10.5l1.5 4 4 1.5-4 1.5-1.5 4-1.5-4-4-1.5 4-1.5z'/%3E%3C/svg%3E"); }
+/* the checkbox and the heart stay out of sight until the row is pointed at; a touch screen has no pointing */
+@media (hover: hover) {
+  .dg-rowhead .dg-ck, .dg-rowhead .dg-like { opacity: 0; }
+  .dg-rowhead:hover .dg-ck, .dg-rowhead:hover .dg-like, .dg-row:focus .dg-ck, .dg-row:focus .dg-like, .dg-row:focus-within .dg-ck, .dg-row:focus-within .dg-like,
+  .dg-rowhead .dg-ck.on, .dg-rowhead .dg-like.on { opacity: 1; }
+}
+/* a narrow list (a phone, or the column beside a side panel) puts time, source and tickers under the headline */
+@container dglist (max-width: 620px) {
+  .dg-rowhead { grid-template-columns: 24px minmax(0, 1fr) 24px; padding-top: 7px; padding-bottom: 7px; }
+  .dg-rowhead .meta { grid-row: 2; grid-column: 2; justify-content: flex-start; margin: 2px 0 0; }
+  .dg-rowhead .meta .t, .dg-list.dated .dg-rowhead .meta .t { order: 0; min-width: 0; text-align: left; }
+  .dg-rowhead .meta .src { order: 1; width: auto; }
+  .dg-rowhead .meta .tags { order: 2; max-width: none; }
+  .dg-rowhead .dg-like { grid-row: 1; grid-column: 3; }
+}
+.dg-rowbody { padding: 10px 40px 18px 36px; border-bottom: 1px solid var(--line); }
+#dgSelBar { border-top: 1px solid var(--line); border-bottom: 0; background: var(--bg2); }
+#dgSelBar b { color: var(--text); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* story text, in the reader and under an opened row */
+.dg-story { max-width: 760px; }
+.dg-story p { margin: 0 0 12px; color: var(--text); font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+.dg-story p.dg-p-cn { margin-top: -8px; color: var(--text2); }
+.dg-story p.dg-p-tight { font-size: 12px; color: var(--text2); }
+.dg-story .dg-teaser { margin: 0 0 12px; color: var(--text); font-size: 13px; line-height: 1.7; }
+.dg-story .dg-teaser.dg-zh { margin-top: -8px; color: var(--text2); }
+.dg-story .dg-note { margin: 0 0 12px; color: var(--text3); font-size: 12px; }
+.dg-story .dg-img { display: block; max-width: 100%; height: auto; margin: 0 0 12px; border-radius: var(--r); }
+.dg-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; margin: 0 0 14px; font-size: 12px; line-height: 1.5; }
+.dg-facts dt { color: var(--text3); }
+.dg-facts dd { margin: 0; color: var(--text2); overflow-wrap: anywhere; }
+.dg-facts .dg-tk-link { color: var(--blue); }
+.dg-facts a { color: var(--blue); text-decoration: none; }
+.dg-facts a:hover { text-decoration: underline; }
+.dg-trbar { margin: 0 0 10px; }
+
+/* reader */
+.dg-rd-top { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 2px; height: 40px; padding: 0 10px 0 22px; background: var(--bg); border-bottom: 1px solid var(--line); }
+.dg-rd-top .from { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.dg-rd { padding: 18px 22px 36px; }
+.dg-rd h2 { margin: 0 0 8px; max-width: 760px; color: var(--text); font-size: 19px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.dg-rd .ttl-cn { margin: 0 0 10px; max-width: 760px; color: var(--text2); font-size: 14px; line-height: 1.5; }
+.dg-rd .ttl-cn:empty { display: none; }
+.dg-rd h3 { display: flex; align-items: baseline; gap: 10px; margin: 26px 0 6px; color: var(--text); font-size: 13px; font-weight: 600; }
+.dg-rd > h3:first-child { margin-top: 0; }
+.dg-rd h3 .note { color: var(--text3); font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.dg-rd .dg-rel { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 14px; width: 100%; padding: 6px 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; font-size: 13px; line-height: 18px; text-align: left; cursor: pointer; }
+.dg-rd .dg-rel:hover { background: var(--bg2); }
+.dg-rd .dg-rel .n { color: var(--text3); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* what is due today: time, name, then the numbers */
+.dg-rd .dg-due { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 18px; }
+.dg-due th { padding: 2px 0 4px; color: var(--text3); font-size: 11px; font-weight: 400; text-align: left; white-space: nowrap; }
+.dg-due td { padding: 6px 0; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+.dg-due :is(td, th) + :is(td, th) { padding-left: 12px; }
+.dg-due .t { width: 1%; color: var(--text2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dg-due .n { width: 1%; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dg-due a { color: inherit; text-decoration: none; }
+.dg-due a:hover { color: var(--blue); text-decoration: underline; }
+.dg-due .past, .dg-due .past .t { color: var(--text3); }
+.dg-rel b, .dg-due b { margin-right: 8px; font-weight: 600; }
+@container dgread (max-width: 380px) { .dg-due .prev { display: none; } }
+.dg-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 28px; }
+.dg-cols h3 { margin-top: 26px; }
+.dg-ai { color: var(--text); font-size: 13px; line-height: 1.65; }
+.dg-ai .h { margin: 14px 0 4px; color: var(--text); font-weight: 600; }
+.dg-ai .q { margin: 0 0 10px; color: var(--text); }
+.dg-ai ul { margin: 2px 0 10px; padding-left: 18px; }
+.dg-ai li { margin: 3px 0; color: var(--text2); }
+.dg-ai li b, .dg-ai b { color: var(--text); font-weight: 600; }
+.dg-ai p { margin: 4px 0; }
+.dg-ai .tk { color: var(--text); font-weight: 600; }
+.dg-quiet { color: var(--text3); font-size: 12px; line-height: 1.6; }
+
+/* side panel: a table of tickers (Tickers, My positions) */
+.dg-tkrow { display: grid; grid-template-columns: minmax(0, 1fr) 52px 76px 66px; align-items: center; width: 100%; height: 28px; padding: 0 12px; box-sizing: border-box; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text2); font: inherit; font-size: 12px; text-align: right; cursor: pointer; font-variant-numeric: tabular-nums; }
+.dg-tkrow > * { white-space: nowrap; }
+.dg-tkrow > :first-child { color: var(--text); font-size: 13px; font-weight: 600; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-tkrow:hover { background: var(--bg3); }
+.dg-tkrow.on { background: var(--sel); box-shadow: inset 2px 0 0 var(--blue); }
+.dg-tkrow.head { position: sticky; top: 0; z-index: 1; background: var(--bg2); color: var(--text2); cursor: default; }
+.dg-tkrow.head > :first-child { color: var(--text2); font-size: 12px; font-weight: 400; }
+.dg-tkrow:focus-visible { outline: 1px solid var(--blue); outline-offset: -1px; }
+
+/* side panel: a month of days (Calendar, Pre-market history) and the search form */
+.dg-sidebox { padding: 10px 12px 14px; border-bottom: 1px solid var(--line); }
+.dg-sidebox h3 { margin: 0 0 8px; color: var(--text); font-size: 13px; font-weight: 600; }
+.dg-line { display: flex; align-items: center; gap: 6px; }
+.dg-line .zin { flex: 1 1 0; min-width: 0; }
+.dg-line + .dg-line { margin-top: 6px; }
+.dg-month { flex: 1 1 auto; text-align: center; color: var(--text); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.dg-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; margin-top: 6px; }
+.dg-days .wd { padding: 2px 0; color: var(--text3); font-size: 11px; text-align: center; }
+.dg-day { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 36px; padding: 0; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text3); font: inherit; font-size: 12px; line-height: 15px; font-variant-numeric: tabular-nums; }
+.dg-day.has { background: color-mix(in srgb, var(--text) var(--n, 0%), transparent); color: var(--text); cursor: pointer; }
+.dg-day.has:hover { border-color: var(--text3); }
+.dg-day .n { color: var(--text2); font-size: 11px; line-height: 12px; }
+.dg-day.now { text-decoration: underline; text-underline-offset: 2px; }
+.dg-day.sel, .dg-day.sel:hover { border-color: var(--blue); background: var(--sel) !important; color: var(--blue); }
+
+/* market chart */
+.mc-wrap { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; overflow: hidden; }
+#mcChartCanvas { display: block; }
+#mcErr { position: absolute; inset: 0; }
+.mc-nums { display: grid; grid-template-columns: auto minmax(0, 1fr); margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.mc-nums dt, .mc-nums dd { margin: 0; padding: 5px 0; border-bottom: 1px solid var(--line); line-height: 18px; }
+.mc-nums dt { padding-right: 14px; color: var(--text2); }
+.mc-nums dd { color: var(--text); text-align: right; }
+.mc-nums .note, .mc-day .note { margin-left: 8px; color: var(--text3); font-size: 12px; font-weight: 400; }
+.mc-piv { display: grid; grid-template-columns: 82px minmax(0, 1fr) 66px 52px; align-items: center; width: 100%; height: 28px; padding: 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; font-size: 12px; text-align: right; cursor: pointer; font-variant-numeric: tabular-nums; }
+.mc-piv > :first-child, .mc-piv > :nth-child(2) { text-align: left; }
+.mc-piv i { font-style: normal; }
+.mc-piv:hover { background: var(--bg2); }
+.mc-piv:focus-visible { outline: 1px solid var(--blue); outline-offset: -1px; }
+.mc-day { margin: 0 0 14px; color: var(--text); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#mcSide .dg-card { width: auto; max-height: none; margin: 0; border: 0; border-radius: 0; background: transparent; }
+#mcSide .dg-card-h { align-items: center; padding: 6px 8px 6px 22px; font-size: 13px; }
+#mcSide .dg-card-b { padding: 16px 22px 24px; overflow: visible; }
+
+/* pre-market: one column per channel, each scrolls by itself */
+#digestPanePremarket, #bzPremarketGroup { flex-direction: column; }
+#bzPremarketGroup { flex: 1 1 auto; min-height: 0; display: flex; }
+#bzContent { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; }
+.bz-col { flex: 1 1 0; min-width: 0; min-height: 0; overflow-y: auto; border-left: 1px solid var(--line); }
+.bz-col:first-child { border-left: 0; }
+.bz-col-h { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; padding: 11px 18px 9px; background: var(--bg); border-bottom: 1px solid var(--line); color: var(--text); font-size: 13px; font-weight: 600; }
+.bz-col-h span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bz-col-h .note { flex: none; color: var(--text3); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.bz-msg { padding: 14px 18px 4px; border-bottom: 1px solid var(--line); }
+.bz-msg .who { margin-bottom: 6px; color: var(--text); font-size: 12px; font-weight: 600; }
+.bz-msg .who span { margin-left: 8px; color: var(--text3); font-weight: 400; font-variant-numeric: tabular-nums; }
+.bz-translate { max-width: 760px; }
+.bz-translate p { margin: 0 0 10px; color: var(--text); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.bz-translate a { color: var(--blue); text-decoration: none; }
+.bz-translate b { color: var(--text); font-weight: 600; }
+.bz-cn { margin: -6px 0 12px; color: var(--text2); font-size: 13px; line-height: 1.6; }
+#bzTranslateBar { padding: 8px 12px; border-bottom: 1px solid var(--line); color: var(--text2); font-size: 12px; }
+
+/* AI summary window and, on a narrow screen, the chart's day window */
+.dg-win { position: fixed; inset: 0; z-index: 100000; display: none; align-items: flex-start; justify-content: center; background: rgba(1, 4, 9, 0.62); }
+.dg-card { display: flex; flex-direction: column; width: min(760px, 92%); max-height: 84vh; margin-top: 7vh; border: 1px solid var(--border); border-radius: var(--r2); background: var(--bg2); }
+.dg-card-h { display: flex; align-items: baseline; gap: 10px; padding: 10px 10px 10px 18px; border-bottom: 1px solid var(--line); color: var(--text); font-size: 15px; font-weight: 600; }
+.dg-card-h .note { flex: 1 1 auto; min-width: 0; color: var(--text3); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.dg-card-b { padding: 14px 18px 18px; overflow-y: auto; color: var(--text); font-size: 13px; line-height: 1.65; }
+.dg-card-f { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
+.dg-bar { height: 4px; margin: 10px 0; border-radius: 2px; background: var(--line); overflow: hidden; }
+.dg-bar i { display: block; height: 100%; background: var(--text3); transition: width 0.6s ease; }
+
+/* bilingual: one line of filters has room for the English words only on a wide window; the tooltips carry both */
+@media (max-width: 1500px) { #digestInDayBar [data-zs-en]::after { content: none; } #digestInDayBar select { max-width: 138px; } }
+@media (max-width: 1100px) { #digestTodayStatus { display: none; } }
+@media (max-width: 900px) { #digestMeta, #mcAsOf { display: none; } }
+/* a window too narrow for every filter on one line: the sources, kinds and moods open under one button */
+@media (min-width: 760px) and (max-width: 1439.98px) {
+  #dgFiltBtn { display: inline-flex; }
+  #digestInDayBar { position: relative; flex-wrap: nowrap; }
+  #digestInDayBar > *, #digestInDayBar .zb { flex-shrink: 0; }
+  #digestInTk { flex: 0 1 132px !important; min-width: 84px; }
+  #tab-digest .dg-sep, #digestInDayBar .dg-more { display: none; }
+  #digestInDayBar.open .dg-more { display: flex; flex-wrap: wrap; gap: 8px; position: absolute; top: calc(100% + 1px); left: 12px; z-index: 6; width: max-content; max-width: min(480px, calc(100% - 24px)); box-sizing: border-box; padding: 12px; border: 1px solid var(--border); border-radius: var(--r); background: var(--bg2); }
+  #digestInDayBar.open #digestSourceChips { display: flex; flex: 0 0 100%; flex-wrap: wrap; gap: 6px; }
+}
+@media (min-width: 760px) and (max-width: 1060px) { #digestInDayInfo { display: none; } }
+@media (max-width: 860px) { #dgReadShowBtn .dg-verb { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+/* a phone: the side panel goes on top, the filters fold into one button */
+@media (max-width: 759.98px) {
+  .dg-stat { gap: 4px; padding: 0 6px 0 2px; }
+  .dg-stat .dg-note { max-width: 96px; padding: 0 2px; overflow: hidden; text-overflow: ellipsis; }
+  #dgFiltBtn, #dgCalToggle { display: inline-flex; }
+  #tab-digest.tk-detail #digestTkBackBtn { display: inline-flex; }
+  #tab-digest .dg-fg, #tab-digest .dg-sep { display: none; }
+  #digestInDayBar.open .dg-fg { display: flex; flex-wrap: wrap; gap: 6px; order: 9; flex: 0 0 100%; }
+  #dgRepBar { gap: 4px; }
+  #dgRepDay { min-width: 0; flex: 0 1 140px; }
+  #dgRepBar .sp, #dgRepOpen span, #dgRepRun span { display: none; }
+  #dgRepNote { flex: 1 1 0; }
+  #digestInTk { flex: 1 1 60px; width: auto; min-width: 0; }
+  #dgReadShowBtn { padding: 0 2px; }
+  #digestInDayBar { column-gap: 4px; }
+  #digestInDayInfo, #digestInDayBar .sp, #mcSymBar .note { display: none; }
+  .dg-main, .dg-pane { flex-direction: column; }
+  .dg-side { flex: 0 0 auto; border-bottom: 1px solid var(--line); }
+  #tab-digest[data-view=cal] .dg-side { max-height: 62%; }
+  #dgCalSide:not(.open) .dg-fold { display: none; }
+  #tab-digest[data-view=tickers] #digestSide { flex: 1 1 0; border-bottom: 0; }
+  #tab-digest.tk-detail[data-view=tickers] #digestSide, #tab-digest:not(.tk-detail) #digestPaneTickers { display: none; }
+  #digestPosTickers { display: flex; overflow-x: auto; }
+  #digestPosTickers .dg-tkrow { display: flex; gap: 6px; flex: none; width: auto; height: 36px; border-bottom: 0; }
+  #digestPosTickers .dg-tkrow.head, #digestPosTickers .dg-tkrow > :nth-child(n+3) { display: none; }
+  .dg-rowhead { padding-left: 2px; padding-right: 2px; }
+  .dg-row[data-day]::before { padding-left: 32px; }
+  .dg-rowbody { padding-left: 32px; padding-right: 16px; }
+  #bzContent { flex-direction: column; overflow-y: auto; }
+  .bz-col { flex: none; overflow: visible; border-left: 0; }
+}
 .screener-toolbar {
   display: flex; align-items: center; gap: 16px; padding: 8px 16px;
   background: var(--bg2); border-bottom: 1px solid var(--border);
@@ -2148,13 +2330,13 @@ async def index():
 .scr-summary .val { font-weight: 700; color: var(--text); margin-left: 4px; }
 .scr-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .scr-table th {
-  position: sticky; top: 0; background: #0d1117; padding: 8px 10px;
-  text-align: left; font-weight: 700; color: #8b949e; text-transform: uppercase;
-  font-size: 10px; letter-spacing: 0.5px; border-bottom: 1px solid #21262d;
+  position: sticky; top: 0; background: #080a1e; padding: 8px 10px;
+  text-align: left; font-weight: 700; color: #a6acc4; text-transform: uppercase;
+  font-size: 10px; letter-spacing: 0.5px; border-bottom: 1px solid #1b1f40;
 }
-.scr-table td { padding: 6px 10px; border-bottom: 1px solid #161b22; }
+.scr-table td { padding: 6px 10px; border-bottom: 1px solid #0f1230; }
 .scr-table tr { cursor: pointer; transition: background 0.1s; }
-.scr-table tr:hover { background: #161b22; }
+.scr-table tr:hover { background: #0f1230; }
 .scr-dir { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 3px; }
 .scr-dir.bull { background: rgba(63,185,80,0.15); color: #3fb950; }
 .scr-dir.bear { background: rgba(248,81,73,0.15); color: #f85149; }
@@ -2163,66 +2345,64 @@ async def index():
 .scr-chg.neg { color: #f85149; }
 .scr-sig-tag {
   display: inline-block; font-size: 10px; padding: 1px 5px; margin: 1px 2px;
-  border-radius: 3px; background: #21262d; color: #c9d1d9;
+  border-radius: 3px; background: #1b1f40; color: #d6daea;
 }
-.scr-sig-tag .wr { color: #8b949e; margin-left: 3px; }
+.scr-sig-tag .wr { color: #a6acc4; margin-left: 3px; }
 .scr-sig-tag.src-bc { background: #1a2d1e; color: #4caf50; border: 1px solid #2e4a32; }
 .scr-sig-tag.src-fv { background: #2d1a2e; color: #ab47bc; border: 1px solid #4a2e5a; }
-.scr-strength { font-weight: 700; color: #58a6ff; }
+.scr-strength { font-weight: 700; color: #4db5f5; }
 
 /* Screener detail view */
 .scr-detail { padding: 16px; }
 .scr-detail-header {
   display: flex; align-items: center; gap: 16px; margin-bottom: 16px;
-  padding-bottom: 12px; border-bottom: 1px solid #21262d;
+  padding-bottom: 12px; border-bottom: 1px solid #1b1f40;
 }
 .scr-detail-header h2 { font-size: 20px; font-weight: 800; margin: 0; }
 .scr-back-btn {
-  background: #21262d; color: #c9d1d9; border: 1px solid #30363d;
+  background: #1b1f40; color: #d6daea; border: 1px solid #343a63;
   border-radius: 4px; padding: 4px 12px; font-size: 12px; cursor: pointer;
 }
-.scr-back-btn:hover { background: #30363d; }
+.scr-back-btn:hover { background: #343a63; }
 .scr-section { margin-bottom: 20px; }
 .scr-section h3 {
-  font-size: 12px; font-weight: 700; color: #8b949e; text-transform: uppercase;
+  font-size: 12px; font-weight: 700; color: #a6acc4; text-transform: uppercase;
   letter-spacing: 0.5px; margin-bottom: 8px;
 }
 .scr-detail-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .scr-detail-table th {
-  padding: 6px 10px; text-align: left; font-weight: 700; color: #8b949e;
-  font-size: 10px; text-transform: uppercase; border-bottom: 1px solid #21262d;
-  background: #0d1117;
+  padding: 6px 10px; text-align: left; font-weight: 700; color: #a6acc4;
+  font-size: 10px; text-transform: uppercase; border-bottom: 1px solid #1b1f40;
+  background: #080a1e;
 }
-.scr-detail-table td { padding: 5px 10px; border-bottom: 1px solid #161b22; }
+.scr-detail-table td { padding: 5px 10px; border-bottom: 1px solid #0f1230; }
 .scr-news-item {
-  padding: 8px 0; border-bottom: 1px solid #161b22;
+  padding: 8px 0; border-bottom: 1px solid #0f1230;
 }
-.scr-news-item a { color: #58a6ff; text-decoration: none; font-size: 12px; }
+.scr-news-item a { color: #4db5f5; text-decoration: none; font-size: 12px; }
 .scr-news-item a:hover { text-decoration: underline; }
-.scr-news-meta { font-size: 10px; color: #8b949e; margin-top: 2px; }
+.scr-news-meta { font-size: 10px; color: #a6acc4; margin-top: 2px; }
 .scr-sentiment { font-size: 10px; padding: 1px 5px; border-radius: 3px; }
 .scr-sentiment.positive { background: rgba(63,185,80,0.15); color: #3fb950; }
 .scr-sentiment.negative { background: rgba(248,81,73,0.15); color: #f85149; }
-.scr-sentiment.neutral { background: #21262d; color: #8b949e; }
+.scr-sentiment.neutral { background: #1b1f40; color: #a6acc4; }
 
 /* Privacy mode */
 .privacy-btn {
-  background: transparent; border: 1px solid #30363d; border-radius: 4px;
-  color: #8b949e; font-size: 14px; padding: 2px 8px; cursor: pointer;
-  line-height: 1; transition: all 0.2s;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-width: 30px; height: 28px; padding: 0 7px; box-sizing: border-box;
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+  color: var(--text2); font-size: 12px; font-weight: 600; cursor: pointer; line-height: 1;
 }
-.privacy-btn:hover { background: #21262d; color: #e6edf3; }
-.privacy-btn.active { background: #f8514926; border-color: #f85149; color: #f85149; }
-/* Positions — dashboard table: first row visible, rest blurred */
-.privacy-on #dashBody tr { filter: blur(6px); user-select: none; }
-.privacy-on #dashBody tr:first-child { filter: none; user-select: auto; }
-/* Positions — detail view: sidebar blurred, main content (table+graph) visible */
-.privacy-on #sidebar .strat-item { filter: blur(6px); user-select: none; }
-.privacy-on #sidebar .strat-item.active { filter: none; user-select: auto; }
+.privacy-btn:hover { background: var(--bg3); color: var(--text); }
+.privacy-btn.active { background: #f8514926; color: #f85149; }
+/* Positions: every row of both lists; the amounts beside them are in the page's own style sheet */
+.privacy-on #dashBody tr, .privacy-on #sidebar .strat-item { filter: blur(6px); user-select: none; }
 /* Screener tab — blur list/detail data only */
 .privacy-on #scr-list-view,
 .privacy-on #scr-detail-view { filter: blur(6px); user-select: none; }
-/* Journal tab — privacy handled inside iframe via postMessage */
+/* Journal tab — the frame gets a message and blurs itself; these are the parts outside it */
+.privacy-on :is(#dl-list tbody, .dl-facts .v, .dl-facts .s, .dl-legs td, .dl-gs b, .dl-gs .zin, .dl-shots img, #dl-mtm-canvas, #dl-mtm-table td, #aiReviewOut .b, #aiRead td) { filter: blur(6px); user-select: none; }
 /* Watchlist & Heatmap */
 .privacy-on #watchlist-container,
 .privacy-on #heatmap-container { filter: blur(6px); user-select: none; }
@@ -2239,72 +2419,72 @@ async def index():
 }
 .mp-item {
   display: flex; align-items: center; gap: 6px; padding: 4px 10px;
-  background: #161b22; border-radius: 6px; border: 1px solid #21262d;
+  background: #0f1230; border-radius: 6px; border: 1px solid #1b1f40;
 }
-.mp-label { color: #8b949e; font-weight: 600; font-size: 11px; }
-.mp-price { color: #e6edf3; font-weight: 700; font-size: 13px; }
+.mp-label { color: #a6acc4; font-weight: 600; font-size: 11px; }
+.mp-price { color: #f2f4fa; font-weight: 700; font-size: 13px; }
 .mp-chg { font-weight: 600; font-size: 11px; }
 .mp-chg.pos { color: #3fb950; }
 .mp-chg.neg { color: #f85149; }
-.mp-divider { width: 1px; height: 20px; background: #30363d; }
+.mp-divider { width: 1px; height: 20px; background: #343a63; }
 .mp-fear {
   display: flex; align-items: center; gap: 6px; padding: 4px 10px;
-  background: #161b22; border-radius: 6px; border: 1px solid #21262d;
+  background: #0f1230; border-radius: 6px; border: 1px solid #1b1f40;
 }
 .mp-fear-val { font-weight: 700; font-size: 13px; }
-.mp-fear-label { color: #8b949e; font-size: 10px; }
-.mp-loading { color: #8b949e; font-style: italic; }
+.mp-fear-label { color: #a6acc4; font-size: 10px; }
+.mp-loading { color: #a6acc4; font-style: italic; }
 
 /* Screener progress bar */
 .scr-progress-wrap {
   padding: 40px 16px; text-align: center;
 }
 .scr-progress-bar {
-  width: 100%; max-width: 500px; height: 6px; background: #21262d;
+  width: 100%; max-width: 500px; height: 6px; background: #1b1f40;
   border-radius: 3px; margin: 12px auto 8px; overflow: hidden;
 }
 .scr-progress-fill {
-  height: 100%; background: linear-gradient(90deg, #1f6feb, #58a6ff);
+  height: 100%; background: linear-gradient(90deg, #1478be, #4db5f5);
   border-radius: 3px; transition: width 0.5s ease;
 }
-.scr-progress-text { color: #8b949e; font-size: 12px; }
-.scr-progress-pct { color: #58a6ff; font-size: 14px; font-weight: 700; }
+.scr-progress-text { color: #a6acc4; font-size: 12px; }
+.scr-progress-pct { color: #4db5f5; font-size: 14px; font-weight: 700; }
 
 /* Filter bar */
 .scr-filter-bar {
   display: flex; gap: 16px; padding: 8px 16px; background: var(--bg2);
   border-bottom: 1px solid var(--border); align-items: center; flex-wrap: wrap;
 }
-.scr-filter-bar label { font-size: 10px; color: #8b949e; text-transform: uppercase; margin-right: 4px; }
+.scr-filter-bar label { font-size: 10px; color: #a6acc4; text-transform: uppercase; margin-right: 4px; }
 .scr-filter-bar select, .scr-multi-btn {
-  background: #0d1117; color: #c9d1d9; border: 1px solid #30363d;
+  background: #080a1e; color: #d6daea; border: 1px solid #343a63;
   border-radius: 4px; padding: 4px 8px; font-size: 11px; cursor: pointer;
 }
 .scr-filter-grp { display: flex; align-items: center; gap: 4px; }
 .scr-multi-wrap { position: relative; display: inline-block; }
 .scr-multi-btn { min-width: 130px; text-align: left; }
 .scr-multi-drop {
-  position: absolute; top: 100%; left: 0; background: #161b22;
-  border: 1px solid #30363d; border-radius: 4px; padding: 4px 0;
+  position: absolute; top: 100%; left: 0; background: #0f1230;
+  border: 1px solid #343a63; border-radius: 4px; padding: 4px 0;
   max-height: 240px; overflow-y: auto; z-index: 100; min-width: 200px;
   display: none; box-shadow: 0 4px 12px rgba(0,0,0,0.4);
 }
 .scr-multi-drop.open { display: block; }
 .scr-multi-drop label {
   display: flex; align-items: center; gap: 6px; padding: 4px 10px;
-  font-size: 11px; color: #c9d1d9; cursor: pointer; text-transform: none;
+  font-size: 11px; color: #d6daea; cursor: pointer; text-transform: none;
 }
-.scr-multi-drop label:hover { background: #21262d; }
-.scr-multi-drop input[type=checkbox] { accent-color: #58a6ff; }
+.scr-multi-drop label:hover { background: #1b1f40; }
+.scr-multi-drop input[type=checkbox] { accent-color: #4db5f5; }
 .scr-filter-count {
-  font-size: 10px; color: #8b949e; margin-left: auto;
+  font-size: 10px; color: #a6acc4; margin-left: auto;
 }
 
 /* Sort indicators */
 .scr-table th { cursor: pointer; user-select: none; white-space: nowrap; }
-.scr-table th:hover { color: #58a6ff; }
+.scr-table th:hover { color: #4db5f5; }
 .sort-ind { margin-left: 3px; font-size: 9px; opacity: 0.5; }
-.sort-ind.active { opacity: 1; color: #58a6ff; }
+.sort-ind.active { opacity: 1; color: #4db5f5; }
 
 /* Finviz fundamentals grid */
 .fv-grid {
@@ -2312,82 +2492,82 @@ async def index():
 }
 @media (max-width: 900px) { .fv-grid { grid-template-columns: repeat(2, 1fr); } }
 .fv-card {
-  background: #161b22; border: 1px solid #21262d; border-radius: 6px;
+  background: #0f1230; border: 1px solid #1b1f40; border-radius: 6px;
   padding: 10px 12px; font-size: 12px;
 }
 .fv-card-title {
-  font-weight: 700; color: #8b949e; text-transform: uppercase;
+  font-weight: 700; color: #a6acc4; text-transform: uppercase;
   font-size: 10px; letter-spacing: 0.5px; margin-bottom: 8px;
-  padding-bottom: 4px; border-bottom: 1px solid #21262d;
+  padding-bottom: 4px; border-bottom: 1px solid #1b1f40;
 }
 .fv-row {
   display: flex; justify-content: space-between; padding: 2px 0;
-  color: #c9d1d9;
+  color: #d6daea;
 }
-.fv-row span:first-child { color: #8b949e; }
+.fv-row span:first-child { color: #a6acc4; }
 
 /* Options Flow */
 .of-section { margin: 16px 0; }
 .of-tabs { display: flex; gap: 8px; margin-bottom: 12px; }
 .of-tab { padding: 4px 12px; border-radius: 4px; font-size: 11px; cursor: pointer;
-  background: #21262d; color: #8b949e; border: 1px solid #30363d; }
-.of-tab.active { background: var(--accent, #1f6feb); color: #fff; border-color: var(--accent, #1f6feb); }
+  background: #1b1f40; color: #a6acc4; border: 1px solid #343a63; }
+.of-tab.active { background: var(--accent, #1478be); color: #fff; border-color: var(--accent, #1478be); }
 .of-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 @media (max-width: 900px) { .of-charts { grid-template-columns: 1fr; } }
-.of-chart-box { background: #161b22; border: 1px solid #21262d; border-radius: 6px; padding: 12px; }
-.of-chart-title { font-size: 12px; font-weight: 700; color: #c9d1d9; margin-bottom: 8px; text-align: center; }
+.of-chart-box { background: #0f1230; border: 1px solid #1b1f40; border-radius: 6px; padding: 12px; }
+.of-chart-title { font-size: 12px; font-weight: 700; color: #d6daea; margin-bottom: 8px; text-align: center; }
 .of-bar-row { display: flex; align-items: center; gap: 4px; margin: 2px 0; font-size: 10px; }
-.of-bar-label { width: 50px; text-align: right; color: #8b949e; flex-shrink: 0; }
+.of-bar-label { width: 50px; text-align: right; color: #a6acc4; flex-shrink: 0; }
 .of-bar-wrap { flex: 1; display: flex; height: 16px; position: relative; }
 .of-bar-call { background: rgba(63,185,80,0.6); height: 100%; border-radius: 2px 0 0 2px; position: relative; cursor: pointer; }
 .of-bar-put { background: rgba(248,81,73,0.6); height: 100%; border-radius: 0 2px 2px 0; position: relative; cursor: pointer; }
 .of-bar-call:hover { background: rgba(63,185,80,0.9); }
 .of-bar-put:hover { background: rgba(248,81,73,0.9); }
 .of-bar-tip { display: none; position: absolute; top: -28px; left: 50%; transform: translateX(-50%);
-  background: #161b22; border: 1px solid #30363d; border-radius: 4px; padding: 2px 6px;
-  font-size: 10px; color: #c9d1d9; white-space: nowrap; z-index: 5; pointer-events: none; }
+  background: #0f1230; border: 1px solid #343a63; border-radius: 4px; padding: 2px 6px;
+  font-size: 10px; color: #d6daea; white-space: nowrap; z-index: 5; pointer-events: none; }
 .of-bar-call:hover .of-bar-tip, .of-bar-put:hover .of-bar-tip { display: block; }
 .of-stats { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
-.of-stat { background: #161b22; border: 1px solid #21262d; border-radius: 6px; padding: 8px 14px;
+.of-stat { background: #0f1230; border: 1px solid #1b1f40; border-radius: 6px; padding: 8px 14px;
   font-size: 12px; }
-.of-stat-label { font-size: 10px; color: #8b949e; text-transform: uppercase; margin-bottom: 2px; }
+.of-stat-label { font-size: 10px; color: #a6acc4; text-transform: uppercase; margin-bottom: 2px; }
 .of-stat-val { font-weight: 700; font-size: 14px; }
 .of-stat-val.bullish { color: #3fb950; }
 .of-stat-val.bearish { color: #f85149; }
-.of-stat-val.neutral { color: #c9d1d9; }
-.of-progress { width: 100%; height: 3px; background: #21262d; border-radius: 2px; overflow: hidden; margin: 8px 0; }
-.of-progress-bar { height: 100%; background: linear-gradient(90deg, #1f6feb, #58a6ff); width: 0%;
+.of-stat-val.neutral { color: #d6daea; }
+.of-progress { width: 100%; height: 3px; background: #1b1f40; border-radius: 2px; overflow: hidden; margin: 8px 0; }
+.of-progress-bar { height: 100%; background: linear-gradient(90deg, #1478be, #4db5f5); width: 0%;
   transition: width 0.3s; animation: of-load 1.5s ease-in-out infinite; }
 @keyframes of-load { 0% { opacity: 0.6; } 50% { opacity: 1; } 100% { opacity: 0.6; } }
 .of-pcr-table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 8px; }
-.of-pcr-table th { text-align: left; padding: 4px 8px; color: #8b949e; font-size: 10px;
-  text-transform: uppercase; border-bottom: 1px solid #21262d; }
-.of-pcr-table td { padding: 4px 8px; color: #c9d1d9; border-bottom: 1px solid rgba(33,38,45,0.5); }
+.of-pcr-table th { text-align: left; padding: 4px 8px; color: #a6acc4; font-size: 10px;
+  text-transform: uppercase; border-bottom: 1px solid #1b1f40; }
+.of-pcr-table td { padding: 4px 8px; color: #d6daea; border-bottom: 1px solid rgba(27,31,64,0.5); }
 
 /* Ticker Analysis overlays */
 .ta-overlay {
-  position:absolute; z-index:10; background:rgba(13,17,23,0.92);
-  border:1px solid #30363d; border-radius:6px; padding:8px 10px;
+  position:absolute; z-index:10; background:rgba(8,10,30,0.92);
+  border:1px solid #343a63; border-radius:6px; padding:8px 10px;
   font-size:11px; backdrop-filter:blur(8px); max-height:340px; overflow-y:auto;
 }
 .ta-overlay-left { left:8px; top:8px; min-width:210px; }
 .ta-overlay-right { right:8px; top:8px; min-width:240px; }
-.ta-overlay h4 { margin:0 0 6px; font-size:11px; color:#8b949e; text-transform:uppercase; letter-spacing:0.5px; }
+.ta-overlay h4 { margin:0 0 6px; font-size:11px; color:#a6acc4; text-transform:uppercase; letter-spacing:0.5px; }
 .ta-row { display:flex; justify-content:space-between; padding:1px 0; }
-.ta-row .lbl { color:#8b949e; }
+.ta-row .lbl { color:#a6acc4; }
 .ta-row .val { font-weight:600; }
-.ta-divider { border-top:1px solid #21262d; margin:4px 0; }
+.ta-divider { border-top:1px solid #1b1f40; margin:4px 0; }
 .ta-corr-tbl { width:100%; border-collapse:collapse; }
-.ta-corr-tbl th { font-size:9px; color:#8b949e; text-transform:uppercase; padding:2px 4px; text-align:right; }
+.ta-corr-tbl th { font-size:9px; color:#a6acc4; text-transform:uppercase; padding:2px 4px; text-align:right; }
 .ta-corr-tbl th:first-child { text-align:left; }
 .ta-corr-tbl td { padding:1px 4px; text-align:right; font-size:11px; font-variant-numeric:tabular-nums; }
-.ta-corr-tbl td:first-child { text-align:left; color:#8b949e; }
+.ta-corr-tbl td:first-child { text-align:left; color:#a6acc4; }
 .ta-pivot-wrap { max-width:900px; margin:0; padding:0 0 16px; }
 .ta-pivot-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-.ta-pcard { background:#161b22; border:1px solid #21262d; border-radius:6px; padding:10px 14px; }
+.ta-pcard { background:#0f1230; border:1px solid #1b1f40; border-radius:6px; padding:10px 14px; }
 .ta-pcard h4 { margin:0 0 6px; font-size:12px; }
 .ta-prow { display:flex; justify-content:space-between; font-size:11px; padding:2px 0; }
-.ta-prow .lbl { color:#8b949e; }
+.ta-prow .lbl { color:#a6acc4; }
 /* 横向两指滑动不再触发浏览器前进/后退手势(本 PWA 用 tab 导航,从不需要 swipe-back)。
    → Risk/Heatmap/Digest 等宽表格横滑只滚动表格,不会"右滑后退"跳回主屏。 */
 html, body { overscroll-behavior-x: none; }
@@ -2398,22 +2578,17 @@ html, body { overscroll-behavior-x: none; }
     # PWA: inject manifest link and theme-color into <head>
     pwa_head = """
     <link rel="manifest" href="/static/manifest.json">
-    <meta name="theme-color" content="#0d1117">
+    <meta name="theme-color" content="#080a1e">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="ZEUS">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <link rel="apple-touch-icon" href="/static/icon-192.png">
-    <!-- Browser-tab favicon: inline SVG with money emoji so it renders sharp
-         at any size, no extra request, and works without a static image. -->
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20100%20100%22%3E%3Ctext%20y%3D%22.9em%22%20font-size%3D%2290%22%3E%F0%9F%92%B0%3C%2Ftext%3E%3C%2Fsvg%3E">
+    <link rel="icon" type="image/png" href="/static/icon-192.png">
     <!-- Interface language (zt / ztt) for the page scripts below; zeus.js translates the rest -->
     <script src="/static/zeus_lang.js"></script>
-    <!-- Timestamp formatter: must load before inline JS that calls _dlFmt.
-         Single source of truth for "always-local-time" formatting. -->
-    <script src="/static/dl_time_fmt.js"></script>
     <!-- 📈 大盘图(digest 子 tab)蜡烛引擎: 定义 window.MarketChart(IIFE, 不自动跑) -->
-    <script src="/static/market_chart.js?v=5"></script>
+    <script src="/static/market_chart.js?v=7"></script>
     <!-- 这里原来引 /static/ta_filters.js 来驱动 heatmap 的 window.taFilterApi。
          9f8c6d3 按用户「反馈没用」删掉了 heatmap 工具栏的 #taFilterDD/#taPresetBar 两个
          容器, 但引入标签留下了 —— ta_filters.js 的 init() 找不到容器就
@@ -2422,7 +2597,8 @@ html, body { overscroll-behavior-x: none; }
          (注: 此注释内不要出现字面的脚本标签 —— 会让"抽 script 块逐块 node --check"
           这套校验流程把注释当成代码块, 误报语法错。) -->
 """
-    html = html.replace("</head>", pwa_head + "</head>")
+    # the shared look (colors, icons, buttons) comes after the page's own <style>
+    html = html.replace("</head>", pwa_head + '<link rel="stylesheet" href="/static/zeus_ui.css"><script src="/static/zeus_ui.js"></script>' + "</head>")
 
     # PWA: inject service worker registration + auto-update check before </body>
     sw_script = """
@@ -2451,14 +2627,9 @@ if ('serviceWorker' in navigator) {
 """
     html = html.replace("</body>", sw_script + '<link rel="stylesheet" href="/static/zeus.css"><script src="/static/zeus.js"></script>' + "</body>")
 
-    # Add live bar HTML after <div class="main">
+    # When the quotes last came in, in the header of the position detail
     live_bar_html = """
-    <!-- Live status bar -->
-    <div class="live-bar" id="liveBar">
-      <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-      <span class="stock-price" id="livePrice"></span>
-      <span class="last-update" id="lastUpdate">Connecting...</span>
-    </div>
+      <div class="live-bar" id="liveBar"><span class="last-update" id="lastUpdate"></span></div>
 """
     html = html.replace('<!-- Legs detail -->', live_bar_html + '    <!-- Legs detail -->')
 
@@ -2470,27 +2641,27 @@ if ('serviceWorker' in navigator) {
   <div class="top-nav-tabs" id="topNavTabs">
   <div class="top-nav-tab active" data-tab="positions" onclick="switchTopTab('positions')">Positions</div>
   <!-- --- heatmap --- -->
-  <div class="top-nav-tab" data-tab="heatmap" onclick="switchTopTab('heatmap')">🎯 选股</div>
+  <div class="top-nav-tab" data-tab="heatmap" onclick="switchTopTab('heatmap')">选股</div>
   <!-- --- /heatmap --- -->
   <!-- TA Screener 已并入 Heatmap(🔎 工具栏 TA 筛选 + 点格子开单票详情 overlay); 独立 TA tab 已删 -->
-  <div class="top-nav-tab" data-tab="digest" onclick="switchTopTab('digest')">📋 Digest</div>
+  <div class="top-nav-tab" data-tab="digest" onclick="switchTopTab('digest')">Digest</div>
   <!-- 2026-07-30: 市场判断 tab 内容 re-parent 到 🎯 选股, 顶栏入口隐藏(tab-mbrief panel 保留作为源头) -->
   <div class="top-nav-tab" data-tab="mbrief" onclick="switchTopTab('mbrief')" style="display:none">🧭 市场判断</div>
-  <div class="top-nav-tab" data-tab="events" onclick="switchTopTab('events')">📅 Events</div>
+  <div class="top-nav-tab" data-tab="events" onclick="switchTopTab('events')">Events</div>
   <!-- Benzinga tab 已移除: Today/History→Digest(Pre-market), Market Events→Events -->
   <div class="top-nav-tab" data-tab="journal" onclick="switchTopTab('journal')">Trade Journal <span id="dl-pending-badge" style="display:none;background:#f85149;color:#fff;border-radius:10px;padding:1px 6px;font-size:10px;font-weight:700;margin-left:4px"></span></div>
-  <div class="top-nav-tab" data-tab="paper" onclick="switchTopTab('paper')">🧪 模拟盘</div>
-  <div class="top-nav-tab" data-tab="backtest" onclick="switchTopTab('backtest')">📈 回测</div>
+  <div class="top-nav-tab" data-tab="paper" onclick="switchTopTab('paper')">模拟盘</div>
+  <div class="top-nav-tab" data-tab="backtest" onclick="switchTopTab('backtest')">回测</div>
   <!-- Strategy Builder / Screener / Options 量稳定性 tab 已在 2026-07-30 轻量化重构里删除 -->
   </div>
   <div class="top-nav-right">
     <button id="powerPill" class="privacy-btn" onclick="togglePowerLive()" title="电源模式" style="font-size:11px;font-weight:700;display:none"></button>
-    <button id="aiPauseBtn" class="privacy-btn" onclick="event.stopPropagation();toggleAiPause();return false;" title="暂停定时 AI(选股/叙事)" style="font-size:11px;font-weight:700">AI</button>
-    <button id="muteBtn" class="privacy-btn" onclick="toggleMute()" title="静音所有通知(止盈/异动/风险/AI持仓)" style="font-size:15px">&#128276;</button>
-    <button id="trStatusBtn" class="privacy-btn" onclick="trStatusToggle()" title="翻译源:当前用哪家 / 为什么别家不行 / 手动测试" style="font-size:13px">&#127760;<span id="trStatusCur" style="font-size:10px;margin-left:3px;color:#8b949e"></span></button>
-    <button id="privacyBtn" class="privacy-btn" onclick="togglePrivacy()" title="Toggle Privacy Mode">&#128065;</button>
+    <button id="aiPauseBtn" class="privacy-btn" onclick="event.stopPropagation();toggleAiPause();return false;" title="暂停定时 AI(选股/叙事)">AI</button>
+    <button id="muteBtn" class="privacy-btn" onclick="toggleMute()" title="静音所有通知(止盈/异动/风险/AI持仓)"><i class="zi zi-bell"></i></button>
+    <button id="trStatusBtn" class="privacy-btn" onclick="trStatusToggle()" title="翻译源:当前用哪家 / 为什么别家不行 / 手动测试"><i class="zi zi-globe"></i><span id="trStatusCur" style="font-size:11px;font-weight:500"></span></button>
+    <button id="privacyBtn" class="privacy-btn" onclick="togglePrivacy()" title="Toggle Privacy Mode"><i class="zi zi-eye"></i></button>
     <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-    <div id="trStatusPanel" style="display:none;position:fixed;top:48px;right:12px;z-index:2000;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px 12px;width:344px;max-height:80vh;overflow:auto;box-shadow:0 8px 24px rgba(0,0,0,.5);font-size:12px"></div>
+    <div id="trStatusPanel" style="display:none;position:fixed;top:48px;right:12px;z-index:2000;background:#080a1e;border:1px solid #343a63;border-radius:8px;padding:10px 12px;width:344px;max-height:80vh;overflow:auto;box-shadow:0 8px 24px rgba(0,0,0,.5);font-size:12px"></div>
   </div>
 </div>
 <!-- ⚠ 全局仓位告警条:未挂 90% 止盈 GTC + 今日到期(由 loadMissingGtc 60s 填,默认隐藏)
@@ -2510,291 +2681,447 @@ __HISTORY_NEWS_HTML__
 <!-- --- heatmap --- -->
 __HEATMAP_HTML__
 <!-- --- /heatmap --- -->
-<!-- 🧭 市场判断: 消息坏度 vs 价格已反映 + 大跌概率(带历史基准率) + 三层支撑 + 逐板块 -->
-<div id="tab-mbrief" class="top-tab-panel" style="overflow-y:auto;padding:14px 20px">
-  <div id="mbHeader" style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
-    <strong style="color:#e6edf3;font-size:15px">🧭 市场判断</strong>
-    <span style="color:#6e7681;font-size:11px">消息坏度 vs 价格已反映 · 不给方向标签, 给概率与证伪条件</span>
-    <span style="flex:1"></span>
-    <span id="mbMeta" style="color:#6e7681;font-size:11px"></span>
-    <button id="mbRunBtn" onclick="mbRun(true)"
-      style="background:#238636;color:#fff;border:none;padding:5px 14px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">🔄 重新分析</button>
-  </div>
-  <div id="mbSubNav" style="display:flex;gap:2px;margin-bottom:12px">
-    <button data-mb="brief" onclick="mbSub('brief')" style="background:#1f6feb;color:#fff;border:none;padding:5px 14px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">🧭 市场判断</button>
-    <button data-mb="rot" onclick="mbSub('rot')" style="background:transparent;color:#8b949e;border:1px solid #30363d;padding:5px 14px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">🔄 行业轮动</button>
-    <button data-mb="opt" onclick="mbSub('opt')" style="background:transparent;color:#8b949e;border:1px solid #30363d;padding:5px 14px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">🎲 期权情绪</button>
-  </div>
-  <div id="mbBody"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
-  <div id="mbRotPane" style="display:none">
-    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-      <span style="color:#8b949e;font-size:11px">排序周期</span>
-      <select id="igHorizon" onchange="igRender()" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 8px;font-size:11px">
-        <option value="m1" selected>短期(1个月)</option>
-        <option value="m3">中期(3个月)</option>
-        <option value="m6">长期(6个月)</option>
-        <option value="y1">超长(1年)</option>
-      </select>
-      <label style="color:#8b949e;font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer">
-        <input type="checkbox" id="igHideEtf" onchange="igRender()"> 隐藏 ETF 组</label>
-      <label style="color:#8b949e;font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer"
-        title="图里只画涨跌 ≥3% 的组 —— 贴近 0 的组画出来是看不见的细线, 表格仍显示全部">
-        <input type="checkbox" id="igOnlyBig" onchange="igRender()"> 图只看显著(≥3%)</label>
-      <span style="flex:1"></span>
-      <span id="igMeta" style="color:#6e7681;font-size:11px"></span>
-      <button onclick="igRefresh()" id="igRefreshBtn" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:4px 12px;font-size:11px;cursor:pointer">🔄 重拉数据</button>
+<!-- 大盘判断: 消息坏度 vs 价格已反映 + 大跌概率(带历史基准率) + 三层支撑 + 逐板块; 行业轮动; 期权情绪。
+     reorgTabs moves these blocks into the Picker (#hmSubMbriefHost). One toolbar serves all three views:
+     [data-for] shows a control only in the view that uses it. -->
+<div id="tab-mbrief" class="top-tab-panel" style="overflow-y:auto">
+  <style>
+    html.zs-lang-bi #mbHeader select.zin { max-width:150px; text-overflow:ellipsis; }
+    @media (min-width:901px) and (max-width:1500px) { html.zs-lang-bi #mbHeader [data-for] [data-zs-en]::after { content:none; } }
+    @media (min-width:901px) and (max-width:1400px) { html.zs-lang-bi #mbSubNav [data-zs-en]::after { content:none; } }      /* keeps the bar on one line */
+    @media (max-width:600px) { html.zs-lang-bi #mbHeader [data-zs-en]::after, html.zs-lang-bi #mbHeader[data-zs-en]::after { content:none; } }
+    #mbHeader [data-for] { display:none; }
+    #mbHeader[data-mb="brief"] [data-for="brief"], #mbHeader[data-mb="rot"] [data-for="rot"], #mbHeader[data-mb="opt"] [data-for="opt"], #mbHeader[data-mb="flow"] [data-for="flow"] { display:contents; }
+    .mb-ck { display:inline-flex; align-items:center; gap:6px; color:var(--text2); font-size:12px; white-space:nowrap; cursor:pointer; }
+    #mbBody, #mbRotPane, #mbOptPane, #mbFlowPane { flex:1; min-height:0; overflow-y:auto; box-sizing:border-box; padding:16px 20px 28px; color:var(--text2); font-size:13px; line-height:1.65; }
+    /* a main part and a side panel (data-zside): each scrolls by itself, so the divider's buttons stay in view.
+       Below 760 px the panel goes under or above the main part and the whole page scrolls */
+    .mb-page > aside { border-top:1px solid var(--line); padding-top:18px; }
+    @media (min-width:760px) {
+      #mbBody, #mbFlowPane { overflow:hidden; padding:0; }
+      #flBody, .mb-page, .fl { height:100%; }
+      .mb-page > *, .fl > :not(.zside-bar) { overflow-y:auto; box-sizing:border-box; padding:16px 20px 28px; }
+      .mb-page > .zside-bar { overflow:visible; padding:0; }
+      .mb-page > aside { border-top:0; padding-top:16px; }
+    }
+    .mb-page p { margin:0; max-width:92ch; }
+    .mb-sec { padding:0 0 20px; }
+    .mb-sec + .mb-sec { padding-top:18px; border-top:1px solid var(--line); }
+    .mb-sec h3 { margin:0 0 8px; color:var(--text); font-size:14px; font-weight:600; }
+    .mb-sec h3 .n { margin-left:8px; color:var(--text3); font-size:12px; font-weight:400; }
+    .mb-lead { color:var(--text); font-size:15px; line-height:1.7; }
+    .mb-small { margin-top:8px !important; color:var(--text3); font-size:12px; }
+    .mb-odds { display:grid; grid-template-columns:auto minmax(80px,360px) auto auto; gap:8px 14px; align-items:center; margin-bottom:12px; justify-content:start; }
+    .mb-odds b { color:var(--text); font-size:15px; font-weight:600; text-align:right; font-variant-numeric:tabular-nums; }
+    .mb-odds .r { color:var(--text3); font-size:12px; }
+    .mb-bar { height:8px; border-radius:4px; background:var(--line); overflow:hidden; }
+    .mb-bar i { display:block; height:100%; border-radius:4px; background:#7d848e; }
+    .mb-cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:16px 28px; }
+    .mb-cols h4 { margin:0 0 4px; color:var(--text); font-size:13px; font-weight:600; }
+    .mb-cols h4 span { margin-left:8px; color:var(--text2); font-weight:400; }
+    .mb-cols h4 .big { margin:0 8px 0 0; color:var(--text); font-size:20px; font-weight:600; font-variant-numeric:tabular-nums; }
+    .mb-warn { display:flex; gap:8px; margin-top:12px; color:var(--text); }
+    .mb-warn.act { align-items:center; margin:0 0 16px; }
+    .mb-warn .zi { margin-top:3px; color:var(--yellow); }
+    .mb-k { color:var(--text3); }
+    .mb-y, .mb-t .nm small.mb-y { color:var(--yellow); }
+    .mb-kv { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:7px 12px; font-size:12px; line-height:1.45; }
+    .mb-kv .v { color:var(--text); font-weight:600; text-align:right; font-variant-numeric:tabular-nums; }
+    .mb-kv .s { color:var(--text3); font-size:11px; }
+    .mb-ul { margin:0; padding-left:16px; }
+    .mb-ul li { margin-bottom:5px; }
+    .mb-ul li::marker { color:var(--text3); }
+    /* tables of the three views */
+    .mb-t { width:100%; border-collapse:collapse; font-size:12px; line-height:1.5; }
+    .mb-t th { padding:7px 10px; color:var(--text2); font-size:12px; font-weight:500; text-align:left; white-space:nowrap; border-bottom:1px solid var(--border); background:var(--bg); }
+    .mb-t td { padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+    .mb-t.one td { vertical-align:middle; white-space:nowrap; }
+    .mb-t.one tr:hover td { background:var(--bg2); }
+    .mb-t th:first-child, .mb-t td:first-child { padding-left:0; }
+    .mb-t .r { text-align:right; font-variant-numeric:tabular-nums; }
+    .mb-t th.on { color:var(--text); }
+    .mb-t .nm { color:var(--text); font-weight:600; white-space:nowrap; }
+    .mb-t .nm small, .mb-t td small { display:block; color:var(--text3); font-size:11px; font-weight:400; }
+    .mb-t.one .nm small { display:inline; margin-left:6px; }
+    .mb-pc { display:inline-flex; align-items:center; gap:8px; }
+    .mb-pc .mb-bar { width:56px; height:6px; }
+    .mb-pc b { min-width:34px; color:var(--text); font-weight:500; text-align:right; font-variant-numeric:tabular-nums; }
+    .mb-pc.hi i { background:var(--yellow); }
+    .mb-sq { display:inline-block; width:8px; height:8px; margin-right:7px; border-radius:2px; }
+    .mb-scroll { overflow-x:auto; }
+    /* big option trades: bullish tickers | bearish tickers | the trades of the chosen one */
+    .fl { display:flex; }
+    @media (max-width:759px) { .fl { flex-direction:column-reverse; } }      /* the trades open above the two lists */
+    .fl-main, .fl > aside { container-type:inline-size; }
+    .fl-two { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:0 28px; align-items:start; }
+    .fl h3 { display:flex; align-items:baseline; gap:8px; margin:0 0 8px; color:var(--text); font-size:14px; font-weight:600; }
+    .fl h3 .n { color:var(--text3); font-size:12px; font-weight:400; }
+    .fl-dn > h3 { justify-content:flex-end; }
+    .fl button.bb { width:100%; margin:0 0 4px; border:0; background:none; font:inherit; color:inherit; cursor:pointer; }
+    .fl button.bb:hover .t, .fl button.bb.sel .t { color:var(--blue); }
+    .fl button.bb.sel { box-shadow:inset 0 0 0 1px var(--blue); }
+    .fl .bb .t { min-width:52px; text-align:left; }
+    .fl .bb.dn .t { text-align:right; }
+    .fl-t { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; }
+    .fl-t th { padding:5px 8px; color:var(--text3); font-weight:400; text-align:left; white-space:nowrap; border-bottom:1px solid var(--line); }
+    .fl-t td { padding:5px 8px; color:var(--text); white-space:nowrap; border-bottom:1px solid var(--line); cursor:pointer; }
+    .fl-t th.r, .fl-t td.r { text-align:right; }
+    .fl-t tr:hover td { background:var(--bg2); }
+    .fl-t tr.sel td { background:var(--sel); }
+    .fl-t .k { color:var(--text3); }
+    .fl-nums { display:flex; flex-wrap:wrap; align-items:center; gap:4px 18px; margin:6px 0 12px; font-size:12px; }
+    .fl-nums b { margin-left:5px; font-weight:600; font-variant-numeric:tabular-nums; }
+    .fl-nums b:not([class]) { color:var(--text); }
+    .fl > aside h3 .zb { align-self:center; height:24px; margin:-4px 0 -4px auto; flex:none; }
+    .fl-list { max-height:240px; overflow:auto; }
+    .fl > aside { padding-bottom:16px; margin-bottom:14px; border-bottom:1px solid var(--line); }
+    @media (max-width:759px) { .fl > aside:empty { display:none; } }      /* nothing chosen yet */
+    @media (min-width:760px) {       /* the graph stays, the list of trades under it scrolls */
+      .fl > aside { display:flex; flex-direction:column; margin:0; border-bottom:0; }
+      .fl > aside > * { flex:none; }
+      .fl > aside > .fl-list { flex:1 1 180px; min-height:180px; max-height:none; }
+    }
+    @container (max-width:560px) { .fl-two { gap:0 12px; } .fl .bb { padding:0 6px; gap:6px; } .fl .bb .n { display:none; } .fl .bb .t { min-width:0; } }
+    @container (max-width:420px) { .fl-two h3 .c { display:none; } .fl-t .k { display:none; } }
+    .ig-head { display:flex; flex-wrap:wrap; align-items:center; gap:4px 16px; margin-bottom:6px; font-size:12px; }
+    .ig-head b { color:var(--text); font-size:14px; font-weight:600; }
+    .ig-leg { display:flex; flex-wrap:wrap; gap:4px 14px; margin-left:auto; }
+    @media (max-width:900px) { .ig-leg { margin-left:0; flex-basis:100%; } }
+    #igTipBox { position:fixed; z-index:9999; display:none; pointer-events:none; max-width:min(430px,calc(100vw - 16px)); box-sizing:border-box; padding:10px 12px;
+      background:var(--bg2); border:1px solid var(--border); border-radius:var(--r); box-shadow:0 6px 20px rgba(0,0,0,.6); color:var(--text2); font-size:12px; line-height:1.6; font-variant-numeric:tabular-nums; }
+    #igTipBox b { color:var(--text); font-size:13px; font-weight:600; }
+    @media (max-width:560px) {
+      #mbBody, #mbRotPane, #mbOptPane, #mbFlowPane { padding:14px 14px 24px; }
+      /* dense: the percentage comes after the bar in the markup but belongs beside the label above it */
+      .mb-odds { grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; grid-auto-flow:row dense; }
+      .mb-odds .mb-bar { grid-column:1 / -1; width:100%; }
+      .mb-odds .r { grid-column:1 / -1; margin-bottom:8px; }
+      .mb-odds b { grid-column:2; }
+      .mb-t.one .nm { min-width:130px; white-space:normal; }
+    }
+  </style>
+  <div id="mbHeader" class="ztool" data-mb="brief">
+    <div id="mbSubNav" class="zseg">
+      <button data-mb="brief" class="active" onclick="mbSub('brief')">市场判断</button>
+      <button data-mb="rot" onclick="mbSub('rot')">行业轮动</button>
+      <button data-mb="opt" onclick="mbSub('opt')">期权情绪</button>
+      <button data-mb="flow" onclick="mbSub('flow')">期权大单</button>
     </div>
+    <span data-for="rot">
+      <select id="igHorizon" class="zin" onchange="igRender()" title="按哪个周期的涨跌排序" aria-label="按哪个周期的涨跌排序">
+        <option value="m1" selected>1 个月涨跌</option>
+        <option value="m3">3 个月涨跌</option>
+        <option value="m6">6 个月涨跌</option>
+        <option value="y1">1 年涨跌</option>
+      </select>
+      <label class="mb-ck"><input type="checkbox" id="igHideEtf" onchange="igRender()"><span>隐藏 ETF 组</span></label>
+      <label class="mb-ck" title="图里只画涨跌 ≥3% 的组 —— 贴近 0 的组画出来是看不见的细线, 表格仍显示全部">
+        <input type="checkbox" id="igOnlyBig" onchange="igRender()"><span>图里只画 3% 以上的</span></label>
+    </span>
+    <span data-for="opt">
+      <select id="opSortKey" class="zin" onchange="opRender()" title="按哪个百分位排序" aria-label="按哪个百分位排序">
+        <option value="atm_iv_pctl" selected>按 IV 百分位排序</option>
+        <option value="skew25_pctl">按偏斜百分位排序</option>
+        <option value="pc_vol_pctl">按 P/C 成交量百分位排序</option>
+        <option value="pc_oi_pctl">按 P/C 持仓百分位排序</option>
+      </select>
+      <label class="mb-ck"><input type="checkbox" id="opHideLow" checked onchange="opRender()"><span>隐藏低覆盖组</span></label>
+    </span>
+    <span data-for="flow">
+      <select id="flDate" class="zin" onchange="flLoad()" title="看哪一天的成交" aria-label="看哪一天的成交"></select>
+      <select id="flMin" class="zin" onchange="flLoad()" title="一笔至少多少钱" aria-label="一笔至少多少钱">
+        <option value="0" selected>金额：不限</option>
+        <option value="100000">一笔 $100K 以上</option>
+        <option value="500000">一笔 $500K 以上</option>
+        <option value="1000000">一笔 $1M 以上</option>
+        <option value="5000000">一笔 $5M 以上</option>
+      </select>
+      <select id="flDte" class="zin" onchange="flLoad()" title="离到期最多几天" aria-label="离到期最多几天">
+        <option value="" selected>到期：不限</option>
+        <option value="7">7 天内到期</option>
+        <option value="30">30 天内到期</option>
+        <option value="60">60 天内到期</option>
+        <option value="180">180 天内到期</option>
+      </select>
+      <input type="text" id="flQ" class="zin" style="width:92px" placeholder="搜代码" aria-label="搜代码" oninput="flRender()">
+      <button id="flClear" class="zb icon quiet" onclick="flClear()" title="清除所有筛选" aria-label="清除所有筛选" style="display:none"><i class="zi zi-close"></i></button>
+    </span>
+    <span class="sp"></span>
+    <span data-for="brief"><span id="mbMeta" class="note"></span>
+      <button id="mbRunBtn" class="zb" onclick="mbRun(true)"><i class="zi zi-refresh s"></i><span>重新分析</span></button></span>
+    <span data-for="rot"><span id="igMeta" class="note"></span>
+      <button id="igRefreshBtn" class="zb" onclick="igRefresh()"><i class="zi zi-refresh s"></i><span>重新下载日线</span></button></span>
+    <span data-for="opt"><span id="opMeta" class="note"></span>
+      <button id="opRefreshBtn" class="zb" onclick="opRefresh()"><i class="zi zi-refresh s"></i><span>加入新交易日</span></button></span>
+    <span data-for="flow"><span id="flMeta" class="note"></span>
+      <button id="flRefreshBtn" class="zb" onclick="flRefresh()"><i class="zi zi-refresh s"></i><span>更新成交</span></button></span>
+  </div>
+  <div id="mbBody"><div class="zempty">加载中…</div></div>
+  <div id="mbRotPane" style="display:none">
     <div id="igChart"></div>
-    <div id="igBody"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
+    <div id="igBody"><div class="zempty">加载中…</div></div>
   </div>
   <div id="mbOptPane" style="display:none">
-    <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
-      <span style="color:#8b949e;font-size:11px">排序</span>
-      <select id="opSortKey" onchange="opRender()" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:4px 8px;font-size:12px">
-        <option value="atm_iv_pctl" selected>IV 百分位(恐慌已定价多少)</option>
-        <option value="skew25_pctl">25Δ 偏斜百分位(避险需求)</option>
-        <option value="pc_vol_pctl">P/C 成交量百分位</option>
-        <option value="pc_oi_pctl">P/C 持仓百分位</option>
-      </select>
-      <label style="color:#8b949e;font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer">
-        <input type="checkbox" id="opHideLow" checked onchange="opRender()"> 隐藏低覆盖组
-      </label>
-      <span id="opMeta" style="color:#6e7681;font-size:11px"></span>
-      <button onclick="opRefresh()" id="opRefreshBtn" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:4px 10px;font-size:11px;cursor:pointer">🔄 汇总新交易日</button>
-    </div>
-    <div style="color:#6e7681;font-size:11px;line-height:1.6;margin-bottom:10px;padding:8px 10px;background:#0d1117;border:1px solid #21262d;border-radius:6px">
-      读 EOD 全链(20-60 DTE, 与你自己的持仓周期对齐)。<b style="color:#8b949e">只看百分位, 不看绝对值</b> ——
-      有的票常年 IV 30%、有的常年 90%, 绝对值之间没法比; 「在自己历史里排第几」才可读。<br>
-      <b style="color:#8b949e">IV 百分位 = 坏消息已经被定价了多少</b>:
-      高位 = 已经贵了(这时追空常是接盘); 低位 = 真出事的话没有保护。
-      <span style="color:#565f6a">偏斜 = 25Δ put IV 减 25Δ call IV, 正值越大说明下跌保护被抢得越凶。
-      本页只陈述"贵不贵/偏不偏", 不给方向标签 —— 高 put 量可能是看空, 也可能是持股买保险或卖 put 收钱, 成交量本身分不出来。</span>
-    </div>
-    <div id="opBody"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
+    <p style="margin:0 0 12px;max-width:110ch"><b style="color:var(--text);font-weight:600">IV 百分位 = 坏消息已经被定价了多少</b><span>：高说明期权已经贵了，低说明真出事时没有保护。这里只跟自己的历史比，也不判断方向。</span></p>
+    <div id="opBody"><div class="zempty">加载中…</div></div>
   </div>
+  <div id="mbFlowPane" style="display:none"><div id="flBody"><div class="zempty">加载中…</div></div></div>
 </div>
 
-<div id="tab-events" class="top-tab-panel" style="overflow-y:auto;padding:14px">
-  <div id="evSubNav" style="display:flex;gap:2px;margin-bottom:12px">
-    <button data-ev="cal" onclick="evNav('cal')" style="background:#1f6feb;color:#fff;border:1px solid #1f6feb;padding:6px 16px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600">📅 财报日历</button>
+<div id="tab-events" class="top-tab-panel">
+  <div id="evSubNav" class="zsub">
+    <button data-ev="cal" class="active" onclick="evNav('cal')"><i class="zi zi-calendar"></i>财报日历</button>
     <!-- 异动期权 tab 用户不用,先注释掉(后端 15min 抓取未动,仅隐藏入口;要恢复取消注释即可)
-    <button data-ev="me_option_activity" onclick="evNav('me_option_activity')" style="background:transparent;color:#8b949e;border:1px solid #30363d;padding:6px 16px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600">⚡ 异动期权</button>
+    <button data-ev="me_option_activity" onclick="evNav('me_option_activity')"><i class="zi zi-bolt"></i>异动期权</button>
     -->
-    <button data-ev="me_corp" onclick="evNav('me_corp')" style="background:transparent;color:#8b949e;border:1px solid #30363d;padding:6px 16px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600">📋 企业事件</button>
-    <button data-ev="sec" onclick="evNav('sec')" style="background:transparent;color:#8b949e;border:1px solid #30363d;padding:6px 16px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600">📄 SEC 文件</button>
-    <!-- 📡 风险雷达: 从 Positions 移来的独立 modal(openRiskRadar 已 re-parent 到 body, 任何 tab 可弹) -->
-    <button onclick="openRiskRadar()" title="风险雷达:今日新闻风险 + 未来30天事件密度 + landmine 日历" style="background:transparent;color:#58a6ff;border:1px solid #30363d;padding:6px 16px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600;margin-left:auto">📡 风险雷达</button>
+    <button data-ev="me_corp" onclick="evNav('me_corp')"><i class="zi zi-briefcase"></i>企业事件</button>
+    <button data-ev="sec" onclick="evNav('sec')"><i class="zi zi-file"></i>SEC 文件</button>
+    <!-- 风险雷达: 从 Positions 移来的独立 modal(openRiskRadar 已 re-parent 到 body, 任何 tab 可弹) -->
+    <button class="ev-radar" onclick="openRiskRadar()" title="风险雷达:今日新闻风险 + 未来30天事件密度 + landmine 日历"><i class="zi zi-radar"></i>风险雷达</button>
   </div>
-  <div id="evCalPane">
-    <div style="text-align:center;color:#8b949e;padding:60px">Loading events…</div>
-  </div>
+  <div id="evCalPane" class="ev-pane"></div>
   __SEC_PANE_HTML__
-  <!-- Market Events：运行时把 Benzinga 的 #bzMarketEvents re-parent 进来,5 类由 evNav 驱动 -->
-  <div id="evMarketEvents" style="display:none;height:calc(100vh - 175px)"></div>
+  <!-- Market Events：运行时把 Benzinga 的 #bzMarketEvents re-parent 进来,由 evNav 驱动 -->
+  <div id="evMarketEvents" class="ev-pane" style="display:none"></div>
 </div>
 <div id="ev-tooltip"></div>
-<div id="tab-digest" class="top-tab-panel" style="overflow-y:auto;padding:14px 20px">
-  <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap;position:sticky;top:0;background:#0d1117;padding:6px 0;z-index:5">
-    <span style="font-size:18px;font-weight:700;color:#e6edf3">📋 Digest</span><span style="font-size:11px;color:#6e7681;margin-left:-6px">Benzinga · Finviz · WSJ · MarketWatch</span>
-    <button class="dg-mode active" data-mode="today" onclick="digestMode('today')">📡 今天</button>
-    <button class="dg-mode" data-mode="cal" onclick="digestMode('cal')">📅 日历/历史</button>
-    <button class="dg-mode" data-mode="premarket" onclick="digestMode('premarket')">🌅 Pre-market</button>
-    <button class="dg-mode" data-mode="like" onclick="digestMode('like')">❤️ 喜欢</button>
-    <button class="dg-mode" data-mode="chart" onclick="digestMode('chart')">📈 大盘图</button>
-    <span id="digestMeta" style="font-size:12px;color:#8b949e;margin-left:8px"></span>
-  </div>
-
-
-  <!-- 本日筛选 · compact 单行: 源 chip(Benzinga / Finviz / WSJ / MarketWatch) + 必读/AI + 分类下拉 + 情绪 + ticker -->
-  <div id="digestInDayBar" style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-bottom:10px;font-size:11px">
-    <span id="digestSourceChips" style="display:flex;gap:3px;flex-wrap:wrap"></span>
-    <span style="width:1px;height:16px;background:#30363d;margin:0 4px"></span>
-    <button class="df-chip dg-mustread" onclick="digestMustRead()" title="只看必读(票池强 catalyst / 大宏观)">⭐必读</button>
-    <button class="df-chip dg-fvai" onclick="digestFvai()" title="只看 finviz AI「为何异动」(读每日库; 配日历看历史)" style="color:#a371f7;border-color:#a371f766">✦AI</button>
-    <select id="dgChanSel" onchange="digestChan(this.value)" title="按 benzinga 分类筛选" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer">
-      <option value="">🗂 分类 ▾</option>
-      <option value="Analyst Ratings">评级</option>
-      <option value="Price Target">目标价</option>
-      <option value="Earnings">财报</option>
-      <option value="WIIM">WIIM</option>
-      <option value="Movers">异动</option>
-      <option value="Trading Ideas">交易点子</option>
-      <option value="M&amp;A">并购</option>
-      <option value="IPOs">IPO</option>
-      <option value="Cryptocurrency">加密</option>
-      <option value="Economics">宏观</option>
-    </select>
-    <span style="width:1px;height:16px;background:#30363d;margin:0 4px"></span>
-    <button class="df-chip dg-sentf" data-sv="pos" onclick="digestSent('pos')" style="color:#3fb950;border-color:#2c5">▲多</button>
-    <button class="df-chip dg-sentf" data-sv="neg" onclick="digestSent('neg')" style="color:#f85149;border-color:#a33">▼空</button>
-    <button class="df-chip dg-sentf" data-sv="neu" onclick="digestSent('neu')">●中</button>
-    <button class="df-chip dg-sentf" data-sv="any" onclick="digestSent('any')">有情绪</button>
-    <span style="width:1px;height:16px;background:#30363d;margin:0 4px"></span>
-    <input type="text" id="digestInTk" class="df-in" placeholder="🔍 ticker" style="width:80px">
-    <button class="df-pill" onclick="digestInTicker()" title="按 ticker 筛选(Enter 也行)">筛</button>
-    <button class="df-pill" onclick="digestInClear()" title="清空分类/情绪/ticker 筛选" style="color:#f85149;border-color:#f8514966">清除</button>
-    <span id="digestInDayInfo" style="color:#9cc3ff;margin-left:auto;font-style:italic"></span>
-  </div>
-
-  <!-- 今天：常驻 WS → SSE 实时推送，目录列表+点开展开 -->
-  <div id="digestPaneToday">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:12px">
-      <span id="digestLiveDot" style="width:8px;height:8px;border-radius:50%;background:#3fb950;box-shadow:0 0 6px #3fb950"></span>
-      <span id="digestTodayStatus" style="color:#8b949e">连接中…</span>
-      <span style="margin-left:auto;display:flex;gap:5px;align-items:center;flex-wrap:wrap">
-        <!-- 视图状态组 -->
-        <button class="df-pill dg-wl-btn" onclick="digestToggleWatchlist()" title="只看清单内 ticker 的新闻(= heatmap 手维护 ~160 票 universe, 默认开; 今天/日历/历史 同一 toggle)">🔖 只看清单</button>
-        <button class="df-pill dg-dn-btn" onclick="digestToggleDenoise()" title="默认过滤掉标题噪音 (3 Stocks to Buy / What's Going On / Options Swing / 花哨叙事), 与「只看清单」独立可组合">✨ 去噪</button>
-        <button id="dgReadHideBtn" class="df-pill" onclick="digestMarkAllRead()" title="把当前可见的全部标为已读并隐藏(仅今天有效, 过夜自动重置; 新 push 进来的算未读, 仍显示)" style="background:#1a7f37;color:#fff;border-color:#2ea043">✓ 标已读</button>
-        <button id="dgReadShowBtn" class="df-pill" onclick="digestShowAllRead()" title="显示全部(把已读的也显示出来)" style="display:none">👁 显示全部</button>
-        <span style="width:1px;height:18px;background:#30363d;margin:0 3px"></span>
-        <!-- 展开控制组 -->
-        <button class="df-pill" onclick="digestExpandAll('digestTodayList',true)" title="全部展开卡片">⇊ 展开</button>
-        <button class="df-pill" onclick="digestExpandAll('digestTodayList',false)" title="全部收起卡片">⇈ 收起</button>
-        <span style="width:1px;height:18px;background:#30363d;margin:0 3px"></span>
-        <!-- 主动作组:AI/Tickers/刷新 (「🚀开前30」2026-08-06 删, 双语源已移除) -->
-        <button class="df-pill" onclick="digestAiSummary()" title="用最便宜的 Haiku 把当前显示的标题合并相似 + 中文速读" style="background:#6e40c9;color:#fff;border-color:#8957e5">🤖 AI总结</button>
-        <button id="dgTkToggleBtn" class="df-pill" onclick="digestTkViewToggle()" title="按 ticker 新闻数排行,点 ticker 看该窗口全部新闻(可切 1/3/7/30 天)" style="background:#1f6feb;color:#fff;border-color:#1f6feb">📊 Tickers</button>
-        <button id="dgPosToggleBtn" class="df-pill" onclick="digestPosViewToggle()" title="只看当前持仓 tickers 的新闻(持仓从 TastyTrade 实时拉, 持仓变了 news 也跟着变)" style="background:#238636;color:#fff;border-color:#2ea043">💼 持仓 news</button>
-        <button class="df-pill" onclick="digestTodayLoad(true)" title="手动刷新">🔄</button>
-      </span>
+<div id="tab-digest" class="top-tab-panel">
+  <div class="dg-top">
+    <div class="zsub" role="tablist">
+      <button class="dg-mode active" data-mode="today" onclick="digestMode('today')">今天</button>
+      <button class="dg-mode" data-mode="report" onclick="digestMode('report')" title="开盘前的一页新闻：隔夜大事、期货、盘前涨跌、今天的数据和财报">早报</button>
+      <button id="dgTkToggleBtn" class="dg-mode" data-mode="tickers" onclick="digestTkViewToggle()" title="按新闻条数给股票排名，点一只看它的全部新闻">热门股票</button>
+      <button id="dgPosToggleBtn" class="dg-mode" data-mode="positions" onclick="digestPosViewToggle()" title="只看你现在持仓的股票的新闻，持仓变了新闻也跟着变">我的持仓</button>
+      <button class="dg-mode" data-mode="cal" onclick="digestMode('cal')">日历</button>
+      <button class="dg-mode" data-mode="premarket" onclick="digestMode('premarket')">盘前</button>
+      <button class="dg-mode" data-mode="like" onclick="digestMode('like')">喜欢</button>
+      <button class="dg-mode" data-mode="chart" onclick="digestMode('chart')">大盘图</button>
     </div>
-    <div id="digestTodayList" class="dg-list"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
+    <div class="dg-stat">
+      <button id="dgBzNote" data-no-i18n class="dg-note" onclick="window.zeusOpenSettings &amp;&amp; zeusOpenSettings('news')" data-in="today cal tickers positions" style="display:none"></button>
+      <button id="dgFeedNote" data-no-i18n class="dg-note warn" onclick="_digestFeedsRetry(this)" data-in="today cal" style="display:none"></button>
+      <span id="digestLiveDot" data-in="today"></span>
+      <span id="digestTodayStatus" data-in="today"></span>
+      <span id="digestMeta" data-in="cal"></span>
+      <span id="mcAsOf" data-no-i18n data-in="chart"></span>
+      <button id="dgRefreshBtn" class="zb icon quiet" onclick="digestRefresh()" title="刷新" data-in="today report tickers positions cal like chart"><i class="zi zi-refresh"></i></button>
+    </div>
+  </div>
 
-    <!-- 💼 持仓 news 子视图 (嵌在"今天"里, 通过 dgPosToggleBtn 切换) -->
-    <div id="digestPanePositions" style="display:none">
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-        <span style="font-size:13px;color:#e6edf3;font-weight:600">💼 持仓 news</span>
-        <span id="digestPosMeta" style="color:#6e7681;font-size:11px"></span>
-        <span style="margin-left:auto;display:flex;gap:4px;align-items:center">
-          <span style="color:#7c8590;font-size:11px;margin-right:4px">时间</span>
-          <button class="dg-pos-day active" data-days="1" onclick="digestPosDays(1)">今天</button>
-          <button class="dg-pos-day" data-days="3" onclick="digestPosDays(3)">3天</button>
-          <button class="dg-pos-day" data-days="7" onclick="digestPosDays(7)">7天</button>
-          <button class="dg-pos-day" data-days="30" onclick="digestPosDays(30)">30天</button>
-        </span>
+  <!-- 今天和日历共用的筛选条。点亮 = 正在筛;来源一家都没点亮 = 全部来源 -->
+  <div id="digestInDayBar" class="ztool" data-in="today cal">
+    <button id="dgFiltBtn" class="zb" onclick="digestFiltersToggle()" aria-expanded="false"><i class="zi zi-filter s"></i><span>筛选</span></button>
+    <span class="dg-fg dg-more">
+      <span id="digestSourceChips" class="dg-fg"></span>
+      <span class="dg-sep"></span>
+      <button class="zb dg-fvai" aria-pressed="false" onclick="digestFvai()" title="只看 Finviz 的 AI 解读：这只股票为什么动">AI 解读</button>
+      <select id="dgChanSel" class="zin" onchange="digestChan(this.value)" title="按 Benzinga 的新闻分类筛选">
+        <option value="">分类</option>
+        <option value="Analyst Ratings">评级</option>
+        <option value="Price Target">目标价</option>
+        <option value="Earnings">财报</option>
+        <option value="WIIM">WIIM</option>
+        <option value="Movers">异动</option>
+        <option value="Trading Ideas">交易点子</option>
+        <option value="M&amp;A">并购</option>
+        <option value="IPOs">IPO</option>
+        <option value="Cryptocurrency">加密</option>
+        <option value="Economics">宏观</option>
+      </select>
+      <select id="dgSentSel" class="zin" onchange="digestSent(this.value)" title="按新闻的情绪标签筛选">
+        <option value="">情绪</option>
+        <option value="pos">看多</option>
+        <option value="neg">看空</option>
+        <option value="neu">中性</option>
+        <option value="any">有情绪</option>
+      </select>
+    </span>
+    <input type="search" id="digestInTk" class="zin" placeholder="代码或关键词" autocomplete="off" spellcheck="false" oninput="digestInTyped()" title="输入股票代码只看它的新闻；输入别的词就在标题里找">
+    <span class="dg-fg">
+      <span class="dg-sep"></span>
+      <button class="zb dg-mustread" aria-pressed="false" onclick="digestMustRead()" title="只看必读：清单里股票的强催化新闻和大的宏观新闻">必读</button>
+      <button class="zb dg-wl-btn" aria-pressed="true" onclick="digestToggleWatchlist()" title="只看清单里股票的新闻（清单 = 热力图里的那些股票），大的宏观新闻照样留着。今天和日历共用这个开关">只看清单</button>
+      <button class="zb dg-dn-btn" aria-pressed="true" onclick="digestToggleDenoise()" title="去掉标题党，例如「3 只该买的股票」「发生了什么」。可以和「只看清单」一起开">去噪</button>
+    </span>
+    <button id="dgClearBtn" class="zb quiet" onclick="digestInClear()" title="清掉来源、必读、分类、情绪和关键词" style="display:none">清除</button>
+    <span class="sp"></span>
+    <span id="digestInDayInfo"></span>
+    <button id="dgReadShowBtn" class="zb quiet" onclick="digestShowAllRead()" title="把标为已读的也显示出来" style="display:none" data-in="today"></button>
+    <button id="dgReadHideBtn" class="zb icon quiet" onclick="digestMarkAllRead()" title="把现在看得到的全部标为已读并隐藏；之后新来的照常显示" data-in="today"><i class="zi zi-check"></i></button>
+    <button class="zb icon quiet" onclick="digestExpandAll('',true)" title="在列表里展开每条新闻的正文"><i class="zi zi-unfold"></i></button>
+    <button class="zb icon quiet" onclick="digestExpandAll('',false)" title="收起所有正文"><i class="zi zi-fold"></i></button>
+    <button id="dgAiBtn" class="zb icon quiet" onclick="digestAiSummary()" title="AI 总结：把现在显示的标题合并成一段中文速读"><i class="zi zi-spark"></i></button>
+  </div>
+
+  <div class="ztool" data-in="tickers">
+    <button id="digestTkBackBtn" class="zb" onclick="digestTkBack()"><i class="zi zi-back s"></i>返回排行</button>
+    <span class="zseg">
+      <button class="dg-tk-day active" data-days="1" onclick="digestTkDays(1)">今天</button>
+      <button class="dg-tk-day" data-days="3" onclick="digestTkDays(3)">3 天</button>
+      <button class="dg-tk-day" data-days="7" onclick="digestTkDays(7)">7 天</button>
+      <button class="dg-tk-day" data-days="30" onclick="digestTkDays(30)">30 天</button>
+    </span>
+    <input type="search" id="digestTkFind" class="zin" placeholder="查一只股票" autocomplete="off" spellcheck="false" style="width:120px">
+    <span class="sp"></span>
+    <span id="digestTkTitle" class="lbl"></span>
+    <span id="digestTkStatus" class="note"></span>
+  </div>
+
+  <div class="ztool" data-in="positions">
+    <span class="zseg">
+      <button class="dg-pos-day active" data-days="1" onclick="digestPosDays(1)">今天</button>
+      <button class="dg-pos-day" data-days="3" onclick="digestPosDays(3)">3 天</button>
+      <button class="dg-pos-day" data-days="7" onclick="digestPosDays(7)">7 天</button>
+      <button class="dg-pos-day" data-days="30" onclick="digestPosDays(30)">30 天</button>
+    </span>
+    <span class="sp"></span>
+    <span id="digestPosMeta" class="lbl"></span>
+  </div>
+
+  <div id="dgRepBar" class="ztool" data-in="report">
+    <button id="dgRepPrev" class="zb icon" onclick="digestReportStep(1)" title="更早的一份"><i class="zi zi-left"></i></button>
+    <select id="dgRepDay" class="zin" data-no-i18n onchange="digestReportLoad(this.value)"></select>
+    <button id="dgRepNext" class="zb icon" onclick="digestReportStep(-1)" title="更新的一份"><i class="zi zi-right"></i></button>
+    <span id="dgRepNote" data-no-i18n role="status"></span>
+    <span class="sp"></span>
+    <a id="dgRepOpen" class="zb quiet" target="_blank" rel="noopener" title="在新窗口打开，可以打印或者存下来"><i class="zi zi-external s"></i><span>单独打开</span></a>
+    <button id="dgRepRun" class="zb" data-no-i18n onclick="digestReportRun()"></button>
+  </div>
+
+  <div class="ztool" data-in="like">
+    <span id="digestLikeCount" class="lbl"></span>
+    <span class="sp"></span>
+    <button id="dgLikeClearBtn" class="zb" onclick="digestClearLikes()"><i class="zi zi-trash s"></i>清空</button>
+  </div>
+
+  <div id="mcSymBar" class="ztool" data-in="chart">
+    <span class="zseg">
+      <button class="mc-sym active" data-sym="SPY" onclick="MarketChart.setSymbol('SPY')">SPY</button>
+      <button class="mc-sym" data-sym="QQQ" onclick="MarketChart.setSymbol('QQQ')">QQQ</button>
+    </span>
+    <span class="dg-sep"></span>
+    <button id="mcSMABtn" class="zb on" onclick="MarketChart.toggleSMA()" title="50 日和 200 日均线">均线</button>
+    <button id="mcVolBtn" class="zb on" onclick="MarketChart.toggleVol()">成交量</button>
+    <button id="mcPivBtn" class="zb on" onclick="MarketChart.togglePivots()" title="标出大的转折点，点三角看是什么消息推动的">转折点</button>
+    <span class="dg-sep"></span>
+    <button class="zb" onclick="MarketChart.resetZoom()" title="回到最近 120 天">最近</button>
+    <button class="zb" onclick="MarketChart.fitAll()" title="显示全部历史">全部历史</button>
+    <span class="sp"></span>
+    <span class="note">拖动平移，滚轮缩放，点一根看那天的新闻</span>
+  </div>
+
+  <!-- 左栏、阅读区、大盘图和盘前的右栏都能拖宽、隐藏、换边:data-zside,见 zeus_ui.js。名字记在用户的浏览器里,不要改 -->
+  <div id="digestMain" class="dg-main">
+    <!-- 左栏，三个视图共用一个宽度：热门股票的排行，持仓股票和条数，日历和跨天搜索 -->
+    <div id="digestSide" class="dg-side" data-in="tickers positions cal" data-zside="digest-side" data-zside-name="侧栏|Side panel" data-zside-w="300" data-zside-min="230" data-zside-max="520">
+      <div id="digestTkContent" class="dg-sidein" data-in="tickers"></div>
+      <div id="digestPosTickers" class="dg-sidein" data-in="positions"></div>
+      <div id="dgCalSide" class="dg-sidein" data-in="cal">
+        <div class="dg-sidebox">
+          <div class="dg-line">
+            <button class="zb icon" onclick="digestStep(-1)" title="前一天"><i class="zi zi-left"></i></button>
+            <input type="date" id="digestDate" class="zin" onchange="digestDatePick(this.value)">
+            <button class="zb icon" onclick="digestStep(1)" title="后一天"><i class="zi zi-right"></i></button>
+            <button class="zb icon" id="dgCalToggle" onclick="digestCalFold()" title="日历和搜索"><i class="zi zi-calendar"></i></button>
+          </div>
+          <div id="digestCal" class="dg-fold"></div>
+        </div>
+        <div id="digestFilter" class="dg-sidebox dg-fold">
+          <h3>跨天搜索</h3>
+          <div class="dg-line"><input type="date" id="dfStart" class="zin" title="起始日期"><input type="date" id="dfEnd" class="zin" title="结束日期"></div>
+          <div class="dg-line">
+            <button class="zb" onclick="digestPreset(7)" style="flex:1">7 天</button>
+            <button class="zb" onclick="digestPreset(30)" style="flex:1">1 个月</button>
+            <button class="zb" onclick="digestPreset(90)" style="flex:1">3 个月</button>
+          </div>
+          <div class="dg-line"><input type="text" id="dfTicker" class="zin" placeholder="股票代码"><input type="text" id="dfChannel" class="zin" placeholder="分类" title="Benzinga 的分类名，例如 Analyst Ratings、Earnings、WIIM、Movers"></div>
+          <div class="dg-line"><input type="text" id="dfTitle" class="zin" placeholder="标题里有"><input type="text" id="dfBody" class="zin" placeholder="正文里有"></div>
+          <div class="dg-line">
+            <button class="zb" onclick="digestSearch()" style="flex:1"><i class="zi zi-search s"></i>搜索</button>
+            <button class="zb quiet" onclick="digestClearFilter()" title="清空搜索条件，回到按天浏览">清除</button>
+          </div>
+        </div>
       </div>
-      <div id="digestPosTickers" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:10px"></div>
-      <div id="digestPosList" class="dg-list"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
     </div>
 
-    <!-- 📊 Tickers 子视图 (嵌在"今天"里, 通过 dgTkToggleBtn 切换) -->
-    <div id="digestPaneTickers" style="display:none">
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-        <button id="digestTkBackBtn" onclick="digestTkBack()" class="df-pill" style="display:none;color:#58a6ff;border-color:#58a6ff">← 返回排行榜</button>
-        <span id="digestTkTitle" style="font-size:13px;color:#e6edf3;font-weight:600">按 ticker 新闻数排行</span>
-        <span style="margin-left:auto;display:flex;gap:4px;align-items:center">
-          <span style="color:#7c8590;font-size:11px;margin-right:4px">时间</span>
-          <button class="dg-tk-day active" data-days="1" onclick="digestTkDays(1)">今天</button>
-          <button class="dg-tk-day" data-days="3" onclick="digestTkDays(3)">3天</button>
-          <button class="dg-tk-day" data-days="7" onclick="digestTkDays(7)">7天</button>
-          <button class="dg-tk-day" data-days="30" onclick="digestTkDays(30)">30天</button>
-        </span>
-      </div>
-      <div id="digestTkStatus" style="color:#8b949e;font-size:12px;margin-bottom:8px"></div>
-      <div id="digestTkContent"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
-      <div id="digestTkList" class="dg-list" style="display:none"></div>
+    <!-- 今天：SSE 实时推送 -->
+    <div id="digestPaneToday" class="dg-pane" data-in="today">
+      <div id="digestTodayList" class="dg-list" role="list"></div>
     </div>
+
+    <!-- 早报：服务器画好的一页（news_report.py） -->
+    <div id="digestPaneReport" class="dg-pane" data-in="report">
+      <div id="dgReport" class="dg-report" data-no-i18n></div>
+    </div>
+
+    <!-- 热门股票：选中那只的新闻 -->
+    <div id="digestPaneTickers" class="dg-pane" data-in="tickers">
+      <div id="digestTkList" class="dg-list" role="list"></div>
+    </div>
+
+    <!-- 我的持仓：持仓股票的新闻 -->
+    <div id="digestPanePositions" class="dg-pane" data-in="positions">
+      <div id="digestPosList" class="dg-list" role="list"></div>
+    </div>
+
+    <!-- 日历：那天的新闻，或搜索结果 -->
+    <div id="digestPaneCal" class="dg-pane" data-in="cal">
+      <div id="digestContent" class="dg-list" role="list"></div>
+    </div>
+
+    <!-- 盘前：运行时把下面 #tab-benzinga 里的 #bzPremarketGroup 搬进来 -->
+    <div id="digestPanePremarket" class="dg-pane" data-in="premarket"></div>
+
+    <!-- 喜欢：服务端保存，跨天 -->
+    <div id="digestPaneLike" class="dg-pane" data-in="like">
+      <div id="digestLikeList" class="dg-list" role="list"></div>
+    </div>
+
+    <!-- 大盘图：SPY/QQQ 日线，右边是转折点清单或点中那天的新闻总结 -->
+    <div id="digestPaneChart" class="dg-pane" data-in="chart">
+      <div id="mcChartWrap" class="mc-wrap"><canvas id="mcChartCanvas"></canvas></div>
+      <aside id="mcSide" data-no-i18n class="dg-reader" data-zside="digest-chart" data-zside-name="数字和转折点|Numbers and turning points" data-zside-w="360" data-zside-min="260" data-zside-max="620"></aside>
+    </div>
+
+    <!-- 阅读区：点中的新闻；没点时是这份列表的概览 -->
+    <section id="digestReader" class="dg-reader" data-in="today tickers positions cal like" data-zside="digest-read" data-zside-name="阅读区|Reading pane" data-zside-min="260" data-zside-max="1000" tabindex="-1"></section>
   </div>
 
-  <!-- 日历/历史：日历 + 筛选 + 单日/搜索结果（点开展开） -->
-  <div id="digestPaneCal" style="display:none">
-    <div style="display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap">
-      <button onclick="digestStep(-1)" class="back-btn" title="前一天">&#8249;</button>
-      <input type="date" id="digestDate" onchange="digestDatePick(this.value)" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:4px 8px;font-size:12px">
-      <button onclick="digestStep(1)" class="back-btn" title="后一天">&#8250;</button>
-      <button class="df-pill dg-wl-btn" onclick="digestToggleWatchlist()" title="只看清单内 ticker 的新闻(= heatmap 手维护 ~160 票 universe, 默认开; 今天/日历/历史 同一 toggle)">🔖 只看清单</button>
-        <button class="df-pill dg-dn-btn" onclick="digestToggleDenoise()" title="默认过滤掉标题噪音 (3 Stocks to Buy / What's Going On / Options Swing / 花哨叙事), 与「只看清单」独立可组合">✨ 去噪</button>
-      <button class="df-pill" onclick="digestExpandAll('digestContent',true)">全部展开</button>
-      <button class="df-pill" onclick="digestExpandAll('digestContent',false)">全部收起</button>
-      <button class="df-pill" onclick="digestAiSummary()" title="用最便宜的 Haiku 总结这一天/当前筛选(ticker)的新闻;后台跑,可关窗口" style="background:#6e40c9;color:#fff;border-color:#8957e5">🤖 AI总结</button>
-      <button onclick="digestLoad((document.getElementById('digestDate')||{}).value, true)" class="back-btn" title="刷新">&#128260;</button>
-    </div>
-    <div id="digestFilter">
-      <span style="color:#8b949e">🔎 筛选</span>
-      <input type="date" id="dfStart" class="df-in" title="起始日期">
-      <span style="color:#6e7681">→</span>
-      <input type="date" id="dfEnd" class="df-in" title="结束日期">
-      <button class="df-pill" onclick="digestPreset(7)">7天</button>
-      <button class="df-pill" onclick="digestPreset(30)">1月</button>
-      <button class="df-pill" onclick="digestPreset(90)">3月</button>
-      <input type="text" id="dfTicker" class="df-in" placeholder="ticker" style="width:74px">
-      <input type="text" id="dfTitle" class="df-in" placeholder="标题含…" style="width:110px">
-      <input type="text" id="dfBody" class="df-in" placeholder="正文含…" style="width:110px">
-      <input type="text" id="dfChannel" class="df-in" placeholder="分类含…" style="width:100px" title="官方分类: Analyst Ratings / Earnings / WIIM / Movers …">
-      <button class="df-go" onclick="digestSearch()">搜索</button>
-      <button class="df-pill" onclick="digestClearFilter()" title="清空筛选，回到按天浏览">清除</button>
-    </div>
-    <div id="digestCal" style="margin-bottom:14px"></div>
-    <div id="digestContent" class="dg-list"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
-  </div>
-  <!-- Pre-market：运行时把 Benzinga 的 #bzPremarketGroup(Today/History) re-parent 进来 -->
-  <div id="digestPanePremarket" style="display:none"></div>
-
-  <!-- ❤️ 喜欢：收藏的新闻(服务端持久,跨已读/跨天),digestLikeLoad 渲染 -->
-  <div id="digestPaneLike" style="display:none">
-    <div style="display:flex;align-items:center;gap:10px;padding:8px 4px">
-      <span id="digestLikeCount" style="font-size:12px;color:#8b949e"></span>
-      <button onclick="digestClearLikes()" style="margin-left:auto;background:#21262d;color:#f85149;border:1px solid #30363d;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer">🗑 清空</button>
-    </div>
-    <div id="digestLikeList" class="dg-list"><div style="color:#8b949e;padding:40px;text-align:center">加载中…</div></div>
-  </div>
-
-  <!-- 📈 大盘图：SPY/QQQ 全历史日线蜡烛(自绘 canvas),点蜡烛→透明弹窗看那天 AI 新闻总结 -->
-  <div id="digestPaneChart" style="display:none">
-    <div id="mcSymBar" style="display:flex;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap">
-      <button class="df-chip mc-sym active" data-sym="SPY" onclick="MarketChart.setSymbol('SPY')" style="font-weight:700">SPY</button>
-      <button class="df-chip mc-sym" data-sym="QQQ" onclick="MarketChart.setSymbol('QQQ')" style="font-weight:700">QQQ</button>
-      <span style="width:1px;height:16px;background:#30363d;margin:0 4px"></span>
-      <button id="mcSMABtn" class="df-chip active" onclick="MarketChart.toggleSMA()" title="均线 MA50/MA200">MA</button>
-      <button id="mcVolBtn" class="df-chip active" onclick="MarketChart.toggleVol()" title="成交量">量</button>
-      <button id="mcPivBtn" class="df-chip active" onclick="MarketChart.togglePivots()" title="关节点(大转折) — 点▲▼看是什么消息导致的" style="color:#a371f7">📍 关节点</button>
-      <span style="width:1px;height:16px;background:#30363d;margin:0 4px"></span>
-      <button class="df-pill" onclick="MarketChart.resetZoom()" title="回到最近 ~120 天">↺ 复位</button>
-      <button class="df-pill" onclick="MarketChart.fitAll()" title="显示全部历史">⇔ 全览</button>
-      <button class="df-pill" onclick="MarketChart.refresh()" title="重新拉取日线(到最新交易日)">🔄</button>
-      <span style="color:#6e7681;font-size:11px;margin-left:auto">拖动平移 · 滚轮缩放 · 点蜡烛看当天新闻</span>
-    </div>
-    <div id="mcChartWrap" style="position:relative;width:100%;height:calc(100vh - 210px);min-height:420px;background:#0d1117;border:1px solid #21262d;border-radius:8px;overflow:hidden">
-      <canvas id="mcChartCanvas" style="display:block"></canvas>
-    </div>
-  </div>
-
-
+  <div id="dgSelBar" class="ztool" style="display:none"></div>
 </div>
 
-<div id="tab-benzinga" class="top-tab-panel" style="overflow-y:auto;padding:14px">
-  <!-- Pre-market group(Benzinga Today/History): 运行时 re-parent 进 Digest #digestPanePremarket -->
+<div id="tab-benzinga" class="top-tab-panel">
+  <!-- 盘前(Benzinga 的盘前评论,今天 / 往日):运行时搬进 Digest 的 #digestPanePremarket -->
   <div id="bzPremarketGroup">
-  <div id="bzSubNav" style="display:flex;gap:2px;margin-bottom:10px;align-items:center;flex-wrap:wrap">
-    <button class="bz-sub-pill active" data-bz="today" onclick="bzSubTab('today')" style="background:#1f6feb;color:#fff;border:none;padding:5px 14px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">📅 Today</button>
-    <button class="bz-sub-pill" data-bz="history" onclick="bzSubTab('history')" style="background:#21262d;color:#8b949e;border:1px solid #30363d;padding:5px 14px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">🗂 History</button>
-    <span style="margin-left:auto;display:flex;align-items:center;gap:8px">
-      <button onclick="bzRefresh()" id="bzRefreshBtn" style="background:#238636;color:#fff;border:none;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">🔄 Refresh</button>
-      <span id="bzStatus" style="color:#8b949e;font-size:11px"></span>
-    </span>
-  </div>
-
-  <div id="bzHistoryControls" style="display:none;flex-direction:column;gap:10px;margin-bottom:10px">
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <button onclick="bzCalNav(-1)" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px">‹</button>
-      <span id="bzCalMonthLabel" style="color:#e6edf3;font-size:13px;font-weight:600;min-width:140px;text-align:center"></span>
-      <button onclick="bzCalNav(1)" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px">›</button>
-      <button onclick="bzCalNav(0)" style="background:#161b22;color:#58a6ff;border:1px solid #30363d;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:11px">Today</button>
-      <span id="bzHistInfo" style="color:#8b949e;font-size:11px;margin-left:auto"></span>
+    <div id="bzSubNav" class="ztool">
+      <span class="zseg">
+        <button class="bz-sub-pill active" data-bz="today" onclick="bzSubTab('today')">最新</button>
+        <button class="bz-sub-pill" data-bz="history" onclick="bzSubTab('history')">往日</button>
+      </span>
+      <span id="bzStatus" class="note"></span>
+      <span class="sp"></span>
+      <button id="bzTransBtn" class="zb quiet" aria-pressed="false" onclick="bzTranslateToggle()" title="用 Google 网页翻译把这一页换成别的语言"><i class="zi zi-globe s"></i>整页翻译</button>
+      <button id="bzRefreshBtn" class="zb" onclick="bzRefresh()" title="重新去 Benzinga 抓一次，大约一分钟"><i class="zi zi-refresh s"></i>重新抓取</button>
     </div>
-    <div id="bzCalendar" style="display:grid;grid-template-columns:repeat(7,1fr);gap:4px;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:8px"></div>
-  </div>
-
-  <div id="bzTranslateBar" style="background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:8px;margin-bottom:12px">
-    <div style="color:#8b949e;font-size:11px;margin-bottom:4px">Google Translate — 切换语言看中文版本（widget 加载后）:</div>
-    <div id="google_translate_element"></div>
-  </div>
-
-  <div id="bzContent" style="color:#8b949e">Loading Benzinga snapshot…</div>
+    <div id="bzTranslateBar" style="display:none"><div id="google_translate_element"></div></div>
+    <div class="dg-main">
+      <div id="bzHistoryControls" class="dg-side" data-zside="digest-pre" data-zside-name="日历|Calendar" data-zside-w="300" data-zside-min="230" data-zside-max="520" hidden>
+        <div class="dg-sidebox">
+          <div class="dg-line">
+            <button class="zb icon" onclick="bzCalNav(-1)" title="上个月"><i class="zi zi-left"></i></button>
+            <span id="bzCalMonthLabel" class="dg-month"></span>
+            <button class="zb icon" onclick="bzCalNav(1)" title="下个月"><i class="zi zi-right"></i></button>
+            <button class="zb" onclick="bzCalNav(0)">本月</button>
+          </div>
+          <div id="bzCalendar" class="dg-days"></div>
+          <div id="bzHistInfo" class="dg-quiet" style="margin-top:8px"></div>
+        </div>
+      </div>
+      <div id="bzContent"></div>
+    </div>
   </div><!-- /bzPremarketGroup -->
   <!-- Market Events (IPO/M&A/增发/拆股/异动期权): 运行时 re-parent 进 Events #evMarketEvents -->
-  <div id="bzMarketEvents" style="display:none;height:calc(100vh - 175px)">
+  <div id="bzMarketEvents" style="display:none;height:100%">
     __ME_PANE_HTML__
   </div>
 
@@ -2806,148 +3133,318 @@ __HEATMAP_HTML__
 
 <!-- 📈 回测: the /backtest page in a frame, loaded the first time the tab opens -->
 <div id="tab-backtest" class="top-tab-panel" style="overflow:hidden">
-  <iframe id="backtestFrame" title="Backtest" style="border:0;width:100%;height:calc(100vh - 48px);display:block"></iframe>
+  <iframe id="backtestFrame" title="Backtest" style="border:0;width:100%;flex:1;min-height:0;display:block"></iframe>
 </div>
 
 <div id="tab-journal" class="top-tab-panel">
-  <!-- Outer sub-nav: 4 iframe-driven tabs + 1 Decision-Log tab -->
-  <div id="tj-sub-nav" style="display:flex;gap:2px;padding:6px 16px;background:#161b22;border-bottom:1px solid #30363d;align-items:center;flex-wrap:wrap">
-    <button class="tj-sub-pill active" data-tj="overview" onclick="tjSubTab('overview')">&#128202; Overview</button>
-    <button class="tj-sub-pill" data-tj="calendar" onclick="tjSubTab('calendar')">&#128197; Calendar</button>
-    <button class="tj-sub-pill" data-tj="alltrades" onclick="tjSubTab('alltrades')">&#128203; All Trades</button>
-    <button class="tj-sub-pill" data-tj="analysis" onclick="tjSubTab('analysis')">&#128269; Analysis</button>
-    <button class="tj-sub-pill" data-tj="ai" onclick="tjSubTab('ai')" style="color:#a371f7;font-weight:700">&#10022; AI 复盘</button>
-    <span style="color:#30363d;margin:0 4px">|</span>
-    <button class="tj-sub-pill" data-tj="decisions" onclick="tjSubTab('decisions')">&#128203; Decisions</button>
-    <span style="margin-left:auto;display:flex;align-items:center;gap:6px">
-      <button id="refreshJournalBtn" onclick="refreshJournal()" style="background:#1f6feb;color:#fff;border:none;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600">Refresh Trades</button>
-      <span class="status" id="journalStatus" style="color:#8b949e;font-size:11px"></span>
+  <!-- The first four drive the page in the frame, the last two show what follows it here -->
+  <div id="tj-sub-nav" class="zsub">
+    <button class="tj-sub-pill active" data-tj="overview" onclick="tjSubTab('overview')">概览</button>
+    <button class="tj-sub-pill" data-tj="calendar" onclick="tjSubTab('calendar')">日历</button>
+    <button class="tj-sub-pill" data-tj="alltrades" onclick="tjSubTab('alltrades')">全部交易</button>
+    <button class="tj-sub-pill" data-tj="analysis" onclick="tjSubTab('analysis')">交易分析</button>
+    <button class="tj-sub-pill" data-tj="ai" onclick="tjSubTab('ai')">AI 复盘</button>
+    <button class="tj-sub-pill" data-tj="decisions" onclick="tjSubTab('decisions')">决策记录</button>
+    <span class="tj-end">
+      <span class="status" id="journalStatus"></span>
+      <button id="refreshJournalBtn" class="zb" onclick="refreshJournal()" title="从券商重新下载成交"><i class="zi s zi-refresh"></i><span>更新成交</span></button>
     </span>
   </div>
 
-  <!-- View 1: original Trade Journal iframe (drives Overview / Trades Table / Calendar / Analysis) -->
+  <!-- View 1: the journal page (Overview, Calendar, All trades, Analysis) -->
   <iframe id="journalFrame" class="journal-frame" src="about:blank"
           style="display:block"></iframe>
 
-  <!-- View 2: Decision Log toolbar (only shown for decisions / stats sub-tabs) -->
-  <div id="dl-toolbar" style="display:none;padding:10px 20px;align-items:center;gap:12px;background:#161b22;border-bottom:1px solid #30363d;flex-wrap:wrap">
-    <button onclick="dlSync()" style="background:#1f6feb;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:700">&#128260; Sync from TastyTrade</button>
-    <button onclick="dlTestNotification()" style="background:#21262d;color:#d29922;border:1px solid #d2992266;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600">&#128276; Test Notification</button>
-    <span id="dl-status" style="color:#8b949e;font-size:12px"></span>
-    <div id="dl-decisions-only-filters" style="display:flex;align-items:center;gap:4px;margin-left:auto">
-      <span style="color:#8b949e;font-size:11px">Status:</span>
-      <button id="dl-st-pending" class="dl-pill" onclick="dlSetFilter('status','pending')">Pending</button>
-      <button id="dl-st-completed" class="dl-pill" onclick="dlSetFilter('status','completed')">Completed</button>
-      <button id="dl-st-all" class="dl-pill" onclick="dlSetFilter('status','all')">All</button>
-      <span style="color:#8b949e;font-size:11px;margin-left:10px">Kind:</span>
-      <button id="dl-k-all" class="dl-pill" onclick="dlSetFilter('kind','all')">All</button>
-      <button id="dl-k-active" class="dl-pill" onclick="dlSetFilter('kind','active')">🟢 Active</button>
-      <button id="dl-k-closed" class="dl-pill" onclick="dlSetFilter('kind','closed')">🔒 Closed</button>
-      <input id="dl-search" placeholder="Search ticker..." oninput="dlRender()" style="margin-left:10px;background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:4px 8px;border-radius:4px;font-size:12px;text-transform:uppercase">
+  <!-- View 2: decisions, the reasons behind every trade -->
+  <div id="dl-toolbar" class="ztool" style="display:none">
+    <span id="dl-decisions-only-filters">
+      <span class="zseg">
+        <button id="dl-st-pending" onclick="dlSetFilter('status','pending')"><span>待写</span> <span class="n"></span></button>
+        <button id="dl-st-completed" onclick="dlSetFilter('status','completed')"><span>已写</span> <span class="n"></span></button>
+        <button id="dl-st-all" onclick="dlSetFilter('status','all')"><span class="w"></span> <span class="n"></span></button>
+      </span>
+      <span class="zseg">
+        <button id="dl-k-all" onclick="dlSetFilter('kind','all')"><span class="w"></span></button>
+        <button id="dl-k-active" onclick="dlSetFilter('kind','active')">持仓中</button>
+        <button id="dl-k-closed" onclick="dlSetFilter('kind','closed')">已平仓</button>
+      </span>
+      <input id="dl-search" class="zin" placeholder="代码" oninput="dlRender()">
+    </span>
+    <span id="dl-status" class="note"></span>
+    <span class="sp"></span>
+    <button class="zb" onclick="dlSync()" title="把新成交变成待写的记录"><i class="zi s zi-refresh"></i>同步记录</button>
+    <button class="zb icon" onclick="dlTestNotification()" title="发一条测试通知"><i class="zi s zi-bell"></i></button>
+  </div>
+
+  <!-- The list, and beside it the trade being written. On a narrow window, and when a trade is
+       opened from another sub-tab, the same #dl-overlay covers the page instead. -->
+  <div id="dl-body">
+    <div id="dl-list" style="display:none" data-zside="journal-decisions" data-zside-name="交易列表|List of trades" data-zside-min="260" data-zside-max="640"></div>
+    <script>document.getElementById('dl-list').dataset.zsideW = Math.round(Math.min(560, Math.max(300, innerWidth * .31)));</script>
+    <div id="dl-overlay" onclick="if(event.target===this)dlCloseDrawer()" style="display:none">
+      <div id="dl-drawer"></div>
     </div>
   </div>
 
-  <!-- View 2a: Decisions sub-tab (DL trade list) -->
-  <div id="dl-list" style="display:none;flex:1;overflow-y:auto;padding:14px"></div>
-
-  <!-- View 3: ✦ AI 复盘 (claude -p Haiku 分析开/平单原因 + 常见错误 + 改进建议) -->
-  <div id="tj-ai-view" style="display:none;flex:1;overflow-y:auto;padding:18px 22px;background:#010409">
-    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
-      <button id="aiReviewBtn" onclick="aiReview()" style="background:#a371f7;color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:700">&#10022; 让 AI 复盘我的交易</button>
-      <span style="color:#8b949e;font-size:11px">用最便宜的 Haiku 分析你的开单/平单原因、常见错误、给改进建议(约 15 秒, 走订阅)</span>
-      <span id="aiReviewStatus" style="color:#6e7681;font-size:11px"></span>
+  <!-- View 3: AI review -->
+  <div id="tj-ai-view" style="display:none">
+    <div class="ztool">
+      <button id="aiReviewBtn" class="zb primary" onclick="aiReview()">让 AI 复盘</button>
+      <span id="aiReviewStatus" class="note"></span>
     </div>
-    <div id="aiReviewOut" style="color:#c9d1d9;font-size:13px;line-height:1.7;max-width:920px"></div>
+    <div id="aiReviewOut"></div>
+    <div id="aiRead"></div>
   </div>
 
-  <!-- View 2b: Stats sub-tab (analytics dashboard) -->
-  <div id="dl-stats-view" style="display:none;flex:1;overflow-y:auto;padding:14px">
-    <div style="text-align:center;color:#8b949e;padding:60px">Loading stats…</div>
-  </div>
-
-
-  <!-- Full-screen overlay drawer (kept globally available — used from Decisions sub-tab) -->
-  <div id="dl-overlay" onclick="if(event.target===this)dlCloseDrawer()"
-       style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.75)">
-    <div id="dl-drawer"
-         style="position:absolute;inset:24px;background:#0d1117;border:1px solid #30363d;border-radius:8px;overflow:hidden;display:grid;grid-template-rows:auto 1fr">
-    </div>
-  </div>
+  <!-- Kept for dlStatsLoad; its numbers now live in the frame's Analysis tab -->
+  <div id="dl-stats-view" style="display:none;flex:1;overflow-y:auto;padding:14px"></div>
 </div>
 <style>
-.dl-metric-pill { background:transparent; color:#8b949e; border:none; border-bottom:2px solid transparent; padding:6px 12px; cursor:pointer; font-size:11px; font-weight:600; }
-.dl-metric-pill:hover { color:#e6edf3; }
-.dl-metric-pill.active { color:#58a6ff; border-bottom-color:#1f6feb; }
-.tj-sub-pill { background:transparent; color:#8b949e; border:1px solid transparent; padding:6px 14px; border-radius:5px; cursor:pointer; font-size:12px; font-weight:600; }
-.tj-sub-pill:hover { color:#e6edf3; background:#21262d; }
+#tj-sub-nav .tj-end { margin-left:auto; display:flex; align-items:center; gap:10px; }
+#journalStatus { color:var(--text3); font-size:var(--fs-note); white-space:nowrap; max-width:46vw; overflow:hidden; text-overflow:ellipsis; }
+#journalStatus.old { color:var(--yellow); }
 
-/* Events calendar grid: three months side by side on wide screens, two or one when the
-   window is narrower, so a day is never too narrow to read its events */
-.ev-cal-months { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 560px), 1fr)); gap:14px; }
-.ev-cal-month { background:#0d1117; border:1px solid #30363d; border-radius:8px; padding:12px; }
-.ev-cal-month-title { font-size:14px; font-weight:700; color:#e6edf3; margin-bottom:10px; text-align:center; letter-spacing:.3px; }
-.ev-cal-grid { display:grid; grid-template-columns:repeat(7,1fr); gap:3px; }
-.ev-cal-dow { font-size:10px; font-weight:700; color:#8b949e; text-transform:uppercase; text-align:center; padding:4px 0; letter-spacing:.4px; }
-.ev-cal-blank { background:transparent; min-height:80px; }
-.ev-cal-day { background:#161b22; border:1px solid #21262d; border-radius:4px; padding:5px 6px; min-height:80px; display:flex; flex-direction:column; gap:2px; overflow:hidden; }
-.ev-cal-day.ev-cal-weekend { background:#0e1218; }
-.ev-cal-day.ev-cal-past { opacity:0.45; }
-.ev-cal-day.ev-cal-today { border-color:#1f6feb; box-shadow:0 0 0 1px #1f6feb44 inset; }
-.ev-cal-daynum { font-size:11px; font-weight:700; color:#8b949e; margin-bottom:2px; }
-.ev-cal-today .ev-cal-daynum { color:#58a6ff; }
-.ev-econ { font-size:9px; color:#3fb950; background:#0d3a1f44; border-left:2px solid #3fb950; padding:1px 4px; border-radius:2px; cursor:default; line-height:1.25; overflow:hidden; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
-.ev-earn-row { display:flex; flex-wrap:wrap; gap:2px; margin-top:2px; }
-.ev-earn { font-size:9px; font-weight:700; padding:1px 4px; border-radius:2px; cursor:default; line-height:1.2; }
-.ev-earn.ev-bmo { background:#1f3d5a; color:#79c0ff; border:1px solid #1f6feb55; }
-/* Floating tooltip — semi-transparent, follows the cursor */
-#ev-tooltip { position:fixed; z-index:99999; pointer-events:none; background:rgba(13,17,23,0.92); border:1px solid #58a6ff; border-radius:5px; padding:8px 10px; font-size:11px; color:#e6edf3; max-width:280px; line-height:1.5; box-shadow:0 4px 12px rgba(0,0,0,0.5); display:none; }
-#ev-tooltip .ev-tt-title { font-weight:700; color:#79c0ff; margin-bottom:3px; font-size:12px; }
-#ev-tooltip .ev-tt-row { color:#8b949e; }
-#ev-tooltip .ev-tt-row b { color:#e6edf3; font-weight:600; }
-#ev-tooltip .ev-tt-up { color:#3fb950; font-weight:700; }
-#ev-tooltip .ev-tt-down { color:#f85149; font-weight:700; }
-.ev-earn.ev-amc { background:#3a2d0d; color:#d29922; border:1px solid #5a481555; }
-.ev-earn.ev-other { background:#21262d; color:#8b949e; border:1px solid #30363d; }
-.tj-sub-pill.active { background:#1f6feb22; color:#58a6ff; border-color:#1f6feb; }
-.dl-pill { background:#161b22; color:#8b949e; border:1px solid #30363d; padding:4px 10px; border-radius:4px; cursor:pointer; font-size:11px; font-weight:500; }
-.dl-pill.active { background:#1f6feb; color:#fff; border-color:#1f6feb; font-weight:700; }
-.dl-row { background:#161b22; border:1px solid #30363d; border-radius:6px; padding:10px 14px; margin-bottom:8px; cursor:pointer; display:flex; align-items:center; gap:12px; }
-.dl-row:hover { background:#1c2230; }
-.dl-row.pending { border-left:3px solid #d29922; }
-.dl-row.completed { border-left:3px solid #3fb950; opacity:0.75; }
-.dl-chip { display:inline-flex; align-items:center; gap:3px; background:#21262d; color:#e6edf3; border:1px solid #30363d; border-radius:14px; padding:3px 10px; font-size:11px; cursor:pointer; user-select:none; margin:2px; }
-.dl-chip.active { background:#1f6feb; color:#fff; border-color:#1f6feb; }
-.dl-chip .x { color:#f85149; margin-left:3px; cursor:pointer; opacity:0.7; }
-.dl-chip .x:hover { opacity:1; }
-.dl-tpl-bar { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:8px; }
-.dl-tpl-btn { background:#21262d; color:#e6edf3; border:1px solid #30363d; border-radius:6px; padding:4px 10px; font-size:11px; cursor:pointer; white-space:nowrap; transition:.15s; }
-.dl-tpl-btn:hover { background:#30363d; border-color:#58a6ff; color:#58a6ff; }
-.dl-section { background:#161b22; border:1px solid #30363d; border-radius:5px; padding:8px 10px; margin-bottom:6px; }
-.dl-section-title { font-size:11px; font-weight:700; color:#e6edf3; margin-bottom:4px; text-transform:uppercase; letter-spacing:0.3px; }
-.dl-add-input { background:transparent; border:none; color:#58a6ff; font-size:11px; outline:none; padding:3px 6px; border-bottom:1px dashed #30363d; width:120px; }
-.dl-slider-row { display:flex; align-items:center; gap:8px; margin:3px 0; font-size:11px; }
-.dl-slider-row label { width:130px; color:#8b949e; }
-.dl-slider-row input[type=range] { flex:1; accent-color:#1f6feb; }
-.dl-slider-row .val { width:28px; text-align:right; font-weight:700; }
-.dl-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-.dl-readonly { background:#0d1117; border:1px solid #30363d; border-radius:5px; padding:8px 10px; font-size:11px; color:#8b949e; }
-.dl-readonly b { color:#e6edf3; }
-.dl-side .dl-section { padding:6px 8px; margin-bottom:4px; }
-.dl-side .dl-section-title { font-size:10px; margin-bottom:3px; }
-.dl-sub-pill { background:#161b22; color:#8b949e; border:1px solid #30363d; padding:5px 14px; border-radius:5px; cursor:pointer; font-size:12px; font-weight:600; }
-.dl-sub-pill.active { background:#1f6feb22; color:#58a6ff; border-color:#1f6feb; }
+/* Decisions: list on the left, the trade being written on the right */
+#dl-decisions-only-filters { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+#dl-toolbar .zseg .n { color:var(--text3); font-variant-numeric:tabular-nums; }
+#dl-toolbar .zseg .active .n { color:inherit; }
+#dl-search { width:110px; text-transform:uppercase; }
+#dl-search::placeholder { text-transform:none; }
+#dl-body { display:contents; }
+#dl-list { flex:1 1 auto; min-width:0; min-height:0; overflow:auto; container-type:inline-size; }
+.dl-docked #dl-body { display:flex; flex:1; min-height:0; }
+/* The list is a side panel (data-zside) while it is beside the trade. Anywhere else the row, its divider
+   and the keys [ and ] do not exist. */
+#tab-journal:not(.dl-docked) #dl-body { display:contents !important; }
+#tab-journal:not(.dl-docked) #dl-body > .zside-bar { display:none; }
+/* nothing beside it yet: the message takes the whole width, also when the list was hidden */
+.dl-docked #dl-body.alone > #dl-list { display:block !important; flex:1 !important; }
+.dl-docked #dl-body.alone > .zside-bar { display:none; }
+#dl-overlay { position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,.72); }
+#dl-drawer { position:absolute; inset:24px; display:flex; flex-direction:column; min-height:0; overflow:hidden; background:var(--bg);
+  border:1px solid var(--border); border-radius:var(--r2); font-size:var(--fs); color:var(--text); container-type:inline-size; }
+.dl-docked #dl-overlay { position:static; z-index:auto; flex:1; min-width:0; background:none; }
+.dl-docked #dl-drawer { position:static; height:100%; border:0; border-radius:0; }
+.dl-docked .dl-shut { display:none; }
+
+.dl-t { width:100%; border-collapse:collapse; font-size:12px; table-layout:fixed; }
+.dl-t th { position:sticky; top:0; z-index:1; height:30px; padding:0 10px; background:var(--bg2); color:var(--text2); font-weight:500; text-align:left;
+  white-space:nowrap; box-shadow:inset 0 -1px 0 var(--border); }
+.dl-t td { height:32px; padding:0 10px; border-bottom:1px solid var(--line); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--text2); }
+.dl-t .num { text-align:right; font-variant-numeric:tabular-nums; }
+.dl-t td.zpos { color:var(--green); }
+.dl-t td.zneg { color:var(--red); }
+.dl-t tbody tr { cursor:pointer; }
+.dl-t tbody tr:hover { background:var(--bg2); }
+.dl-t tbody tr.on { background:var(--sel); box-shadow:inset 2px 0 0 var(--blue); }
+.dl-t .sym { color:var(--text); font-weight:600; margin-right:8px; }
+.dl-t .st .zi { color:var(--text3); vertical-align:-2px; }
+.dl-merge { border:0; background:none; padding:0 8px 0 0; color:var(--blue); font:inherit; font-size:var(--fs-note); cursor:pointer; }
+.dl-merge:hover { text-decoration:underline; }
+@container (max-width: 640px) { .dl-t .wide { display:none; } }
+@container (max-width: 395px) { .dl-t .mid { display:none; } }
+
+.dl-head { display:flex; align-items:center; gap:10px; padding:10px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+.dl-head .n { font-size:var(--fs-title); font-weight:600; }
+.dl-head .m { color:var(--text2); font-size:12px; }
+.dl-head .sp { flex:1; }
+.dl-facts { display:flex; flex-wrap:wrap; gap:10px 28px; padding:10px 14px; border-bottom:1px solid var(--line); }
+.dl-facts .zfig .v { font-size:var(--fs-title); }
+.dl-two { flex:1; min-height:0; overflow-y:auto; }
+.dl-two.zside-row { overflow:hidden; }
+.dl-left { container-type:inline-size; }
+.zside-row > .dl-left { overflow-y:auto; }
+.dl-right { display:flex; flex-direction:column; min-height:0; min-width:0; }
+.dl-when { padding:8px 14px; color:var(--text2); font-size:12px; }
+#dl-tv { height:360px; }
+#dl-tv .none { padding:10px 14px; color:var(--text2); }
+.zside-row > .dl-right > #dl-tv { flex:1; height:auto; min-height:220px; }
+
+.dl-side { padding:4px 14px 12px; border-bottom:1px solid var(--line); }
+.dl-side-h { display:flex; align-items:center; gap:10px; padding:10px 0 6px; font-weight:600; }
+.dl-side-h .note { color:var(--text3); font-size:var(--fs-note); font-weight:400; }
+.dl-section { display:grid; grid-template-columns:104px minmax(0, 1fr); gap:4px 12px; padding:5px 0; align-items:start; }
+.dl-section-title { display:flex; align-items:center; gap:4px; min-height:26px; color:var(--text2); font-size:12px; }
+.dl-chips { display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
+.dl-chips.two { display:grid; grid-template-columns:1fr 1fr; }
+@container (max-width: 400px) { .dl-section { grid-template-columns:1fr; gap:0; } .dl-gs { grid-template-columns:repeat(2, minmax(0, 1fr)); } }
+.dl-chip { display:inline-flex; align-items:center; gap:5px; min-height:26px; padding:0 10px; border:1px solid var(--border); border-radius:var(--r);
+  background:transparent; color:var(--text2); font:inherit; font-size:12px; cursor:pointer; user-select:none; text-align:left; }
+.dl-chip:hover { color:var(--text); background:var(--bg3); }
+.dl-chip.active { background:var(--sel); color:var(--blue); border-color:var(--blue); }
+.dl-chip .x { display:inline-flex; color:var(--text3); }
+.dl-chip .x:hover { color:var(--red); }
+.dl-add-input { width:84px; height:26px; box-sizing:border-box; padding:0 8px; border:1px dashed var(--border); border-radius:var(--r); background:transparent;
+  color:var(--text); font:inherit; font-size:12px; outline:none; }
+.dl-add-input:focus { border-color:var(--blue); width:150px; }
+.dl-side .zin { width:100%; }
+.dl-side textarea.zin { height:auto; min-height:58px; padding:6px 9px; resize:vertical; line-height:1.5; display:block; }
+.dl-tpl { color:var(--blue); font-size:12px; border:0; background:none; padding:0; min-height:26px; cursor:pointer; margin-right:8px; }
+.dl-tpl:hover { text-decoration:underline; }
+.dl-gs { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:6px 10px; font-size:12px; padding-top:4px; }
+.dl-gs > label { display:flex; flex-direction:column; gap:2px; color:var(--text3); font-size:var(--fs-note); }
+.dl-gs b { color:var(--text); font-size:12px; font-weight:500; font-variant-numeric:tabular-nums; }
+.dl-gs .zin { text-align:right; padding:0 6px; }
+.dl-more { padding:10px 14px; }
+.dl-more h4 { margin:4px 0 4px; font-size:12px; font-weight:500; color:var(--text2); }
+.dl-shots { display:flex; gap:8px; overflow-x:auto; padding-bottom:8px; }
+.dl-shots > div { position:relative; flex:none; }
+.dl-shots img { display:block; height:84px; border:1px solid var(--border); border-radius:4px; }
+.dl-shots .zb { position:absolute; top:4px; right:4px; background:var(--bg2); }
+.dl-metrics { display:flex; align-items:center; gap:2px; padding:0 8px; border-top:1px solid var(--line); min-height:34px; overflow-x:auto; }
+.dl-metric-pill { height:34px; padding:0 9px; border:0; border-bottom:2px solid transparent; background:none; color:var(--text2); font:inherit; font-size:12px; cursor:pointer; white-space:nowrap; }
+.dl-metric-pill:hover { color:var(--text); }
+.dl-metric-pill.active { color:var(--text); border-bottom-color:var(--blue); }
+#dl-mtm-info { margin-left:auto; padding:0 6px; color:var(--text3); font-size:var(--fs-note); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#dl-metric-body { flex:0 0 auto; height:240px; overflow:hidden; }
+#dl-mtm-canvas { display:block; width:100%; height:100%; }
+#dl-mtm-table { width:100%; height:100%; overflow:auto; }
+
+/* AI review: one panel for each part of the text */
+#tj-ai-view { flex:1; min-height:0; flex-direction:column; overflow-y:auto; }
+#aiReviewOut { padding:14px 14px 10px; font-size:var(--fs); line-height:1.65; color:var(--text); }
+#aiReviewOut .zempty { min-height:180px; }
+.ai-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 560px), 1fr)); gap:10px; }
+.ai-grid .zpanel { padding-bottom:12px; }
+.ai-grid .b { padding:6px 14px 0; max-width:80ch; }
+.ai-grid h4 { margin:10px 0 2px; font-size:var(--fs); font-weight:600; }
+.ai-grid .li { margin:5px 0; padding-left:14px; text-indent:-14px; }
+.ai-grid .li::before { content:"–"; display:inline-block; width:14px; text-indent:0; color:var(--text3); }
+
+#aiRead { padding:0 14px 14px; }
+#aiRead .dl-t { margin-top:8px; }
+#aiRead col.c { width:220px; }
+@media (max-width:900px) { #aiRead .wide { display:none; } }
+@media (max-width:640px) { #aiRead .mid { display:none; } #aiRead col.c { width:170px; } }
+#aiRead .dl-t th { position:static; background:none; }
+
+@media (max-width: 760px) {
+  #dl-drawer { inset:0; border:0; border-radius:0; }
+  .dl-section { grid-template-columns:1fr; gap:0; }
+  .dl-gs { grid-template-columns:repeat(4, minmax(0, 1fr)); }
+  #tj-sub-nav .tj-end #refreshJournalBtn span { display:none; }
+}
+
+/* Events. Every sub-page fills the window under the sub-tabs; only its lists scroll. */
+#tab-events { overflow:hidden; }
+#evSubNav .ev-radar { margin-left:auto; }
+.ev-pane { flex:1; min-height:0; min-width:0; display:flex; flex-direction:column; }
+.ev-warn { color:var(--yellow); }
+.ev-status { flex:1 1 120px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text3); font-size:var(--fs-note); }
+.ev-status.err { color:var(--yellow); }
+.ztool .note.ev-old { color:var(--yellow); }
+.ev-busy .zi-refresh { animation:ev-spin 1s linear infinite; }
+@keyframes ev-spin { to { transform:rotate(360deg); } }
+/* the calendar: one row per week from this week on, so the next two months are on the first
+   screen; weekdays share the width and a weekend stays narrow, so a day is never too narrow to
+   read its events */
+.ev-cal-body { flex:1; min-height:0; }          /* the list on the right is a side panel (data-zside in zeus_ui.js) */
+.ev-cal-months { --ev-we:30px; min-width:0; overflow-y:auto; display:flex; flex-direction:column; container-type:inline-size; }
+.ev-cal-months.ev-wknd { --ev-we:minmax(0,.7fr); }
+.ev-cal-dows, .ev-cal-grid { display:grid; grid-template-columns:repeat(5, minmax(0,1fr)) repeat(2, var(--ev-we)); }
+.ev-cal-dows { position:sticky; top:0; z-index:2; background:var(--bg2); border-bottom:1px solid var(--line); flex-shrink:0; }
+.ev-cal-dow { padding:6px 8px; font-size:12px; font-weight:500; color:var(--text2); }
+.ev-cal-grid { flex:1 0 auto; grid-auto-rows:minmax(78px, auto); }
+.ev-cal-day { min-width:0; padding:5px 8px 7px; border-right:1px solid var(--line); border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:3px; overflow:hidden; }
+.ev-cal-day:nth-child(7n) { border-right:0; }
+.ev-cal-day.ev-cal-alt { background:var(--bg2); }        /* every other month, so a month reads as one block */
+.ev-cal-day.ev-cal-weekend { padding:5px 4px; align-items:center; color:var(--text3); }
+.ev-wknd .ev-cal-day.ev-cal-weekend { align-items:stretch; padding:5px 8px; }
+.ev-cal-day.ev-cal-past > * { opacity:.45; }
+.ev-cal-day.ev-cal-today { box-shadow:inset 0 2px 0 var(--blue); background:var(--sel); }
+.ev-cal-daynum { font-size:12px; color:var(--text2); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.ev-cal-daynum b { color:var(--text); font-size:13px; font-weight:600; margin-right:4px; }
+.ev-cal-today .ev-cal-daynum { color:var(--blue); font-weight:600; }
+.ev-econ { display:flex; flex-wrap:wrap; column-gap:6px; font-size:12px; line-height:1.35; color:var(--text); cursor:default; }
+.ev-econ .t { color:var(--text3); font-size:11px; font-variant-numeric:tabular-nums; }
+.ev-sess { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 7px; font-size:12px; line-height:1.4; }
+.ev-sess-l { color:var(--text3); font-size:11px; white-space:nowrap; }
+.ev-earn { color:var(--text2); font-weight:500; cursor:default; white-space:nowrap; }
+.ev-earn[data-ta-tk] { cursor:pointer; }
+.ev-earn.ev-est { text-decoration:underline dotted var(--text3); text-underline-offset:3px; }
+.ev-earn[data-ta-tk]:hover { color:var(--text); text-decoration:underline; }
+/* a stock you hold is a filled label, a watchlist name is plain text */
+.ev-earn.ev-held, .ev-earn.ev-held:hover { background:var(--text); color:var(--bg); font-weight:600; padding:0 5px; border-radius:3px; }
+/* what is next */
+.ev-next { min-width:0; overflow-y:auto; display:flex; flex-direction:column; }
+.ev-next h3 { position:sticky; top:0; z-index:2; margin:0; padding:6px 14px; background:var(--bg2); border-bottom:1px solid var(--line); font-size:12px; line-height:16px; font-weight:600; color:var(--text); display:flex; gap:10px; }
+.ev-next h3 span { color:var(--text3); font-weight:400; }
+.ev-nd { display:flex; justify-content:space-between; gap:10px; padding:10px 14px 3px; font-size:12px; color:var(--text2); font-weight:600; }
+.ev-nd span { color:var(--text3); font-weight:400; }
+.ev-nr { display:grid; grid-template-columns:minmax(0,1fr) auto 72px; gap:0 8px; align-items:baseline; padding:3px 14px; font-size:12.5px; color:var(--text); }
+.ev-nr:hover { background:var(--bg3); }
+.ev-nb { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 9px; padding:3px 14px; font-size:12.5px; line-height:1.5; }
+.ev-nr .n { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ev-nr .n .co { color:var(--text3); font-size:11px; margin-left:7px; }
+.ev-nr .s { color:var(--text2); font-size:12px; white-space:nowrap; }
+.ev-nr .v { color:var(--text2); font-size:12px; text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.ev-nr .w { grid-column:1 / -1; color:var(--yellow); font-size:11px; line-height:1.45; }
+.ev-nr .w.plain { color:var(--text3); }
+.ev-next .zempty { min-height:120px; flex:0 0 auto; padding:24px 20px; }
+/* tables and lists of corporate events and filings */
+.ev-scroll { flex:1; min-height:0; overflow:auto; }
+.ev-table { width:100%; border-collapse:collapse; font-size:12.5px; font-variant-numeric:tabular-nums; }
+.ev-table th { position:sticky; top:0; z-index:1; background:var(--bg2); color:var(--text2); font-size:12px; font-weight:500; text-align:left; padding:8px 14px; white-space:nowrap; border-bottom:1px solid var(--border); }
+.ev-table th[onclick] { cursor:pointer; user-select:none; }
+.ev-table th[onclick]:hover { color:var(--text); }
+.ev-table th .zi { width:12px; height:12px; margin-left:4px; vertical-align:-2px; }
+.ev-table td:nth-child(-n+2) { white-space:nowrap; }
+.ev-table td { padding:7px 14px; border-bottom:1px solid var(--line); color:var(--text); }
+.ev-table tr:hover td { background:var(--bg3); }
+.ev-table .znum { text-align:right; white-space:nowrap; }
+.ev-table .dim { color:var(--text2); }
+.ev-table .tk { font-weight:600; cursor:pointer; }
+.ev-table .tk:hover { text-decoration:underline; }
+/* Floating tooltip, follows the cursor */
+#ev-tooltip { position:fixed; z-index:99999; pointer-events:none; background:var(--bg3); border:1px solid var(--border); border-radius:var(--r); padding:9px 11px; font-size:12px; color:var(--text); max-width:320px; line-height:1.5; box-shadow:0 6px 18px rgba(0,0,0,0.5); display:none; font-variant-numeric:tabular-nums; }
+#ev-tooltip .ev-tt-title { font-weight:600; margin-bottom:3px; font-size:13px; }
+#ev-tooltip .ev-tt-title span { color:var(--text2); font-weight:400; }
+#ev-tooltip .ev-tt-row { color:var(--text2); }
+#ev-tooltip .ev-tt-row b { color:var(--text); font-weight:600; }
+#ev-tooltip .ev-tt-note { color:var(--text3); font-size:11px; margin-top:4px; }
+#ev-tooltip table { border-collapse:collapse; margin-top:3px; }
+#ev-tooltip th, #ev-tooltip td { padding:1px 0 1px 12px; text-align:right; font-weight:400; color:var(--text2); }
+#ev-tooltip th:first-child, #ev-tooltip td:first-child { padding-left:0; text-align:left; color:var(--text); }
+#ev-tooltip .ev-tt-up { color:var(--green); font-weight:600; }
+#ev-tooltip .ev-tt-down { color:var(--red); font-weight:600; }
+/* a narrow calendar, whether the window is small or the list next to it was made wide */
+@container (max-width: 640px) {
+  .ev-cal-months:not(.ev-wknd) > * { --ev-we:18px; }
+  .ev-cal-day { padding:4px 4px 6px; }
+  .ev-econ { overflow-wrap:anywhere; hyphens:auto; }
+  .ev-cal-day.ev-cal-weekend { padding:4px 0; }
+  .ev-cal-dow { padding:6px 4px; }
+  .ev-cal-dow:nth-child(n+6) { padding:6px 0; text-align:center; }
+}
+/* too narrow for two columns: the list goes under the calendar and the page scrolls as one */
+@media (max-width: 759px) {
+  #evCalPane { overflow-y:auto; display:block; }
+  .ev-cal-months, .ev-next { overflow:visible; }
+}
+/* a phone: the list first, it is what fits; then the calendar */
+@media (max-width: 600px) {
+  .ev-cal-body { display:flex; flex-direction:column; }
+  .ev-next { order:-1; border-bottom:1px solid var(--line); padding-bottom:10px; }
+  .ev-next h3, .ev-cal-dows { position:static; }
+  /* all four in view without a sideways scroll */
+  #evSubNav { padding:0 2px; gap:0; }
+  #evSubNav > button { padding:0 5px; font-size:12px; }
+  #evSubNav > button::after { content:none !important; }   /* the small second language: no room for it here */
+  .ev-status { white-space:normal; flex-basis:100%; }
+  #evSubNav > button > .zi { display:none; }
+}
 .stats-grid { display:grid; gap:12px; }
-.stats-card { background:#161b22; border:1px solid #30363d; border-radius:6px; padding:14px; }
-.stats-card-title { font-size:11px; font-weight:700; color:#8b949e; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:8px; }
-.stats-kpi-tile { background:#0d1117; border:1px solid #30363d; border-radius:6px; padding:10px 12px; }
-.stats-kpi-label { font-size:10px; color:#8b949e; text-transform:uppercase; letter-spacing:0.4px; }
-.stats-kpi-value { font-size:18px; font-weight:700; color:#e6edf3; margin-top:4px; }
-.stats-kpi-sub { font-size:10px; color:#8b949e; margin-top:2px; }
-.stats-bar-track { background:#0d1117; height:18px; border-radius:3px; overflow:hidden; position:relative; }
+.stats-card { background:#0f1230; border:1px solid #343a63; border-radius:6px; padding:14px; }
+.stats-card-title { font-size:11px; font-weight:700; color:#a6acc4; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:8px; }
+.stats-kpi-tile { background:#080a1e; border:1px solid #343a63; border-radius:6px; padding:10px 12px; }
+.stats-kpi-label { font-size:10px; color:#a6acc4; text-transform:uppercase; letter-spacing:0.4px; }
+.stats-kpi-value { font-size:18px; font-weight:700; color:#f2f4fa; margin-top:4px; }
+.stats-kpi-sub { font-size:10px; color:#a6acc4; margin-top:2px; }
+.stats-bar-track { background:#080a1e; height:18px; border-radius:3px; overflow:hidden; position:relative; }
 .stats-bar-fill { height:100%; transition:width .3s; }
 .stats-table { width:100%; border-collapse:collapse; font-size:11px; }
-.stats-table th { text-align:left; padding:6px 8px; color:#8b949e; font-weight:600; border-bottom:1px solid #30363d; font-size:10px; text-transform:uppercase; }
-.stats-table td { padding:5px 8px; border-bottom:1px solid #21262d; }
+.stats-table th { text-align:left; padding:6px 8px; color:#a6acc4; font-weight:600; border-bottom:1px solid #343a63; font-size:10px; text-transform:uppercase; }
+.stats-table td { padding:5px 8px; border-bottom:1px solid #1b1f40; }
 .stats-table tr:hover { background:#1c2230; }
 </style>
 
@@ -2981,20 +3478,8 @@ function softRefresh() {
   console.log('[SoftRefresh] Re-fetching data for current tab:', currentTopTab);
   // Positions: re-fetch strategies
   fetch('/api/data').then(r=>r.json()).then(d => {
-    RAW_DATA.strategies = d.strategies;
-    RAW_DATA.equities = d.equities;
-    RAW_DATA.equity_prev_close = d.equity_prev_close;
-    if (d.balance) RAW_DATA.balance = d.balance;
-    const dash = document.getElementById('dashboardView');
-    const risk = document.getElementById('riskView');
-    if (risk && risk.style.display !== 'none' && typeof renderRiskView === 'function') {
-      renderRiskView();
-    } else if (dash && dash.style.display !== 'none') {
-      renderDashView();
-    } else {
-      renderSidebar(RAW_DATA.strategies);
-      renderStrategy();
-    }
+    takePositions(d);
+    renderOpenPosView();
   }).catch(() => {});
   // Screener: re-fetch if loaded
   if (screenerLoaded) {
@@ -3006,23 +3491,23 @@ function softRefresh() {
   fetchMarketPulse();
   // Journal: reload iframe
   const jf = document.getElementById('journalFrame');
-  if (journalLoaded && jf) {
-    jf.contentWindow.location.reload();
-    jf.onload = () => {
-      if (document.body.classList.contains('privacy-on') && jf.contentWindow) {
-        jf.contentWindow.postMessage({type:'privacy', on: true}, '*');
-      }
-    };
-  }
+  // This also runs as soon as the live connection is up, when the frame may still be on its way to
+  // /journal: a reload then repeats the blank page, cancels the way there, and the tab stays empty.
+  if (journalLoaded && jf && jf.contentWindow.location.pathname === '/journal') jf.contentWindow.location.reload();
 }
 
 // ── Privacy Mode ──
+function _syncPrivacyBtn(btn, on) {
+  if (!btn) return;
+  btn.classList.toggle('active', on);
+  btn.innerHTML = '<i class="zi zi-eye' + (on ? '-off' : '') + '"></i>';
+}
 function togglePrivacy() {
   const body = document.body;
   const btn = document.getElementById('privacyBtn');
   body.classList.toggle('privacy-on');
-  btn.classList.toggle('active');
   const on = body.classList.contains('privacy-on');
+  _syncPrivacyBtn(btn, on);
   localStorage.setItem('privacyMode', on ? '1' : '0');
   // Notify journal iframe
   const jf = document.getElementById('journalFrame');
@@ -3038,7 +3523,7 @@ function trStatusToggle(){
 }
 function trStatusLoad(){
   var p=document.getElementById('trStatusPanel'); if(!p) return;
-  p.innerHTML='<div style="color:#8b949e">加载中…</div>';
+  p.innerHTML='<div style="color:#a6acc4">加载中…</div>';
   fetch('/api/translate/status').then(function(r){return r.json();}).then(trStatusRender)
     .catch(function(){ p.innerHTML='<div style="color:#f85149">状态加载失败</div>'; });
 }
@@ -3051,18 +3536,18 @@ function trStatusRender(d){
     else if(x.last_err){ dot='🔴'; note=x.last_err; }
     else if(x.last_ok){ dot='🟢'; note='正常'; }
     else { dot='⚪'; note=x.remote?'待用':'本地兜底·待命'; }
-    return '<div style="display:flex;align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid #161b22">'
+    return '<div style="display:flex;align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid #0f1230">'
       +'<span>'+dot+'</span>'
-      +'<div style="flex:1;min-width:0"><div><b style="color:#e6edf3">'+_trEsc(x.label)+'</b> '
-      +'<span style="color:#6e7681;font-size:10px">'+_trEsc(x.role)+'</span></div>'
-      +'<div class="tr-note" style="color:#8b949e;font-size:11px;word-break:break-word">'+_trEsc(note)+'</div></div>'
-      +'<button class="tr-test" data-prov="'+_trEsc(x.id)+'" style="background:transparent;color:#58a6ff;border:1px solid #30363d;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;flex:none">测试</button></div>';
+      +'<div style="flex:1;min-width:0"><div><b style="color:#f2f4fa">'+_trEsc(x.label)+'</b> '
+      +'<span style="color:#8088a6;font-size:10px">'+_trEsc(x.role)+'</span></div>'
+      +'<div class="tr-note" style="color:#a6acc4;font-size:11px;word-break:break-word">'+_trEsc(note)+'</div></div>'
+      +'<button class="tr-test" data-prov="'+_trEsc(x.id)+'" style="background:transparent;color:#4db5f5;border:1px solid #343a63;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px;flex:none">测试</button></div>';
   }).join('');
   p.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">'
-    +'<b style="color:#e6edf3">翻译源 · 自动轮转</b>'
-    +'<button onclick="trStatusLoad()" style="background:transparent;border:none;color:#58a6ff;cursor:pointer;font-size:11px">↻ 刷新</button></div>'
+    +'<b style="color:#f2f4fa">翻译源 · 自动轮转</b>'
+    +'<button onclick="trStatusLoad()" style="background:transparent;border:none;color:#4db5f5;cursor:pointer;font-size:11px">↻ 刷新</button></div>'
     +rows
-    +'<div style="color:#6e7681;font-size:10px;margin-top:6px;line-height:1.5">Google(translate-pa)/Bing/本地 argos 三家**每次调用轮换**当首选,分摊负载防限流;远程撞 429 自动冷却跳过,本地 argos 零封禁永远兜底,极端才暂留英文。UA 每请求轮换。已删 DeepL(keyless 持续 429)。点「测试」实测某家当下为啥不行。</div>';
+    +'<div style="color:#8088a6;font-size:10px;margin-top:6px;line-height:1.5">Google(translate-pa)/Bing/本地 argos 三家**每次调用轮换**当首选,分摊负载防限流;远程撞 429 自动冷却跳过,本地 argos 零封禁永远兜底,极端才暂留英文。UA 每请求轮换。已删 DeepL(keyless 持续 429)。点「测试」实测某家当下为啥不行。</div>';
 }
 function trStatusTest(prov,btn){
   btn.textContent='…'; btn.disabled=true;
@@ -3070,8 +3555,8 @@ function trStatusTest(prov,btn){
     .then(function(r){return r.json();}).then(function(d){
       var note=btn.parentNode.querySelector('.tr-note');
       if(note){ note.innerHTML = d.ok
-        ? '<span style="color:#3fb950">✅ '+_trEsc(d.text)+'</span> <span style="color:#6e7681">('+d.ms+'ms)</span>'
-        : '<span style="color:#f85149">❌ '+_trEsc(d.error||'失败')+'</span> <span style="color:#6e7681">('+(d.ms||0)+'ms)</span>'; }
+        ? '<span style="color:#3fb950">✅ '+_trEsc(d.text)+'</span> <span style="color:#8088a6">('+d.ms+'ms)</span>'
+        : '<span style="color:#f85149">❌ '+_trEsc(d.error||'失败')+'</span> <span style="color:#8088a6">('+(d.ms||0)+'ms)</span>'; }
       btn.textContent='测试'; btn.disabled=false;
     }).catch(function(){ btn.textContent='测试'; btn.disabled=false; });
 }
@@ -3089,7 +3574,7 @@ if (localStorage.getItem('privacyMode') === '1') {
   document.body.classList.add('privacy-on');
   document.addEventListener('DOMContentLoaded', () => {
     const btn = document.getElementById('privacyBtn');
-    if (btn) btn.classList.add('active');
+    _syncPrivacyBtn(btn, true);
   });
 }
 
@@ -3211,11 +3696,11 @@ function switchTopTab(tab) {
   currentTopTab = tab;
   // Returning to Positions: live updates were skipped while it was hidden, so
   // repaint once from the (still-patched) RAW_DATA to show fresh numbers now.
-  if (tab === 'positions' && typeof renderPositionsLive === 'function') renderPositionsLive(null);
+  if (tab === 'positions' && typeof renderOpenPosView === 'function') renderOpenPosView();
   if (tab === 'screener') { startMarketPulse(); if (!screenerLoaded) loadScreener(); }
   if (tab === 'journal' && !journalLoaded) loadJournal();
   if (tab === 'paper' && typeof PT !== 'undefined') PT.init();   // 🧪 模拟盘: reload trades + live marks
-  if (tab === 'backtest') { const f = document.getElementById('backtestFrame'); if (f && !f.getAttribute('src')) f.setAttribute('src', '/backtest'); }
+  if (tab === 'backtest') { const f = document.getElementById('backtestFrame'); if (f && !f.getAttribute('src')) f.setAttribute('src', '/backtest?embedded=1'); }
   // 回到 Events 恢复上次的子 tab。原来写死 evNav('cal') 无条件执行 —— 在 SEC 里
   // 拉了财报、开了双语翻译, 去 Positions 瞄一眼再回来就被打回财报日历, 白干。
   // (Journal 的 _tjSub 本来就是记住的, Events 这里不一致。)
@@ -3254,25 +3739,25 @@ function switchTopTab(tab) {
 }
 var _digestBlAutoTimer = null;
 
-// ── Benzinga Digest tab (英文原文 · 目录列表+点开展开 · 今天/日历两模式) ──
+// ── Digest tab:今天 / 热门股票 / 我的持仓 / 日历 / 盘前 / 喜欢 / 大盘图 ──
+// 版面:一行视图、一行筛选,下面是 侧栏 | 标题列表 | 阅读区。窗口窄于 760px,或者阅读区被藏起来时,正文在列表里原地展开。
 let _digestDates = [];
 let _digestLoaded = false;
 let _digestCounts = {};
 let _digestCalMonth = null;  // 'YYYY-MM' shown in the calendar
 let _digestMode = 'today';
 let _digestCalInited = false;
-let _digestTodayCount = -1;
+let _digestTodaySig = '';
 let _digestTodayItems = [];
-let _digestDayItems = [];
-let _digestDayDate = '';
-let _digestSearchMode = false;
 // 当前显示的列表(供本日筛选/翻译用)
-let _digestActive = { items: [], host: 'digestTodayList', date: '', showDate: false };
+// wait = 还在取。没有它,清单比新闻先到时会先画出一张「还没有新闻」
+function _digestWaiting() { return { items: [], host: 'digestTodayList', date: '', showDate: true, wait: true }; }
+let _digestActive = _digestWaiting();
 let _digestCalActive = null;   // 日历/历史侧最近一次的 active 快照(切回日历时恢复)
 
 // ── 双语并入「今天/日历」的助手 ──
 // Digest = Benzinga (Pro login) + free bilingual wire (Finviz / WSJ / MarketWatch);归档口径=文章 published date。
-// 4 家来源 chip 存 localStorage,默认全开(null 表示全开,更省事)。
+// 来源筛选存 localStorage;null = 不筛,全部来源。
 const _DIGEST_SOURCES = ['Benzinga', 'Finviz', 'WSJ', 'MarketWatch'];
 let _digestSourceFilter = null;
 function _digestLoadSourceFilter() {
@@ -3314,22 +3799,36 @@ function _digestTsMs(v) {
   const n = Number(v); if (!n || isNaN(n)) return 0;
   return n < 1e11 ? n * 1000 : n;
 }
+// ── 时间:整页只用美东时间 ──
+// Benzinga 文件里的 hhmm 是服务器的本地时间,免费源的是美东时间,混在一张列表里会差一小时。一律从 ts 现算。
+const _dgClockFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function _dgClock(v) { const t = _digestTsMs(v); return t ? _dgClockFmt.format(new Date(t)) : ''; }
+function _dgTimeOf(it) { return it._noTime ? '' : (_dgClock(it.ts) || it.hhmm || ''); }
+// 「几点取的」:今天只写钟点,别的日子带上日期
+function _dgStamp(ms) { const d = _dgEtFmt.format(new Date(ms)); return (d === _dgEtFmt.format(new Date()) ? '' : d.slice(5) + ' ') + _dgClock(ms) + zt(' 美东', ' ET'); }
+function _dgDayShift(d, n) { const x = new Date(d + 'T12:00:00'); x.setDate(x.getDate() + n); return _digestLocalDateOf(x.getTime()); }
+
+// ── 取一份 JSON ──
+// 连不上、服务器报错、等太久都要算失败,并说成人话:以前出错的回答里没有 items,页面就当成「没有新闻」。
+function _dgGet(url, opt) {
+  opt = Object.assign({}, opt);
+  if (!opt.signal && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) opt.signal = AbortSignal.timeout(30000);
+  return fetch(url, opt).catch(function(e) {
+    throw new Error(e && e.name === 'TimeoutError' ? zt('等了 30 秒还没有回答。', 'No answer after 30 seconds.') : zt('ZEUS 的服务器没有回答，看看它是不是还开着。', 'ZEUS is not answering. Check that it is still running.'));
+  }).then(function(r) {
+    if (r.ok) return r.json();
+    return r.json().catch(function() { return {}; }).then(function(d) {          // 服务器说了原因就用它的话
+      throw new Error(d && typeof d.error === 'string' && _dgReason(d.error) || zt('服务器出错了（' + r.status + '）。', 'The server ran into an error (' + r.status + ').'));
+    });
+  });
+}
+
 function _digestNormalizeBl(a) {
   const src = _digestSourceCanon(a.source || a.section);
-  const ts = _digestTsMs(a.ts);
-  let hhmm = '';
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false,
-    }).formatToParts(new Date(ts));
-    const hh = parts.find(p => p.type === 'hour')?.value || '';
-    const mm = parts.find(p => p.type === 'minute')?.value || '';
-    hhmm = hh + ':' + mm;
-  } catch (e) {}
   return {
     id: 'bl-' + _digestSha1Short(a.url),
-    ts: ts,
-    hhmm: hhmm,
+    ts: _digestTsMs(a.ts),
+    _noTime: !!a.dayOnly,               // Finviz 只给了日期,ts 是中午,只用来排序
     title: a.title || '',
     title_cn: a.titleZh || '',
     body: a.teaser || '', body_cn: a.teaserZh || '',
@@ -3339,8 +3838,9 @@ function _digestNormalizeBl(a) {
     tickers: [],
     channels: [src],
     sentiment: null,
+    mr: a.mr || 0, mr_b: a.mr_b || '', mr_tag: a.mr_tag || '',
     _bilingual: true,
-    _date: a.date || '',
+    _date: a.day || _digestLocalDateOf(a.ts) || a.date || '',      // 算哪一天由服务器说了算
   };
 }
 function _digestApplySourceFilter(items) {
@@ -3350,37 +3850,75 @@ function _digestApplySourceFilter(items) {
     return _digestSourceFilter.has(src);
   });
 }
-// 双语日历 counts:{date: {WSJ:n, "Barron's":n, MarketWatch:n}}
+// ── 同一篇报道只列一次 ──
+// Finviz 会转 WSJ、MarketWatch 的稿子,同一篇从两家各进来一次。取到数据时先认出哪些是同一篇(每条的 _grp),
+// 列表里每组只留内容最全的那份。已读按整组算,不然换个来源筛选它又冒出来。
+// 每天同名的栏目(「Market Talk」那类)隔了半天以上,不算同一篇;Benzinga 的套话标题股票不同也不算。
+function _digestUrlKey(u) {
+  u = _dgHref(u);
+  if (/^https?:[/][/]([a-z0-9-]+[.])*(wsj|marketwatch|barrons)[.]com[/]/i.test(u) && u.indexOf('/redirect/') < 0) u = u.replace(/[?#].*$/, '');
+  return u.replace(/^https?:[/][/](www[.])?/i, '').replace(/[/]$/, '');
+}
+function _digestTitleKey(it) {
+  const k = String(it.title || '').toLowerCase().replace(/[’']/g, '').replace(/[^a-z0-9\\u00c0-\\uffff]+/g, ' ').trim();
+  return k.split(' ').length > 3 ? k : '';
+}
+function _digestSameStory(a, b) {
+  if (Math.abs(_digestTsMs(a.ts) - _digestTsMs(b.ts)) >= 12 * 3600000) return false;
+  const syms = function(x) { return (x.tickers || []).map(_dgSym).sort().join(); };
+  return !!(a._bilingual || b._bilingual) || syms(a) === syms(b);
+}
+function _digestGroup(items) {
+  const byUrl = new Map(), byTitle = new Map();
+  items.forEach(function(it) {
+    const u = _digestUrlKey(it.url), t = _digestTitleKey(it);
+    let g = (u && byUrl.get(u)) || (t && (byTitle.get(t) || []).find(function(x) { return _digestSameStory(x[0], it); }));
+    if (g) g.push(it);
+    else { g = [it]; if (t) byTitle.set(t, (byTitle.get(t) || []).concat([g])); }
+    if (u && !byUrl.has(u)) byUrl.set(u, g);
+    it._grp = g;
+  });
+  return items;
+}
+function _digestCopies(it) { return it._grp || [it]; }
+function _digestCopyRank(it) { return it._bilingual ? (it.body ? 4 : 0) + (it.source === 'Finviz' ? 0 : 2) + (it.title_cn ? 1 : 0) : 8; }
+function _digestDedup(items) {
+  const best = new Map(), key = function(it) { return it._grp || it; };      // 「AI 解读」的条目没有分过组
+  items.forEach(function(it) { const g = key(it), b = best.get(g); if (!b || _digestCopyRank(it) > _digestCopyRank(b)) best.set(g, it); });
+  const out = items.filter(function(it) { return best.get(key(it)) === it; });
+  out.forEach(function(it) {
+    if (it.title_cn || _digestCopies(it).length < 2) return;
+    const x = _digestCopies(it).find(function(y) { return y.title_cn && _digestTitleKey(y) === _digestTitleKey(it); });
+    if (x) it.title_cn = x.title_cn;
+  });
+  return out;
+}
+function _digestSourceOf(it) { return it._bilingual ? it.source : ((it.channels || [])[0] === '✦AI' ? 'Finviz AI' : 'Benzinga'); }
+function _digestSourcesOf(it) { return Array.from(new Set([it].concat(_digestCopies(it)).map(_digestSourceOf))); }
+
+// 免费源按天分好:{日期: [条目]}
 let _digestBlCountsByDate = null;
-function _digestBuildBlCounts() {
-  return _digestFetchBilingual().then(function(box) {
+function _digestBuildBlCounts(force) {
+  return _digestFetchBilingual(force).then(function(box) {
     const out = {};
     for (const a of box.articles) {
-      if (!a || box.deleted[a.url]) continue;
-      const localDate = _digestLocalDateOf(a.ts) || a.date;
-      if (!localDate) continue;
-      const src = _digestSourceCanon(a.source || a.section);
-      if (!out[localDate]) out[localDate] = {};
-      out[localDate][src] = (out[localDate][src] || 0) + 1;
+      if (!a || !a.url || !a.title || box.deleted[a.url]) continue;
+      const it = _digestNormalizeBl(a), d = it._date;
+      it._seen = !!box.seen[a.url];
+      if (d) (out[d] = out[d] || []).push(it);
     }
+    Object.keys(out).forEach(function(d) { _digestGroup(out[d]); });
     _digestBlCountsByDate = out;
     return out;
   });
 }
-// 综合 benzinga + 双语 + 当前 source filter, 返回某天条数
+// 某天有几条,按现在点亮的来源算,同一篇只算一次。Benzinga 的数来自服务器的索引,没有合并重复的;
+// 打开着的那天手里有全部新闻,就按列表数,和右边对得上
 function _digestDayCount(date) {
-  const flt = _digestSourceFilter;
-  const bnz = (_digestCounts && _digestCounts[date]) || 0;
-  const bl = (_digestBlCountsByDate && _digestBlCountsByDate[date]) || {};
-  if (!flt) {
-    let s = bnz;
-    for (const k in bl) s += bl[k];
-    return s;
-  }
-  let s = 0;
-  if (flt.has('Benzinga')) s += bnz;
-  for (const k in bl) if (flt.has(k)) s += bl[k];
-  return s;
+  const A = _digestCalActive;
+  if (A && A.date === date && !A.wait && !A.err) return _digestDedup(_digestApplySourceFilter(A.items)).length;
+  const flt = _digestSourceFilter, bl = (_digestBlCountsByDate && _digestBlCountsByDate[date]) || [];
+  return (!flt || flt.has('Benzinga') ? (_digestCounts && _digestCounts[date]) || 0 : 0) + _digestDedup(_digestApplySourceFilter(bl)).length;
 }
 // 拉双语全量 + 筛出某天;60s 缓存避免每次渲染都请求
 let _digestBlPromise = null, _digestBlPromiseAt = 0;
@@ -3388,12 +3926,14 @@ function _digestFetchBilingual(force) {
   const now = Date.now();
   if (!force && _digestBlPromise && (now - _digestBlPromiseAt) < 60000) return _digestBlPromise;
   _digestBlPromiseAt = now;
-  _digestBlPromise = fetch('/api/bilingual/data').then(function(r) { return r.json(); }).then(function(d) {
+  const p = _dgGet('/api/bilingual/data').then(function(d) {
     return { articles: d.articles || [], deleted: d.deleted || {}, seen: d.seen || {} };
-  }).catch(function() { return { articles: [], deleted: {}, seen: {} }; });
-  return _digestBlPromise;
+  });
+  p.catch(function() { if (_digestBlPromise === p) _digestBlPromise = null; });      // 没取到的不留,下次重新取
+  _digestBlPromise = p;
+  return p;
 }
-// 用本地时区从 ts 算 YYYY-MM-DD (扩展存的 a.date 是 UTC,晚间 CDT 20:00 后的稿子会被算到"明天",这里改回本地日历日)
+// 时间戳 → 本地日期 YYYY-MM-DD
 function _digestLocalDateOf(ts) {
   const t = ts && ts > 1e11 ? ts : (ts || 0) * 1000;
   if (!t) return '';
@@ -3403,23 +3943,10 @@ function _digestLocalDateOf(ts) {
   const day = String(d.getDate()).padStart(2, '0');
   return y + '-' + m + '-' + day;
 }
-function _digestBlForDate(date, force) {
-  return _digestFetchBilingual(force).then(function(box) {
-    const out = [];
-    for (const a of box.articles) {
-      if (!a || !a.url || !a.title) continue;
-      if (box.deleted[a.url]) continue;
-      const localDate = _digestLocalDateOf(a.ts) || a.date;
-      if (localDate !== date) continue;
-      out.push(_digestNormalizeBl(a));
-    }
-    return out;
-  });
-}
 // 「今天」视图专用:并入全部"未删"双语条目(= 双语浏览器里的未读收件箱),不按日期切。
 // 因为扩展抓来的稿子发布时间跨天(晚间稿会被算到相邻日),严格按"今天"会漏掉作者
 // 明明在浏览器里看到的未读稿。作者读完在浏览器/扩展里删 → 这里自动清空。
-// 历史/日历仍按日期(用 _digestBlForDate)。
+// 日历仍按日期(用 _digestBuildBlCounts)。
 function _digestBlAllUndeleted(force) {
   return _digestFetchBilingual(force).then(function(box) {
     const out = [];
@@ -3428,9 +3955,10 @@ function _digestBlAllUndeleted(force) {
     for (const a of box.articles) {
       if (!a || !a.url || !a.title) continue;
       if (box.deleted[a.url]) continue;
-      if (seen[a.url]) continue;
       if (_digestTsMs(a.ts) < cutoff) continue;
-      out.push(_digestNormalizeBl(a));
+      const it = _digestNormalizeBl(a);
+      it._seen = !!seen[a.url];          // 读过的也带上,由「隐藏已读」决定列不列,这样才数得出、找得回
+      out.push(it);
     }
     return out;
   });
@@ -3444,134 +3972,185 @@ function _digestBlMarkSeen(urls) {
   fetch('/api/bilingual/state', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'markSeen', urls: list }),
-  }).catch(function() {});
+  }).then(function(r) { if (!r.ok) throw 0; }).catch(function() { _dgSay(zt('已读没有存到服务器上，明天可能会再出现。', 'The read marks did not reach the server; these stories may come back tomorrow.')); });
   _digestBlPromise = null;   // 清双语缓存,下次今天重载按新 seen 过滤(已读双语条目消失)
 }
-const _DIGEST_TRIO = ['Finviz', 'WSJ', 'MarketWatch'];
-function _digestSetSourceChip(src) {
-  if (!_digestSourceFilter) _digestSourceFilter = new Set(_DIGEST_SOURCES);
-  if (_digestSourceFilter.has(src)) _digestSourceFilter.delete(src);
-  else _digestSourceFilter.add(src);
-  if (!_digestSourceFilter.size) _digestSourceFilter.add(src);  // 至少留一个,否则全空
-  _digestSaveSourceFilter();
-  _digestRenderSourceChips();
-  digestRenderActive(false);
-  // 日历若已加载,数字随 filter 实时变
-  if (_digestCounts && Object.keys(_digestCounts).length) renderDigestCalendar();
+// ── 小工具 ──
+function _dgEl(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
 }
-// 「📰 三家」一键切:WSJ+Barron's+MarketWatch 三个双语源同时 on/off (Benzinga 状态不动)
-function _digestToggleTrio() {
-  if (!_digestSourceFilter) _digestSourceFilter = new Set(_DIGEST_SOURCES);
-  const allOn = _DIGEST_TRIO.every(function(s) { return _digestSourceFilter.has(s); });
-  if (allOn) _DIGEST_TRIO.forEach(function(s) { _digestSourceFilter.delete(s); });
-  else _DIGEST_TRIO.forEach(function(s) { _digestSourceFilter.add(s); });
-  if (!_digestSourceFilter.size) _DIGEST_TRIO.forEach(function(s) { _digestSourceFilter.add(s); });
-  _digestBlPromise = null;   // 清双语 fetch 缓存,顺手拉一次最新扩展 push
+function _dgIcon(name, small) { return _dgEl('i', 'zi zi-' + name + (small ? ' s' : '')); }
+function _dgBtn(cls, icon, label, title, fn) {
+  const b = _dgEl('button', 'zb' + (cls ? ' ' + cls : ''));
+  if (icon) b.appendChild(_dgIcon(icon, !!label));
+  if (label) b.appendChild(document.createTextNode(label));
+  if (title) b.title = title;
+  b.addEventListener('click', function(ev) { ev.stopPropagation(); fn(b); });
+  return b;
+}
+function _dgOn(el, on) { if (el) el.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+// 新闻源给的网址只认 http(s)
+function _dgHref(u) { u = String(u || '').trim(); return /^https?:[/][/]/i.test(u) ? u : ''; }
+function _dgSym(t) { return String(t == null ? '' : t).trim().toUpperCase().replace(/^\\$/, ''); }
+// 英文界面没打开「EN + 中文」时中文整个不显示,也就不必去翻译
+function _dgShowCn() { return !document.documentElement.classList.contains('zs-hide-cn'); }
+function _dgPct(v) { if (v == null || isNaN(v)) return ''; v = Math.round(v * 100) / 100; return (v > 0 ? '+' : v < 0 ? '-' : '') + Math.abs(v).toFixed(2) + '%'; }
+function _dgPx(v) { return v > 0 ? Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : ''; }
+// 空状态:一个图标、一句标题、一句说明、最多两个按钮
+function _dgEmpty(icon, title, text, btns) {
+  const d = _dgEl('div', 'zempty');
+  d.appendChild(_dgEl('i', 'zi zi-' + icon + ' l'));
+  d.appendChild(_dgEl('b', '', title));
+  if (text) d.appendChild(_dgEl('span', '', text));
+  if (btns && btns.length) {
+    const r = _dgEl('div', 'dg-line');
+    btns.forEach(function(b) { r.appendChild(b); });
+    d.appendChild(r);
+  }
+  return d;
+}
+function _dgLoading() { return _dgEl('div', 'zempty', zt('加载中', 'Loading')); }
+// 没加载出来:说原因,给一个重试
+function _dgFail(e, retry) {
+  return _dgEmpty('warning', zt('没有加载出来', 'Could not load this'), String(e && e.message || e || ''), retry ? [_dgBtn('', 'refresh', zt('重试', 'Try again'), '', retry)] : []);
+}
+// 服务器给的原因:「中文 / English」只留界面那种语言的,图标字符去掉
+function _dgReason(t) {
+  t = String(t || '').replace(/[\\u2600-\\u27BF\\uFE0F]/g, '').replace(/ {2,}/g, ' ').trim();
+  if (t.indexOf('没有可用的每日摘要') >= 0) return zt('那几天还没有新闻总结。先在「日历」里打开那天，点「AI 总结」。', 'There are no news summaries around this day yet. Open the day in Calendar and press AI summary first.');
+  const two = t.split(' / ');
+  return two.length === 2 && /[^\\x00-\\x7f]/.test(two[0]) && !/[\\u4e00-\\u9fff]/.test(two[1]) ? zt(two[0], two[1]) : t;
+}
+// 底部一句话提示,几秒后消失:操作没成功时用
+let _dgSayTimer = null;
+function _dgSay(text) {
+  let d = document.getElementById('dgSay');
+  if (!d) { d = _dgEl('div'); d.id = 'dgSay'; d.setAttribute('role', 'status'); d.setAttribute('data-no-i18n', ''); document.getElementById('tab-digest').appendChild(d); }
+  d.textContent = text; d.hidden = false;
+  clearTimeout(_dgSayTimer); _dgSayTimer = setTimeout(function() { d.hidden = true; }, 6000);
+}
+
+// 760 以下是手机布局,和样式、zeus_ui.js 里的数一致
+const _dgPhone = window.matchMedia('(max-width: 759.98px)');
+// 阅读区看得见:窗口够宽,用户也没有把它藏起来
+function _dgReads() { return !_dgPhone.matches && !document.getElementById('digestReader').classList.contains('zside-off'); }
+const _DG_HOST = { today: 'digestTodayList', tickers: 'digestTkList', positions: 'digestPosList', cal: 'digestContent', like: 'digestLikeList' };
+function _digestHost() { return document.getElementById(_DG_HOST[_digestMode] || ''); }
+function _digestLocalToday() { return _digestLocalDateOf(Date.now()); }   // toISOString() 是 UTC,美国晚上会得到「明天」
+
+// ── 来源:一家都没点亮 = 全部;点一家只看这一家,再点别家就加上,点掉最后一家又回到全部 ──
+function _digestSetSourceChip(src) {
+  const cur = new Set(_digestSourceFilter || []);
+  if (cur.has(src)) cur.delete(src); else cur.add(src);
+  _digestSourceFilter = (cur.size && cur.size < _DIGEST_SOURCES.length) ? cur : null;
+  _digestInFilter.fvai = false;          // AI 解读是另一份列表,不分来源;点来源就是要回到新闻
   _digestSaveSourceFilter();
   _digestRenderSourceChips();
-  if (_digestMode === 'today') digestTodayLoad(true);
-  else digestRenderActive(false);
-  if (_digestCounts && Object.keys(_digestCounts).length) renderDigestCalendar();
+  digestRenderActive(true);
+  if (_digestCalMonth) renderDigestCalendar();   // 日历上的条数跟着来源变
 }
 function _digestRenderSourceChips() {
   const box = document.getElementById('digestSourceChips'); if (!box) return;
-  const active = _digestSourceFilter;
-  const parts = [];
-  _DIGEST_SOURCES.forEach(function(s) {
-    const on = (!active || active.has(s));
-    const style = on ? 'background:#1f6feb;color:#fff;border-color:#1f6feb' : 'background:transparent;color:#8b949e;border-color:#30363d';
-    parts.push('<button class="df-chip dg-srcf" data-src="' + s.replace(/"/g, '&quot;') + '" style="' + style + '">' + s + '</button>');
+  if (!box.firstChild) _DIGEST_SOURCES.forEach(function(s) {
+    const b = _dgBtn('dg-srcf', '', s, ztt('只看 ' + s + '。可以同时点亮几家，都不点亮就是全部', 'Only ' + s + '. Light more than one to combine them; none lit means every source'),
+      function() { _digestSetSourceChip(s); });
+    b.setAttribute('data-src', s);
+    box.appendChild(b);
   });
-  box.innerHTML = parts.join('');
-  box.querySelectorAll('.dg-srcf').forEach(function(b) {
-    b.addEventListener('click', function() { _digestSetSourceChip(b.getAttribute('data-src')); });
-  });
+  box.querySelectorAll('.dg-srcf').forEach(function(b) { _dgOn(b, !_digestInFilter.fvai && !!_digestSourceFilter && _digestSourceFilter.has(b.getAttribute('data-src'))); });
 }
-// 双语条目多选(内存状态,刷新丢失);benzinga 条目无 checkbox
-let _digestSelectedUrls = new Set();
-function _digestUpdateOpenBtn() {
-  const btns = document.querySelectorAll('.dg-open-tabs-btn');
-  const n = _digestSelectedUrls.size;
-  btns.forEach(function(b) {
-    if (n > 0) {
-      b.textContent = '🚀 打开选中(' + n + ')';
-      b.style.background = '#238636'; b.style.color = '#fff'; b.style.borderColor = '#2ea043';
-    } else {
-      b.textContent = '🚀 开前30';
-      b.style.background = ''; b.style.color = ''; b.style.borderColor = '';
-    }
-  });
+
+// ── 勾选几条:一起打开原文,或者一起标已读 ──
+const _digestSel = new Map();   // 条目 key → 条目
+function digestToggleSelect(it, on) {
+  const key = _digestItemKey(it); if (!key) return;
+  if (on) _digestSel.set(key, it); else _digestSel.delete(key);
+  document.querySelectorAll('#tab-digest .dg-row').forEach(function(r) { if (_digestItemKey(r._it) === key) _digestSyncCheck(r); });
+  _digestPaintSelBar();
 }
-function digestToggleSelect(url, cb) {
-  if (!url) return;
-  if (cb.checked) _digestSelectedUrls.add(url);
-  else _digestSelectedUrls.delete(url);
-  _digestUpdateOpenBtn();
+function _digestSyncCheck(row) {
+  const on = _digestSel.has(_digestItemKey(row._it));
+  row._cb.checked = on;
+  row._cb.parentNode.classList.toggle('on', on);
+}
+function digestClearSel() {
+  _digestSel.clear();
+  document.querySelectorAll('#tab-digest .dg-row').forEach(_digestSyncCheck);
+  _digestPaintSelBar();
+}
+function _digestPaintSelBar() {
+  const bar = document.getElementById('dgSelBar'); if (!bar) return;
+  const n = _digestSel.size;
+  bar.style.display = n ? '' : 'none';
+  bar.innerHTML = '';
+  if (!n) return;
+  const urls = Array.from(_digestSel.values()).filter(function(it) { return _dgHref(it.url); }).length;
+  bar.appendChild(_dgEl('b', '', zt('选中 ' + n + ' 条', n + ' selected')));
+  // Benzinga 的新闻没有网页,只有免费源能打开原文
+  if (urls) bar.appendChild(_dgBtn('', 'external', zt('打开原文 ' + urls + ' 篇', 'Open ' + urls + (urls === 1 ? ' original' : ' originals')), ztt('每篇开一个标签页', 'One browser tab each'), digestOpenTabs));
+  if (_digestMode === 'today') bar.appendChild(_dgBtn('', 'check', zt('标为已读', 'Mark read'), ztt('标为已读并隐藏', 'Mark as read and hide'), function() {
+    const l = Array.from(_digestSel.values()); digestClearSel(); _digestMarkRead(l);
+  }));
+  bar.appendChild(_dgBtn('quiet', '', zt('取消选择', 'Clear selection'), '', digestClearSel));
 }
 function digestOpenTabs() {
-  const sel = _digestSelectedUrls;
-  let urls, label;
-  if (sel && sel.size) {
-    urls = Array.from(sel);
-    label = urls.length + ' 条选中';
-  } else {
-    urls = (window._digestLastRendered || []).slice(0, 30)
-              .map(function(x) { return x && x.url; }).filter(Boolean);
-    label = '前 ' + urls.length + ' 条';
-  }
-  if (!urls.length) { alert('当前列表没有可打开的原文'); return; }
-  if (!confirm('将打开 ' + label + ' 原文 tab\\n(浏览器可能拦截弹窗,首次请在地址栏「允许」)')) return;
-  urls.forEach(function(u) { try { window.open(u, '_blank', 'noopener'); } catch (e) {} });
-  if (sel && sel.size) { sel.clear(); _digestUpdateOpenBtn();
-    document.querySelectorAll('.dg-cb').forEach(function(cb) { cb.checked = false; });
-  }
+  const urls = Array.from(_digestSel.values()).map(function(it) { return _dgHref(it.url); }).filter(Boolean);
+  if (!urls.length) return;
+  if (urls.length > 5 && !confirm(zt('打开 ' + urls.length + ' 个标签页？浏览器第一次可能会拦截，在地址栏里允许就行。',
+      'Open ' + urls.length + ' browser tabs? The browser may block them the first time; allow it in the address bar.'))) return;
+  urls.forEach(function(u) { window.open(u, '_blank', 'noopener'); });
+  _digestSel.forEach(_digestSeenOriginal);
+  digestClearSel();
 }
-// 保留旧名字兼容(万一按钮 handler 有 legacy 引用)
-function digestOpenTop30() { return digestOpenTabs(); }
-let _digestWatchlist = new Set();  
-let _digestWatchlistOn = true;      // 默认只看清单, 可切「显示全部」;今天/日历/历史 共用同一 toggle
-function _digestUpdateWlBtn() {
-  const btns = document.querySelectorAll('.dg-wl-btn'); if (!btns.length) return;
-  const label = _digestWatchlistOn ? ('🔖 只看清单(' + _digestWatchlist.size + ')') : '🌐 显示全部';
-  const bg = _digestWatchlistOn ? '#1f6feb' : '';
-  const fg = _digestWatchlistOn ? '#fff' : '';
-  btns.forEach(function(b) { b.textContent = label; b.style.background = bg; b.style.color = fg; });
-}
+
+// ── 只看清单 / 去噪:今天和日历共用,记在浏览器里 ──
+let _digestWatchlist = new Set();
+let _digestWatchlistOn = true, _digestDenoiseOn = true;
+try {
+  _digestWatchlistOn = localStorage.getItem('dg_watchlist') !== '0';
+  _digestDenoiseOn = localStorage.getItem('dg_denoise') !== '0';
+} catch (e) {}
+function _digestUpdateWlBtn() { _dgOn(document.querySelector('#tab-digest .dg-wl-btn'), _digestWatchlistOn); }
+function _digestUpdateDnBtn() { _dgOn(document.querySelector('#tab-digest .dg-dn-btn'), _digestDenoiseOn); }
 function digestToggleWatchlist() {
-  _digestWatchlistOn = !_digestWatchlistOn; _digestUpdateWlBtn(); digestRenderActive();
-  // 作者主动切换视图 → 回到顶部看第一条(否则 renderDigestList 的中段锚点会停在中段, 第一条被 sticky 头挡住)
-  const sc = document.getElementById('tab-digest'); if (sc) sc.scrollTop = 0;
-}
-// ✨ 去噪 chip: 默认开, localStorage 记忆; 独立于「只看清单」, 可组合
-let _digestDenoiseOn = true;
-try { const _sv = localStorage.getItem('dg_denoise'); if (_sv === '0') _digestDenoiseOn = false; } catch(e) {}
-function _digestUpdateDnBtn() {
-  const btns = document.querySelectorAll('.dg-dn-btn'); if (!btns.length) return;
-  const label = _digestDenoiseOn ? '✨ 去噪' : '🗂 含噪音';
-  const bg = _digestDenoiseOn ? '#8957e5' : '';
-  const fg = _digestDenoiseOn ? '#fff' : '';
-  btns.forEach(function(b) { b.textContent = label; b.style.background = bg; b.style.color = fg; b.style.borderColor = _digestDenoiseOn ? '#8957e5' : ''; });
+  _digestWatchlistOn = !_digestWatchlistOn;
+  try { localStorage.setItem('dg_watchlist', _digestWatchlistOn ? '1' : '0'); } catch (e) {}
+  _digestUpdateWlBtn();
+  digestRenderActive(true);   // 换了范围就从第一条看起
 }
 function digestToggleDenoise() {
   _digestDenoiseOn = !_digestDenoiseOn;
-  try { localStorage.setItem('dg_denoise', _digestDenoiseOn ? '1' : '0'); } catch(e) {}
+  try { localStorage.setItem('dg_denoise', _digestDenoiseOn ? '1' : '0'); } catch (e) {}
   _digestUpdateDnBtn();
-  digestRenderActive();
-  const sc = document.getElementById('tab-digest'); if (sc) sc.scrollTop = 0;
+  digestRenderActive(true);
 }
+function digestFiltersToggle() {
+  const bar = document.getElementById('digestInDayBar'), b = document.getElementById('dgFiltBtn');
+  const open = bar.classList.toggle('open');
+  b.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+// 手机上筛选是工具栏的一部分;宽一点的窗口里它盖在列表上,点别处就收起
+function _digestFiltersFloat() { return !_dgPhone.matches && document.getElementById('digestInDayBar').classList.contains('open'); }
+document.addEventListener('pointerdown', function(e) {
+  if (_digestFiltersFloat() && !(e.target.closest && e.target.closest('#digestInDayBar .dg-more, #dgFiltBtn'))) digestFiltersToggle();
+}, true);
+let _digestWlLoaded = false;      // 清单没取到时「只看清单」什么都没筛,随下一次刷新重取
 function digestLoadWatchlist() {
-  fetch('/api/digest/watchlist').then(function(r){ return r.json(); }).then(function(d){
+  _dgGet('/api/digest/watchlist').then(function(d){
     _digestWatchlist = new Set((d.tickers || []).map(function(t){ return String(t).toUpperCase(); }));
-    _digestUpdateWlBtn();
-    digestRenderActive();   // 今天/日历/历史 都可能是当前 host, 无需区分
-  }).catch(function(){});
+    _digestWlLoaded = true;
+    digestRenderActive();
+  }).catch(function() { if (!_digestWlLoaded) _dgSay(zt('清单没有取到，「只看清单」暂时不起作用，一会儿会再试。', 'The watchlist did not load, so “Watchlist only” has no effect yet. It is tried again shortly.')); });
 }
-// === 今天 digest 的「标已读 / 显示全部」(仅今天有效, 过夜自动清空) ===
+// === 今天的「标已读 / 显示已读」(仅今天有效, 过夜自动清空) ===
 // 存 localStorage 的 digestRead_YYYY-MM-DD;启动+每次 mark 时清掉其他日期 key。
 // 新 push 进来的 id 不在 set 里 → 仍然显示, 作者再点「标已读」累加。
 let _digestReadIds = new Set();
 let _digestReadDate = '';
-let _digestHideRead = false;
+let _digestHideRead = true;      // 读过的不列出来;「显示已读 N」切换
 // 跨天已读 carry (保留 7 天): 让"今天"列表能过滤"昨天你手动标已读过的",
 // 从而昨天没看的第二天还能自动出现。localStorage key = 'digestReadCarry',
 // 结构 [[id, 'YYYY-MM-DD'], ...]; 每次启动清 >7 天的。
@@ -3608,22 +4187,23 @@ function _digestTodayKey() {
   const d = new Date();
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
+// 取最近一天的记录,不和本地日期比:周末和刚过零点时服务器的「今天」还是上一个交易日,
+// 按本地日期清会把已读记录整个丢掉。日期真的变了由 _digestRollReadDay 重置。
 function _digestLoadReadState() {
   try {
-    const t = _digestTodayKey();
-    // 清掉非今天的旧 key
-    for (let i = localStorage.length - 1; i >= 0; i--) {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && k.indexOf('digestRead_') === 0 && k !== 'digestRead_' + t) localStorage.removeItem(k);
+      if (k && k.indexOf('digestRead_') === 0) keys.push(k);
     }
-    const raw = localStorage.getItem('digestRead_' + t);
-    if (raw) {
-      const obj = JSON.parse(raw);
-      if (obj && obj.date === t && Array.isArray(obj.ids)) {
-        _digestReadIds = new Set(obj.ids.map(String));
-        _digestReadDate = t;
-        _digestHideRead = !!obj.hideRead;
-      }
+    keys.sort();
+    const last = keys.pop();
+    keys.forEach(function(k) { localStorage.removeItem(k); });
+    const obj = last ? JSON.parse(localStorage.getItem(last)) : null;
+    if (obj && Array.isArray(obj.ids)) {
+      _digestReadIds = new Set(obj.ids.map(String));
+      _digestReadDate = last.slice('digestRead_'.length);
+      _digestHideRead = obj.hideRead !== false;
     }
   } catch (e) {}
 }
@@ -3636,126 +4216,136 @@ function _digestSaveReadState() {
     }));
   } catch (e) {}
 }
-function digestMarkAllRead() {
+function _digestMarkRead(list) {
   const t = _digestTodayKey();
   if (_digestReadDate !== t) { _digestReadIds = new Set(); _digestReadDate = t; }
-  // 「目前的」= 当前过滤后已渲染的列表(标题/分类/ticker 等本日筛选都尊重)
-  const visible = window._digestLastRendered || [];
   const blUrls = [];
-  visible.forEach(function(it) {
+  list.forEach(function(x) { _digestCopies(x).forEach(function(it) {
     if (it && it.id != null) {
       _digestReadIds.add(String(it.id));
       // 也塞进跨天 carry: 用条目本身的 _date (若有) 作为 mark 日期,
       // 让"今天+昨未读"合并时能识别昨天已读的条目
       _digestReadCarry.set(String(it.id), it._date || t);
     }
-    if (it && it._bilingual && it.url) blUrls.push(it.url);   // 双语四家:额外持久化到服务器
-  });
+    if (it && it._bilingual && it.url) { it._seen = true; blUrls.push(it.url); }   // 免费源:额外持久化到服务器
+  }); });
   _digestHideRead = true;
   _digestSaveReadState();
   _digestSaveReadCarry();
-  _digestBlMarkSeen(blUrls);   // WSJ/Barron/MW 标已读同步进 bilingual state → 回传扩展
+  _digestBlMarkSeen(blUrls);   // 同步进 bilingual state → 回传扩展
   digestRenderActive(true);   // 跳顶,否则全部隐藏后停在原位很迷
 }
-function digestShowAllRead() {
-  _digestHideRead = false;
-  _digestSaveReadState();
-  digestRenderActive(true);   // 重新显示全部 → 回到第一条
+// 读过 = 自己标的,或者在原网站、扩展、别的设备上看过的(服务器记着);同一篇的任何一份读过都算
+function _digestIsRead(it) {
+  return _digestCopies(it).some(function(x) { return !!x._seen || (x.id != null && _digestReadIds.has(String(x.id))); });
 }
-function _digestUpdateReadBtns() {
-  const t = _digestTodayKey();
-  if (_digestReadDate && _digestReadDate !== t) { _digestReadIds = new Set(); _digestReadDate = t; _digestHideRead = false; }
-  const cnt = _digestReadIds.size;
-  const bH = document.getElementById('dgReadHideBtn');
-  const bS = document.getElementById('dgReadShowBtn');
-  // ✓ 标已读:始终可见(可累加);带读过的条数
-  if (bH) bH.textContent = cnt ? ('✓ 标已读 ' + cnt) : '✓ 标已读';
-  // 👁 显示全部:有读过的 + 当前在隐藏态时才显示
-  if (bS) bS.style.display = (cnt && _digestHideRead) ? 'inline-flex' : 'none';
+// 「目前的」= 当前筛选后列出来的(分类/情绪/关键词等都尊重)
+function digestMarkAllRead() {
+  const list = (window._digestLastRendered || []).filter(function(it) { return !_digestIsRead(it); });
+  if (list.length) _digestMarkRead(list); else if (!_digestHideRead) digestShowAllRead();
+}
+function digestShowAllRead() {         // 已读的列出来 / 再藏起来
+  _digestHideRead = !_digestHideRead;
+  _digestSaveReadState();
+  digestRenderActive(true);
+}
+// 换天了:已读记录从头来
+function _digestRollReadDay(today) {
+  if (_digestReadDate && _digestReadDate !== today) { _digestReadIds = new Set(); _digestReadDate = today; _digestHideRead = true; }
+}
+function _digestPaintReadBtn(n) {
+  const b = document.getElementById('dgReadShowBtn'); if (!b) return;
+  b.title = _digestHideRead ? ztt('把读过的也列出来', 'List the stories you have read as well') : ztt('读过的不再列出来', 'Hide the stories you have read');
+  const verb = _digestHideRead ? zt('显示', 'Show ') : zt('隐藏', 'Hide '), what = zt('已读 ' + n, n + ' read');
+  b.innerHTML = '<span class="dg-verb">' + verb + '</span>' + what;          // 手机上只留数字,不然搜索框只剩两个字宽
+  b.setAttribute('aria-label', verb + what);
+  b.style.display = n ? '' : 'none';
 }
 _digestLoadReadState();
 let _digestInFilter = { channel: '', ticker: '', sentiment: '', mustread: false, fvai: false };
+// 打开过的新闻标题变灰。存浏览器,只留最近 400 条。
+let _digestOpened = new Set();
+try { _digestOpened = new Set(JSON.parse(localStorage.getItem('digestOpened') || '[]')); } catch (e) {}
+function _digestMarkOpened(it) {
+  const key = _digestItemKey(it); if (!key) return;
+  _digestOpened.delete(key); _digestOpened.add(key);
+  try { localStorage.setItem('digestOpened', JSON.stringify(Array.from(_digestOpened).slice(-400))); } catch (e) {}
+  document.querySelectorAll('#tab-digest .dg-row').forEach(function(r) { if (_digestItemKey(r._it) === key) r.classList.add('seen'); });
+}
 
-// 情绪徽章 {color,lbl} 或 null
+// 情绪标签:带方向的才在标题后面标出来
 function digestSentBadge(s) {
   const v = parseInt(s, 10);
-  if (isNaN(v)) return null;
-  if (v > 0) return { color: '#3fb950', lbl: '▲+' + v };
-  if (v < 0) return { color: '#f85149', lbl: '▼' + v };
-  return { color: '#8b949e', lbl: '●' };
+  if (isNaN(v) || !v) return null;
+  return v > 0 ? { cls: 'zpos', lbl: '▲' + v } : { cls: 'zneg', lbl: '▼' + (-v) };
+}
+const _DG_TAGS = { '财报': 'Earnings', '财报超预期': 'Earnings beat', '财报不及': 'Earnings miss', '指引': 'Guidance', '指引上调': 'Guidance up', '指引下调': 'Guidance cut',
+  '并购': 'M&A', '大合同': 'Big contract', '回购': 'Buyback', '异动': 'Mover', '股票拆分': 'Split', '股息': 'Dividend', '股息上调': 'Dividend up', '管理层': 'Management',
+  '破产': 'Bankruptcy', '目标价': 'Price target', '法律': 'Legal', '增发': 'Offering', '分析师': 'Analyst', '分析师升级': 'Upgrade', '分析师降级': 'Downgrade', '分拆': 'Spin-off',
+  '内幕': 'Insider', '临床数据': 'Trial data', 'FDA被拒': 'FDA rejection', 'FDA获批': 'FDA approval', 'FDA': 'FDA', '利率': 'Rates', '宏观': 'Macro', '通胀': 'Inflation', '就业': 'Jobs', '关税': 'Tariffs', '地缘': 'Oil and war', '增长': 'Growth' };
+function _dgTagEl(it) {
+  if (it.mr !== 1 || !it.mr_tag) return null;
+  // AI 精修过的标签是自由中文,英文界面里没有对应的词就只写「必读」
+  const b = _dgEl('span', 'dg-mrbadge ' + (it.mr_b === 'B' ? 'b' : 'a'), zt(it.mr_tag, _DG_TAGS[it.mr_tag] || (/[^\\x00-\\x7f]/.test(it.mr_tag) ? 'Must-read' : it.mr_tag)));
+  b.title = ztt('必读', 'Must-read');
+  return b;
 }
 // 把一个 digest 标的渲染成可点击元素 → 打开 TA 单票详情页(走全局 [data-ta-tk] 委托)。
 // 保留原文(可能带 $)显示, data-ta-tk 存清洗后的纯代码。
 function _dgTkEl(sym) {
-  const raw = String(sym == null ? '' : sym).trim();
-  const clean = raw.toUpperCase().replace(/^\\$/, '');
-  const s = document.createElement('span');
-  s.className = 'dg-tk-link';
-  s.setAttribute('data-ta-tk', clean);
-  s.style.cursor = 'pointer';
-  s.style.color = '#58a6ff';
-  s.title = '点击看 ' + clean + ' 单票详情';
-  s.textContent = raw;
+  const s = _dgEl('span', 'dg-tk-link', String(sym == null ? '' : sym).trim());
+  s.setAttribute('data-ta-tk', _dgSym(sym));
+  s.title = ztt('看 ' + _dgSym(sym) + ' 的个股详情', 'Open ' + _dgSym(sym) + ' details');
   return s;
 }
-// 用 DOM API 构建正文(避免 innerHTML 转义坑；点开才构建→不卡)
-// 默认「对照」(一段英一段中)。openMode='en' 时只显英文(供"全部展开"避免批量翻译)。
-function digestBuildBody(it, openMode) {
-  // 免费源(Finviz / WSJ / MarketWatch):只存标题 + 摘要(中英对照),全文到出版方网站看
-  if (it && it._bilingual) {
-    const b = document.createElement('div'); b.className = 'dg-rowbody';
-    const meta = document.createElement('div'); meta.className = 'dg-meta';
-    meta.textContent = '来源:' + (it.source || 'Bilingual') + (it.section ? ' · ' + it.section : '');
-    b.appendChild(meta);
-    if (it.body) {
-      const pe = document.createElement('div'); pe.className = 'dg-teaser'; pe.style.color = '#c9d1d9';
-      pe.textContent = it.body; b.appendChild(pe);
+
+// ── 正文 ──
+// 点开才构建。免费源只有摘要,全文在出版方网站;Benzinga 是分段的全文,默认一段英文一段中文。
+// bar 是放按钮的地方(阅读区用它自己的顶栏),不给就在正文上面自己建一条。
+function digestBuildBody(it, openMode, bar) {
+  const b = _dgEl('div', 'dg-story');
+  b._mode = openMode || (_dgShowCn() ? 'both' : 'en');
+  if (!bar) { bar = _dgEl('div', 'dg-trbar dg-line'); b.appendChild(bar); }
+  const url = _dgHref(it.url);
+  if (it._bilingual) {
+    if (it.body) b.appendChild(_dgEl('div', 'dg-teaser', it.body));
+    if (it.body_cn) b.appendChild(_dgEl('div', 'dg-teaser dg-zh', it.body_cn));
+    b.appendChild(_dgEl('p', 'dg-note', it.body ? zt('这是摘要，全文在 ' + it.source + ' 网站上看。', 'This is the summary. The full story is on ' + it.source + '.')
+                                                 : zt(it.source + ' 只给了标题，全文在原网站上看。', it.source + ' gives only the headline. The full story is on the original site.')));
+    if (url) {
+      const a = _dgEl('a', 'zb primary'); a.href = url; a.target = '_blank'; a.rel = 'noopener';
+      a.appendChild(_dgIcon('external', true)); a.appendChild(document.createTextNode(zt('去原网站看全文', 'Read the full story')));
+      a.addEventListener('click', function(ev) { ev.stopPropagation(); _digestSeenOriginal(it); });
+      b.appendChild(a);
     }
-    if (it.body_cn) {
-      const pz = document.createElement('div'); pz.className = 'dg-teaser dg-zh'; pz.style.color = '#9cc3ff';
-      pz.textContent = it.body_cn; b.appendChild(pz);
-    }
-    const p = document.createElement('div'); p.className = 'dg-teaser'; p.style.color = '#6e7681';
-    p.textContent = '全文在出版方网站打开(用你自己的订阅)。';
-    b.appendChild(p);
-    const btn = document.createElement('a');
-    btn.href = it.url || '#'; btn.target = '_blank'; btn.rel = 'noopener';
-    btn.textContent = '📖 阅读原文';
-    btn.style.cssText = 'display:inline-block;padding:6px 12px;background:#1f6feb;color:#fff;border-radius:5px;text-decoration:none;margin-top:6px;font-size:12px';
-    b.appendChild(btn);
+    if (bar.parentNode === b) bar.remove();
     return b;
   }
-  const b = document.createElement('div'); b.className = 'dg-rowbody';
-  b._mode = openMode || 'both';
-  function meta(prefix, txt) { const d = document.createElement('div'); d.className = 'dg-meta'; d.textContent = prefix + txt; b.appendChild(d); return d; }
-  const bar = document.createElement('div'); bar.className = 'dg-trbar';
-  const btn = document.createElement('button'); btn.className = 'dg-trbtn';
-  btn.addEventListener('click', function(ev) { ev.stopPropagation(); digestBodyToggle(b, it, btn); });
-  bar.appendChild(btn); b.appendChild(bar);
-  if (it.channels && it.channels.length) {
-    const d = document.createElement('div'); d.className = 'dg-meta'; d.appendChild(document.createTextNode('🗂 '));
-    it.channels.slice(0, 12).forEach(function(c) { const s = document.createElement('span'); s.className = 'dg-chan'; s.textContent = c; d.appendChild(s); });
-    b.appendChild(d);
+  if (_dgShowCn()) {
+    b._btn = _dgBtn('quiet', '', zt('中文对照', 'Chinese'), ztt('每段英文下面显示中文', 'Show the Chinese under each paragraph'), function() { digestBodyToggle(b, it); });
+    bar.appendChild(b._btn);
+    // 修"Google 返英文原样、缓存卡死"那类假中文:跳过缓存重翻标题和正文
+    bar.appendChild(_dgBtn('icon quiet', 'refresh', '', ztt('重新翻译这一条', 'Translate this story again'), function(btn) { digestRetranslate(it, btn); }));
   }
-  if (it.tickers && it.tickers.length) {
-    const d = document.createElement('div'); d.className = 'dg-meta'; d.appendChild(document.createTextNode('🏷 '));
-    it.tickers.forEach(function(t, i) { if (i) d.appendChild(document.createTextNode(' · ')); d.appendChild(_dgTkEl(t)); });
-    b.appendChild(d);
-  }
-  if (it.teaser) { const d = document.createElement('div'); d.className = 'dg-teaser'; d.textContent = it.teaser; b.appendChild(d); }
-  if (it.quotes && it.quotes.length) meta('💹 ', it.quotes.join(' · '));
-  if (it.links && it.links.length) {
-    const d = document.createElement('div'); d.className = 'dg-meta'; d.appendChild(document.createTextNode('🔗 '));
-    it.links.slice(0, 12).forEach(function(u, i) { const a = document.createElement('a'); a.href = u; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'link ' + (i + 1); d.appendChild(a); d.appendChild(document.createTextNode(' ')); });
-    b.appendChild(d);
-  }
-  const paras = document.createElement('div'); paras.className = 'dg-paras'; b.appendChild(paras);
-  b._paras = paras; b._btn = btn;
-  (it.images || []).slice(0, 8).forEach(function(u) { const im = document.createElement('img'); im.className = 'dg-img'; im.loading = 'lazy'; im.src = u; b.appendChild(im); });
+  const dl = _dgEl('dl', 'dg-facts');
+  function fact(k, fill) { dl.appendChild(_dgEl('dt', '', k)); const dd = _dgEl('dd'); fill(dd); dl.appendChild(dd); }
+  if (it.tickers && it.tickers.length) fact(zt('股票', 'Tickers'), function(dd) { it.tickers.forEach(function(t, i) { if (i) dd.appendChild(document.createTextNode('  ')); dd.appendChild(_dgTkEl(t)); }); });
+  if (it.quotes && it.quotes.length) fact(zt('发稿时涨跌', 'Move at the time'), function(dd) { dd.textContent = it.quotes.join('  '); });
+  if (it.channels && it.channels.length) fact(zt('分类', 'Category'), function(dd) { dd.textContent = it.channels.slice(0, 12).join(', '); });
+  if (it.links && it.links.length) fact(zt('链接', 'Links'), function(dd) {
+    it.links.slice(0, 12).forEach(function(u) {
+      const h = _dgHref(u); if (!h) return;
+      const a = _dgEl('a', '', h.replace(/^https?:[/][/](www[.])?/, '').slice(0, 60)); a.href = h; a.target = '_blank'; a.rel = 'noopener';
+      dd.appendChild(a); dd.appendChild(_dgEl('br'));
+    });
+  });
+  if (dl.firstChild) b.appendChild(dl);
+  if (it.teaser) b.appendChild(_dgEl('div', 'dg-teaser', it.teaser));
+  b._paras = _dgEl('div', 'dg-paras'); b.appendChild(b._paras);
+  (it.images || []).slice(0, 8).forEach(function(u) { if (!_dgHref(u)) return; const im = _dgEl('img', 'dg-img'); im.loading = 'lazy'; im.src = _dgHref(u); b.appendChild(im); });
   digestRenderParas(b, it);   // 按 _mode 渲染(对照→自动取译文)
   return b;
 }
-// 按 b._mode 渲染段落：en=只英 / cn=只中 / both=一段英一段中。需中文且未译→拉取后再渲染。
 // 表格 header / 短 term(P/E, 公司, ROE 之类) 原文里就是独立段落, 若连续多段每段 < 25 字,
 // 把它们合并成一个「紧凑段」用 · 分隔, 避免翻译后每 term 独占 3 行(英+中+空)拉长列表。
 const _DG_TIGHT_LEN = 25;
@@ -3766,620 +4356,960 @@ function _dgIsCssLike(s) {
   if (!t) return false;
   return /\\{[^}]*[a-zA-Z一-鿿-]+\\s*[:：]\\s*[^;}]+[;}]/.test(t);
 }
+function _dgP(text, cls) { return _dgEl('p', cls, text); }
+// 收藏里的 Benzinga 新闻只存了标题:按日期和 id 回那天的文件里取正文
+const _digestBodyAsked = {};
+function _digestFillBody(it) {
+  const id = String(it.id == null ? '' : it.id).split('#').pop(), d = it._date;
+  if (it._bilingual || !d || !id) return Promise.resolve(false);
+  if (!_digestBodyAsked[d]) {
+    _digestBodyAsked[d] = _dgGet('/api/digest/day?date=' + encodeURIComponent(d));
+    _digestBodyAsked[d].catch(function() { delete _digestBodyAsked[d]; });
+  }
+  return _digestBodyAsked[d].then(function(r) {
+    const full = (r.items || []).find(function(x) { return String(x.id) === id; });
+    if (!full || !(full.body || []).length) return false;
+    ['body', 'body_cn', 'teaser', 'quotes', 'links', 'images', 'channels', 'tickers'].forEach(function(k) { if (full[k] && full[k].length) it[k] = full[k]; });
+    if (!it.title_cn && full.title_cn) it.title_cn = full.title_cn;
+    it.id = id;
+    return true;
+  });
+}
+// 按 b._mode 渲染段落：en=只英 / both=一段英一段中。需中文且未译→拉取后再渲染。
 function digestRenderParas(b, it) {
   const mode = b._mode, host = b._paras, en = it.body || [];
-  if (b._btn) b._btn.textContent = (mode === 'en') ? '英文 ▾' : (mode === 'cn') ? '中文 ▾' : '对照 ▾';
-  function _isShort(s) { return (s || '').length < _DG_TIGHT_LEN; }
-  function _flushTight(buf) {
-    if (!buf.length) return;
-    if (buf.length === 1) {
-      const p = buf[0];
-      if (p.en) host.appendChild(_dgP(p.en, 'dg-p-en'));
-      if (p.cn) host.appendChild(_dgP(p.cn, 'dg-p-cn'));
-      return;
-    }
-    const enTxt = buf.map(function(p){ return p.en; }).filter(Boolean).join(' · ');
-    const cnTxt = buf.map(function(p){ return p.cn; }).filter(Boolean).join(' · ');
-    if (enTxt) host.appendChild(_dgP(enTxt, 'dg-p-en dg-p-tight'));
-    if (cnTxt) host.appendChild(_dgP(cnTxt, 'dg-p-cn dg-p-tight'));
+  _dgOn(b._btn, mode === 'both');
+  if (!en.length) {
+    if (b._asked) { host.replaceChildren(_dgEl('p', 'dg-note', zt('这条没有正文。', 'This story has no text.'))); return; }
+    b._asked = true;
+    host.replaceChildren(_dgEl('p', 'dg-note', zt('正在取正文', 'Loading the text')));
+    _digestFillBody(it).then(function(ok) { if (ok && it === (_digestStory || {}).it) _digestPaintStory(); else digestRenderParas(b, it); })
+      .catch(function(e) { b._asked = false; host.replaceChildren(_dgEl('p', 'dg-note', zt('正文没有加载出来。', 'The text could not be loaded. ') + e.message), _dgBtn('', 'refresh', zt('重试', 'Try again'), '', function() { digestRenderParas(b, it); })); });
+    return;
   }
   function draw() {
-    host.innerHTML = '';
-    const cn = it.body_cn || [];
-    if (mode === 'en') {
-      let buf = [];
-      en.forEach(function(p) {
-        if (_dgIsCssLike(p)) return;   // 过滤嵌入的 CSS 声明
-        if (_isShort(p)) { buf.push({en: p, cn: null}); }
-        else { _flushTight(buf); buf = []; host.appendChild(_dgP(p, 'dg-p-en')); }
-      });
-      _flushTight(buf);
-      return;
-    }
-    if (mode === 'cn') {
-      const src = cn.length ? cn : en;
-      let buf = [];
-      src.forEach(function(p) {
-        if (_dgIsCssLike(p)) return;
-        if (_isShort(p)) { buf.push({en: null, cn: p}); }
-        else { _flushTight(buf); buf = []; host.appendChild(_dgP(p, 'dg-p-cn')); }
-      });
-      _flushTight(buf);
-      return;
-    }
-    // both: 交错对照 + 短段合并 + CSS 过滤(任一是 CSS 视为该 pair 都跳过)
-    const n = Math.max(en.length, cn.length);
+    const cn = mode === 'both' ? (it.body_cn || []) : [];
     let buf = [];
-    for (let i = 0; i < n; i++) {
+    host.innerHTML = '';
+    function pair(e, c, tight) {
+      if (e) host.appendChild(_dgP(e, 'dg-p-en' + tight));
+      if (c) host.appendChild(_dgP(c, 'dg-p-cn dg-zh' + tight));
+    }
+    function flush() {
+      if (buf.length === 1) pair(buf[0][0], buf[0][1], '');
+      else if (buf.length) pair(buf.map(function(p) { return p[0]; }).filter(Boolean).join(' · '), buf.map(function(p) { return p[1]; }).filter(Boolean).join(' · '), ' dg-p-tight');
+      buf = [];
+    }
+    for (let i = 0; i < Math.max(en.length, cn.length); i++) {
       const e = en[i] || '', c = cn[i] || '';
       if (_dgIsCssLike(e) || _dgIsCssLike(c)) continue;
-      if (_isShort(e) && _isShort(c)) {
-        buf.push({en: e, cn: c});
-      } else {
-        _flushTight(buf); buf = [];
-        if (e) host.appendChild(_dgP(e, 'dg-p-en'));
-        if (c) host.appendChild(_dgP(c, 'dg-p-cn'));
-      }
+      if (e.length < _DG_TIGHT_LEN && c.length < _DG_TIGHT_LEN) buf.push([e, c]);
+      else { flush(); pair(e, c, ''); }
     }
-    _flushTight(buf);
+    flush();
   }
-  if ((mode === 'cn' || mode === 'both') && !(it.body_cn && it.body_cn.length) && en.length) {
-    host.innerHTML = '<p style="color:#8b949e">翻译中…</p>';
-    fetch('/api/digest/translate_article', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date: it._date, id: it.id })
-    }).then(function(r) { return r.json(); }).then(function(d) {
-      it.body_cn = d.body_cn || [];
-      if (d.title_cn) it.title_cn = d.title_cn;
-      draw();
-    }).catch(function() { host.innerHTML = '<p style="color:#f85149">翻译失败</p>'; });
-  } else { draw(); }
+  draw();
+  if (mode !== 'both' || (it.body_cn && it.body_cn.length)) return;
+  const wait = _dgEl('p', 'dg-note', zt('正在翻译正文', 'Translating'));
+  host.insertBefore(wait, host.firstChild);
+  const fail = function() { wait.textContent = zt('正文没有翻译出来。点上面的刷新图标再试一次。', 'The text could not be translated. The refresh icon above tries again.'); };
+  _dgGet('/api/digest/translate_article', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: new AbortController().signal,      // 长文要翻很久,不限时
+    body: JSON.stringify({ date: it._date, id: it.id })
+  }).then(function(d) {
+    it.body_cn = d.body_cn || [];
+    if (d.title_cn) it.title_cn = d.title_cn;
+    if (b._mode === mode) { if (it.body_cn.some(Boolean)) draw(); else fail(); }
+    _digestSyncTitle(it);
+  }).catch(fail);
 }
-function _dgP(text, cls) { const x = document.createElement('p'); x.className = cls; x.textContent = text; return x; }
-// 切换：对照(both, 一段英一段中) ↔ 英文(en)。固定格式, 不要纯中文。
-function digestBodyToggle(b, it, btn) {
-  const order = ['both', 'en'];
-  let i = order.indexOf(b._mode);
-  if (i < 0) i = 0;
-  b._mode = order[(i + 1) % 2];
+function digestBodyToggle(b, it) {
+  b._mode = b._mode === 'both' ? 'en' : 'both';
   digestRenderParas(b, it);
 }
-// 构建单行表头(正文点开才建)
-function _digestMakeRow(it, showDate) {
-  const row = document.createElement('div'); row.className = 'dg-row'; row._it = it;
-  const head = document.createElement('div'); head.className = 'dg-rowhead';
-  // 双语条目加多选 checkbox(仅 UI, 不入库);点 checkbox 不展开卡片
-  if (it && it._bilingual) {
-    const cb = document.createElement('input');
-    cb.type = 'checkbox'; cb.className = 'dg-cb';
-    cb.checked = _digestSelectedUrls.has(it.url);
-    cb.style.cssText = 'margin-right:8px;cursor:pointer;flex-shrink:0;transform:scale(1.1)';
-    cb.addEventListener('click', function(ev) { ev.stopPropagation(); digestToggleSelect(it.url, cb); });
-    head.appendChild(cb);
-  }
-  const t = document.createElement('span'); t.className = 't';
-  t.textContent = (showDate && it._date ? it._date + ' ' : '') + (it.hhmm || '');
-  head.appendChild(t);
-  const ttl = document.createElement('span'); ttl.className = 'ttl';
-  const en = document.createElement('span'); en.className = 'ttl-en';
-  // 双语条目:标题前加醒目彩色 source badge (跟 benzinga 视觉区分)
-  if (it && it._bilingual) {
-    const _blPal = { 'Finviz': ['#2f6fdf','Finviz'], 'WSJ': ['#8b4513','WSJ'], "Barron's": ['#6f42c1','Barron'], 'MarketWatch': ['#e36209','MW'] };
-    const p = _blPal[it.source] || ['#1f6feb', (it.source || 'BL')];
-    const sb = document.createElement('span');
-    sb.style.cssText = 'background:' + p[0] + ';color:#fff;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:700;margin-right:6px;letter-spacing:0.3px';
-    sb.textContent = '📰 ' + p[1];
-    en.appendChild(sb);
-  }
-  en.appendChild(document.createTextNode(it.title || ''));
-  const bd = digestSentBadge(it.sentiment);
-  if (bd) { const sb = document.createElement('span'); sb.className = 'dg-sent'; sb.style.color = bd.color; sb.style.borderColor = bd.color; sb.style.marginLeft = '6px'; sb.textContent = bd.lbl; en.appendChild(sb); }
-  if (it.mr === 1 && it.mr_tag) { const mb = document.createElement('span'); mb.className = 'dg-mrbadge ' + (it.mr_b === 'B' ? 'b' : 'a'); mb.textContent = it.mr_tag; en.appendChild(mb); }
-  ttl.appendChild(en);
-  const cn = document.createElement('span'); cn.className = 'ttl-cn'; cn.textContent = it.title_cn || '';
-  ttl.appendChild(cn); row._ttlCn = cn;
-  head.appendChild(ttl);
-  const tags = document.createElement('span'); tags.className = 'tags';
-  (it.tickers || []).forEach(function(t, i) { if (i) tags.appendChild(document.createTextNode(' ')); tags.appendChild(_dgTkEl(t)); });
-  if (it.channels && it.channels.length) tags.appendChild(document.createTextNode((it.tickers && it.tickers.length ? '  ·  ' : '') + it.channels.slice(0, 3).join(',')));
-  head.appendChild(tags);
-  // 双语条目:点标题(row 头)直接开原文 tab,不展开卡片(checkbox 已 stopPropagation 不受影响)
-  if (it && it._bilingual) {
-    head.addEventListener('click', function() { if (it.url) { window.open(it.url, '_blank', 'noopener'); _digestBlMarkSeen(it.url); } });
-  } else {
-    head.addEventListener('click', function() { digestToggleRow(row); });
-  }
-  // ↻ 重翻按钮:每行都有,常驻显示(SEC 双语一致)。点了 force 走 translate_article
-  //   强制重翻标题(+ 已展开时的正文),覆盖缓存 —— 修 "Google 返英文原样、缓存卡死"
-  //   那类假中文行(cache 里 't' 是英文,前端一直显英文)。双语条目无 id, 跳过。
-  if (it && !it._bilingual && it.id != null) {
-    const rb = document.createElement('span');
-    rb.className = 'dg-reload';
-    rb.setAttribute('title', '重翻这条 (跳过缓存)');
-    rb.textContent = '↻';
-    rb.addEventListener('click', function(ev) { ev.stopPropagation(); digestReloadRow(row, rb); });
-    head.appendChild(rb);
-  }
-  // ❤️ 喜欢:有稳定 key 才显;点击 stopPropagation 不触发展开/开原文
-  const _lk = _digestItemKey(it);
-  if (_lk) {
-    const hb = document.createElement('span');
-    hb.className = 'dg-like';
-    hb.setAttribute('data-key', _lk);
-    hb.style.cssText = 'cursor:pointer;margin-left:8px;flex-shrink:0;font-size:14px;user-select:none';
-    _digestSyncHeart(hb, _lk);
-    hb.addEventListener('click', function(ev) { ev.stopPropagation(); digestToggleLike(it, hb); });
-    head.appendChild(hb);
-  }
-  row.appendChild(head);
-  return row;
-}
-
-// 手动重翻单条:调 translate_article {force:true} 覆盖缓存的标题+正文;
-// 更新 row._it 的 title_cn/body_cn 并刷新界面(标题原地改,body 若展开则重渲)。
-function digestReloadRow(row, btn) {
-  const it = row && row._it; if (!it || it.id == null || !it._date) return;
-  if (btn) { btn.classList.add('busy'); btn.textContent = '⟳'; }
+// 手动重翻单条:force 覆盖缓存的标题和正文
+function digestRetranslate(it, btn) {
+  if (!it || it.id == null || !it._date) return;
+  if (btn) btn.disabled = true;
   fetch('/api/digest/translate_article', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ date: it._date, id: it.id, force: true })
-  }).then(function(r) { return r.json(); }).then(function(d) {
-    if (d.title_cn) { it.title_cn = d.title_cn; if (row._ttlCn) row._ttlCn.textContent = d.title_cn; }
-    else if (row._ttlCn) row._ttlCn.textContent = '';       // 翻不出来: 清空,别再显假中文
-    if (d.body_cn) it.body_cn = d.body_cn;
-    if (row.classList.contains('open')) {
-      const bd = row.querySelector('.dg-rowbody');
-      if (bd) digestRenderParas(bd, it);
-    }
-    if (btn) { btn.classList.remove('busy'); btn.textContent = '↻'; }
-  }).catch(function() {
-    if (btn) { btn.classList.remove('busy'); btn.textContent = '!'; setTimeout(function(){ btn.textContent = '↻'; }, 1500); }
-  });
+  }).then(function(r) { if (!r.ok) throw 0; return r.json(); }).then(function(d) {
+    const zh = function(x) { return /[\\u4e00-\\u9fff]/.test(x || ''); };
+    it.title_cn = d.title_cn || (zh(it.title_cn) ? it.title_cn : '');      // 没翻出来就留着原来的中文;假中文(其实是英文)清掉
+    if ((d.body_cn || []).some(Boolean)) it.body_cn = d.body_cn;
+    document.querySelectorAll('#tab-digest .dg-story').forEach(function(b) { if (b._it === it && b._paras) digestRenderParas(b, it); });
+    _digestSyncTitle(it);
+    if (!d.asked) _dgSay(zt('找不到这条新闻的原文，没有重新翻译。', 'The original text of this story is gone, so it was not translated again.'));
+    else if (d.missed) _dgSay(d.missed < d.asked ? zt('有 ' + d.missed + ' 段这次没有翻成，那几段还是原来的样子。', d.missed + ' of ' + d.asked + ' parts were not translated this time; those stay as they were.')
+      : zh(it.title_cn) || (it.body_cn || []).some(zh) ? zt('这次没有翻成，还是原来的译文。过一会儿再试。', 'The translation did not work, so the old one stays. Try again in a while.')
+      : zt('没有翻译成功，过一会儿再试。', 'The translation did not work. Try again in a while.'));
+  }).catch(function() { _dgSay(zt('没有翻译成功，过一会儿再试。', 'The translation did not work. Try again in a while.')); }).finally(function() { if (btn) btn.disabled = false; });
 }
-// 渲染目录列表：按 it.id 增量协调——复用已有行(保留已展开阅读的正文)，只增/删/重排，
-// 绝不整页重渲染。这样后台 SSE 来新文章只插入，不会把你正在看的文章弄没。date 用于翻译缓存定位。
-function renderDigestList(items, host, showDate, date) {
-  if (!host) return;
-  if (!items || !items.length) { host.innerHTML = '<div style="color:#8b949e;padding:30px;text-align:center">无内容</div>'; return; }
-  const _sa = _digestScrollAnchor();                                 // 重渲前记滚动锚点
-  const existing = {};
-  host.querySelectorAll(':scope > .dg-row').forEach(function(r) { if (r._it && r._it.id != null) existing[r._it.id] = r; });
-  if (!host.querySelector(':scope > .dg-row')) host.innerHTML = '';   // 清掉占位(加载中/无内容)
-  const keep = {};
-  let prev = null;
-  items.forEach(function(it) {
-    if (!it._date && date) it._date = date;
-    let row = (it.id != null) ? existing[it.id] : null;
-    if (row) {
-      if (row._ttlCn && it.title_cn && row._ttlCn.textContent !== it.title_cn) row._ttlCn.textContent = it.title_cn;
-      row._it = it;                                                  // 刷新数据引用，但保留已展开 body
-    } else {
-      row = _digestMakeRow(it, showDate);
-    }
-    if (it.id != null) keep[it.id] = true;
-    const ref = prev ? prev.nextSibling : host.firstChild;
-    if (row !== ref) host.insertBefore(row, ref);                   // 按新顺序放置(移动节点不丢状态)
-    prev = row;
-  });
-  // 删除已不在列表里的旧行；正在展开阅读的行保留(避免读着读着消失)
-  host.querySelectorAll(':scope > .dg-row').forEach(function(r) {
-    if (r._it && r._it.id != null && !keep[r._it.id] && !r.classList.contains('open')) r.remove();
-  });
-  _digestScrollRestore(_sa);                                         // 重渲后视觉位置补回，不跳
+function _digestSyncTitle(it) {
+  document.querySelectorAll('#tab-digest .dg-row').forEach(function(r) { if (r._it === it) r._ttlCn.textContent = it.title_cn || ''; });
+  if (_digestStory && _digestStory.it === it) {
+    const e = document.querySelector('#digestReader .ttl-cn'); if (e) e.textContent = it.title_cn || '';
+  }
+}
+
+// ── 列表的一行:标题在前,后面是时间、来源、股票 ──
+function _digestMakeRow(it, showDate) {
+  const row = _dgEl('div', 'dg-row'); row._it = it; row.tabIndex = -1; row.setAttribute('role', 'listitem');
+  const head = _dgEl('div', 'dg-rowhead');
+  const ck = _dgEl('label', 'dg-ck'); ck.title = ztt('勾选（x）', 'Select (x)');
+  const cb = _dgEl('input', 'dg-cb'); cb.type = 'checkbox'; cb.tabIndex = -1;
+  cb.addEventListener('change', function() { digestToggleSelect(row._it, cb.checked); });
+  ck.appendChild(cb); head.appendChild(ck); row._cb = cb;
+
+  const ttl = _dgEl('div', 'ttl'), url = _dgHref(it.url);
+  const en = _dgEl(url ? 'a' : 'span', 'ttl-en', it.title || '');
+  if (url) { en.href = url; en.target = '_blank'; en.rel = 'noopener'; en.tabIndex = -1; en.draggable = false; }
+  ttl.appendChild(en);
+  const bd = digestSentBadge(it.sentiment);
+  if (bd) { const s = _dgEl('span', 'dg-sent ' + bd.cls, bd.lbl); s.title = ztt('新闻的情绪标签', 'Sentiment tag of the story'); ttl.appendChild(s); }
+  const tag = _dgTagEl(it); if (tag) ttl.appendChild(tag);
+  row._ttlCn = _dgEl('span', 'ttl-cn', it.title_cn || '');
+  ttl.appendChild(row._ttlCn);
+  head.appendChild(ttl);
+
+  const meta = _dgEl('span', 'meta');
+  meta.appendChild(_dgEl('span', 't', (showDate === 'row' ? _digestDayOf(it).slice(5) + ' ' : '') + _dgTimeOf(it)));
+  const from = _digestSourcesOf(it), src = _dgEl('span', 'src', from[0]);
+  if (from.length > 1) src.title = ztt('也在 ' + from.slice(1).join('、'), 'Also on ' + from.slice(1).join(', '));
+  meta.appendChild(src);
+  const tags = _dgEl('span', 'tags');
+  (it.tickers || []).slice(0, 4).forEach(function(t, i) { if (i) tags.appendChild(document.createTextNode(' ')); tags.appendChild(_dgTkEl(t)); });
+  meta.appendChild(tags);
+  head.appendChild(meta);
+
+  const key = _digestItemKey(it);
+  if (key) {
+    const hb = _dgEl('button', 'dg-like'); hb.tabIndex = -1; hb.setAttribute('data-key', key);
+    hb.appendChild(_dgIcon('heart', true));
+    hb.addEventListener('click', function(ev) { ev.stopPropagation(); digestToggleLike(row._it); });
+    _digestSyncHeart(hb, key);
+    head.appendChild(hb);
+  }
+  head.addEventListener('click', function(ev) { _digestRowClick(row, ev); });
+  // 中键和 Cmd+点击由浏览器开新标签页,这里只记一笔「看过」
+  head.addEventListener('auxclick', function(ev) { if (ev.target.closest('a')) _digestSeenOriginal(row._it); });
+  row.appendChild(head);
+  _digestSyncSeen(row);
+  _digestSyncCheck(row);
+  return row;
+}
+function _digestSyncSeen(row) { row.classList.toggle('seen', _digestOpened.has(_digestItemKey(row._it)) || _digestIsRead(row._it)); }
+// 在原网站打开过 = 读过,同一篇的几份一起记
+function _digestSeenOriginal(it) {
+  _digestMarkOpened(it);
+  _digestBlMarkSeen(_digestCopies(it).filter(function(x) { return x._bilingual; }).map(function(x) { return x.url; }));
+}
+// 列表里显示出来的内容变了没有(Benzinga 会改稿:同一个 id,标题、情绪或正文换了)
+function _digestRowSig(it) { return [it.title, it.sentiment, it.mr, it.mr_tag, (it.tickers || []).join(), String(it.body || '').length, _digestSourcesOf(it).join()].join('|'); }
+// 内容变了的行重做一遍,正在读的换成新内容接着读
+function _digestSwapRow(row, it, showDate) {
+  const n = _digestMakeRow(it, showDate), open = row.classList.contains('open'), sel = row.classList.contains('sel');
+  n.tabIndex = row.tabIndex;
+  row.replaceWith(n);
+  if (open) digestToggleRow(n, 'en');
+  if (sel) { const box = document.getElementById('digestReader'), y = box.scrollTop; n.classList.add('sel'); _digestStory = { it: it }; _digestPaintStory(); box.scrollTop = y; }
+  return n;
+}
+function _digestRowClick(row, ev) {
+  if (ev.target.closest('.dg-ck, .dg-like')) return;
+  const it = row._it, link = ev.target.closest('a');
+  if (ev.metaKey || ev.ctrlKey || ev.shiftKey) { if (link) _digestSeenOriginal(it); return; }
+  _digestSetCursor(row);
+  if (_dgReads()) { if (link) ev.preventDefault(); digestOpenStory(row); return; }
+  // 没有阅读区。只有标题的免费源直接去原网站,别的在原地展开
+  if (it._bilingual && !it.body && _dgHref(it.url)) {
+    if (!link) window.open(_dgHref(it.url), '_blank', 'noopener');
+    _digestSeenOriginal(it);
+    return;
+  }
+  if (link) ev.preventDefault();
+  digestToggleRow(row);
 }
 function digestToggleRow(row, openMode) {
   if (row.classList.contains('open')) {
     row.classList.remove('open');
     const bd = row.querySelector('.dg-rowbody'); if (bd) bd.remove();
-  } else {
-    row.classList.add('open');
-    row.appendChild(digestBuildBody(row._it, openMode));
+    return;
   }
+  row.classList.add('open');
+  const wrap = _dgEl('div', 'dg-rowbody'), story = digestBuildBody(row._it, openMode);
+  story._it = row._it; wrap.appendChild(story); row.appendChild(wrap);
+  _digestMarkOpened(row._it);
 }
-// 自动把某天所有标题谷歌翻译成中文(429→qwen)，回填到行标题
-let _digestTitlesPending = '';
+function digestExpandAll(hostId, open) {
+  const host = hostId ? document.getElementById(hostId) : _digestHost(); if (!host) return;
+  const a = _digestScrollAnchor(host);
+  host.querySelectorAll('.dg-row').forEach(function(row) {
+    if (open !== row.classList.contains('open')) digestToggleRow(row, 'en');  // 批量展开只显英文,避免一次性触发大量翻译
+  });
+  _digestScrollRestore(a);
+}
+
+// 美东日期,和行里的 hh:mm 同一个时区;没有时间戳就用那天的文件日期
+const _dgEtFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+function _digestDayOf(it) { const t = _digestTsMs(it.ts); return t ? _dgEtFmt.format(new Date(t)) : (it._date || ''); }
+function _dgDayLabel(d) {
+  if (!/^\\d{4}-\\d\\d-\\d\\d$/.test(d || '')) return d || '';
+  const x = new Date(d + 'T12:00:00');
+  return zeusLang() === 'en' ? x.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })
+    : x.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
+}
+// 渲染目录列表：按 it.id 增量协调——复用已有行(保留已展开阅读的正文)，只增/删/重排，
+// 绝不整页重渲染。这样后台 SSE 来新文章只插入，不会把你正在看的文章弄没。date 用于翻译缓存定位。
+// showDate: true = 跨天时在每天第一条上面写日期;'row' = 日期写在每一行(收藏按收藏先后排,不按天)。
+// strict: 刚换了筛选条件,正在读的那条不符合也要走;平时刷新则留着它。
+function renderDigestList(items, host, showDate, date, empty, strict) {
+  if (!host) return;
+  host.classList.toggle('dated', showDate === 'row');
+  if (!items || !items.length) { host.replaceChildren(empty || _dgEmpty('news', zt('没有新闻', 'No stories'))); return; }
+  const _sa = _digestScrollAnchor(host);                             // 重渲前记滚动锚点
+  const existing = {};
+  host.querySelectorAll(':scope > .dg-row').forEach(function(r) { if (r._it && r._it.id != null) existing[r._it.id] = r; });
+  host.querySelectorAll(':scope > :not(.dg-row)').forEach(function(e) { e.remove(); });   // 清掉占位(加载中/空状态)
+  const keep = {};
+  let prev = null, lastDay = null;
+  // 跨天,或者整张列表都不是标题上那一天(盘前打开「AI 解读」看到的是昨天的)
+  const many = showDate === true && (new Set(items.map(_digestDayOf)).size > 1 || (date && _digestDayOf(items[0]) !== date));
+  if (many && date === _digestDayOf(items[0])) lastDay = date;      // 最上面那天就是「今天」,不用再写
+  items.forEach(function(it) {
+    if (!it._date && date) it._date = date;
+    let row = (it.id != null) ? existing[it.id] : null;
+    if (row) {
+      const old = row._it;
+      if (old !== it && old.title === it.title) ['title_cn', 'body_cn'].forEach(function(k) { if (!(it[k] && it[k].length) && old[k]) it[k] = old[k]; });
+      if (old !== it && row._sig !== _digestRowSig(it)) row = _digestSwapRow(row, it, showDate);
+      if (it.title_cn && row._ttlCn.textContent !== it.title_cn) row._ttlCn.textContent = it.title_cn;
+      row._it = it;                                                  // 刷新数据引用，但保留已展开 body
+      _digestSyncSeen(row);
+    } else {
+      row = _digestMakeRow(it, showDate);
+    }
+    row._sig = _digestRowSig(it);
+    if (it.id != null) keep[it.id] = true;
+    const day = many ? _digestDayOf(it) : '';
+    if (many && day !== lastDay) row.setAttribute('data-day', _dgDayLabel(day)); else row.removeAttribute('data-day');
+    lastDay = day;
+    const ref = prev ? prev.nextSibling : host.firstChild;
+    if (row !== ref) host.insertBefore(row, ref);                   // 按新顺序放置(移动节点不丢状态)
+    prev = row;
+  });
+  // 删除已不在列表里的旧行；正在读的行保留(避免读着读着消失)
+  host.querySelectorAll(':scope > .dg-row').forEach(function(r) {
+    if (r._it && r._it.id != null && !keep[r._it.id] && (strict || !r.classList.contains('open') && !r.classList.contains('sel'))) r.remove();
+  });
+  if (!host.querySelector(':scope > .dg-row[tabindex="0"]')) host.querySelector(':scope > .dg-row').tabIndex = 0;
+  _digestScrollRestore(_sa);                                         // 重渲后视觉位置补回，不跳
+}
 // 保持滚动锚点：DOM 变动(标题回填/增量重渲)会改变上方行高→视口乱跳。
-// 锚定"正在展开阅读的行"(或视口顶部首个可见行)，变动后把滚动量补回，使其视觉不动。
-function _digestScrollAnchor() {
-  const sc = document.getElementById('tab-digest'); if (!sc) return null;
-  let anchor = document.querySelector('#tab-digest .dg-row.open');
-  if (!anchor) {
-    const rows = document.querySelectorAll('#tab-digest .dg-row');
-    const top = sc.getBoundingClientRect().top;
-    for (let i = 0; i < rows.length; i++) { const r = rows[i].getBoundingClientRect(); if (r.bottom > top + 1) { anchor = rows[i]; break; } }
-  }
-  if (!anchor) return null;
-  return { sc: sc, anchor: anchor, top: anchor.getBoundingClientRect().top };
+// 锚定"正在读的行"(或视口顶部首个可见行)，变动后把滚动量补回，使其视觉不动。
+// 停在最顶上时不锚定:新来的新闻就该出现在眼前。
+function _digestScrollAnchor(host) {
+  if (!host || host.scrollTop < 4) return null;
+  const box = host.getBoundingClientRect();
+  const on = function(r) { const b = r.getBoundingClientRect(); return b.bottom > box.top + 1 && b.top < box.bottom; };
+  let anchor = Array.from(host.querySelectorAll(':scope > .dg-row.sel, :scope > .dg-row.open')).find(on);
+  if (!anchor) anchor = Array.from(host.children).find(on);
+  return anchor ? { sc: host, anchor: anchor, top: anchor.getBoundingClientRect().top } : null;
 }
 function _digestScrollRestore(a) {
-  if (!a || !a.anchor || !a.sc || !a.anchor.isConnected) return;
+  if (!a || !a.anchor.isConnected) return;
   const delta = a.anchor.getBoundingClientRect().top - a.top;
   if (delta) a.sc.scrollTop += delta;
 }
-function digestTranslateTitles(date, hostId) {
-  if (!date || _digestTitlesPending === date) return;   // 同一天避免并发翻译
-  _digestTitlesPending = date;
-  const info = document.getElementById('digestInDayInfo');
-  if (info && !info.textContent) info.textContent = '标题翻译中…';
+// 把筛好的一份列表放进当前视图,阅读区跟着更新
+function _digestShow(items, o) {
+  window._digestLastRendered = items;
+  const host = document.getElementById(o.host);
+  if (!items.length && _digestStory) _digestCloseStory(true);
+  document.getElementById('digestMain').classList.toggle('noread', !items.length);
+  const strict = o.top || o.strict;
+  renderDigestList(items, host, o.showDate, o.date, o.empty, strict);
+  if (o.top && host) host.scrollTop = 0;
+  if (_digestStory && strict && !host.querySelector('.dg-row.sel')) _digestCloseStory(true);
+  if (!items.length || _digestStory) return;
+  _digestPaintHome();
+}
+// 自动把某天所有标题谷歌翻译成中文(429→qwen)，回填到行标题
+const _digestTitlesPending = new Set();
+function digestTranslateTitles(date) {
+  if (!date || _digestTitlesPending.has(date) || !_dgShowCn()) return;   // 同一天避免并发翻译
+  _digestTitlesPending.add(date); _digestPaintCount();
   fetch('/api/digest/translate_titles', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ date: date })
   }).then(function(r) { return r.json(); }).then(function(d) {
-    _digestTitlesPending = '';
-    const titles = d.titles || {};
-    const _a = _digestScrollAnchor();                 // 翻译回填会改行高，先记锚点
-    // 回填到当前所有列表(今天/日历)的行
+    const titles = d.titles || {}, a = _digestScrollAnchor(_digestHost());   // 翻译回填会改行高，先记锚点
+    (_digestFvaiItems || []).forEach(function(it) { if (titles[it.id]) it.title_cn = titles[it.id]; });      // 没开「AI 解读」时这些不在页面上
     document.querySelectorAll('#tab-digest .dg-row').forEach(function(row) {
-      const it = row._it; const cn = it && titles[it.id];
-      if (cn && row._ttlCn) { row._ttlCn.textContent = cn; it.title_cn = cn; }
+      const cn = titles[row._it.id];
+      if (cn) { row._it.title_cn = cn; row._ttlCn.textContent = cn; }
     });
-    _digestScrollRestore(_a);                          // 视觉位置补回，不跳
-    if (info && info.textContent === '标题翻译中…') info.textContent = '';
-  }).catch(function() { _digestTitlesPending = ''; if (info && info.textContent === '标题翻译中…') info.textContent = ''; });
-}
-function digestExpandAll(hostId, open) {
-  const host = document.getElementById(hostId); if (!host) return;
-  host.querySelectorAll('.dg-row').forEach(function(row) {
-    const isOpen = row.classList.contains('open');
-    if (open !== isOpen) digestToggleRow(row, 'en');  // 批量展开只显英文,避免一次性触发大量翻译
-  });
+    _digestScrollRestore(a);
+  }).catch(function() {}).finally(function() { _digestTitlesPending.delete(date); _digestPaintCount(); });
 }
 
-// ══════════ 📊 Tickers 视图: 排行榜 + 时间窗口 + 点进详情 ══════════
-// 嵌在"今天"pane 里,通过 dgTkToggleBtn 切换 news 列表 ↔ Tickers 排行榜。
-// state: days = 1/3/7/30, ticker = null(排行榜) | 'SPY'(详情), open = 是否显示中
-var _digestTkView = { days: 1, ticker: null, loading: false, open: false };
-// 从"今天"pane 点按钮切换 Tickers 视图 (news ↔ tickers 排行榜)
-function digestTkViewToggle() {
-  var pane = document.getElementById('digestPaneTickers');
-  var todayList = document.getElementById('digestTodayList');
-  var btn = document.getElementById('dgTkToggleBtn');
-  if (!pane || !todayList) return;
-  var toOpen = !_digestTkView.open;
-  // 打开时收起持仓 news (两个子视图互斥)
-  if (toOpen && typeof _digestPosResetIfOpen === 'function') _digestPosResetIfOpen();
-  _digestTkView.open = toOpen;
-  pane.style.display = toOpen ? '' : 'none';
-  todayList.style.display = toOpen ? 'none' : '';
-  if (btn) {
-    btn.textContent = toOpen ? '📰 回新闻列表' : '📊 Tickers';
-    btn.title = toOpen ? '返回今天新闻列表' : '按 ticker 新闻数排行,点 ticker 看该窗口全部新闻(可切 1/3/7/30 天)';
-  }
-  if (toOpen) {
-    _digestTkView.ticker = null;
-    var back = document.getElementById('digestTkBackBtn'); if (back) back.style.display = 'none';
-    _digestTkSyncDayChips();
-    digestTkLoad();
-  }
+// ── 阅读区 ──
+let _digestStory = null;      // 正在读的 { it }
+function _digestSetCursor(row) {
+  const host = row.parentNode; if (!host) return;
+  host.querySelectorAll(':scope > .dg-row[tabindex="0"]').forEach(function(r) { r.tabIndex = -1; });
+  row.tabIndex = 0;
 }
-// digestMode 切走"今天"时收回 tickers 视图
-function _digestTkResetIfOpen() {
-  if (!_digestTkView.open) return;
-  _digestTkView.open = false;
-  var pane = document.getElementById('digestPaneTickers');
-  var todayList = document.getElementById('digestTodayList');
-  var btn = document.getElementById('dgTkToggleBtn');
-  if (pane) pane.style.display = 'none';
-  if (todayList) todayList.style.display = '';
-  if (btn) { btn.textContent = '📊 Tickers'; btn.title = '按 ticker 新闻数排行,点 ticker 看该窗口全部新闻(可切 1/3/7/30 天)'; }
+function digestOpenStory(row) {
+  document.querySelectorAll('#tab-digest .dg-row.sel').forEach(function(r) { r.classList.remove('sel'); });
+  row.classList.add('sel');
+  _digestSetCursor(row);
+  _digestStory = { it: row._it };
+  _digestMarkOpened(row._it);
+  _digestPaintStory();
 }
-function _digestTkSyncDayChips() {
-  document.querySelectorAll('#digestPaneTickers .dg-tk-day').forEach(function(b){
-    b.classList.toggle('active', parseInt(b.getAttribute('data-days'),10) === _digestTkView.days);
+function _digestCloseStory(quiet) {
+  document.querySelectorAll('#tab-digest .dg-row.sel').forEach(function(r) { r.classList.remove('sel'); });
+  _digestStory = null; _digestHomeSig = '';
+  if (!quiet) _digestPaintHome();
+}
+function _digestPaintStory() {
+  const box = document.getElementById('digestReader'); if (!box || !_digestStory) return;
+  const it = _digestStory.it, url = _dgHref(it.url);
+  box.innerHTML = ''; box.scrollTop = 0;
+  const top = _dgEl('div', 'dg-rd-top');
+  const at = _dgTimeOf(it);
+  top.appendChild(_dgEl('span', 'from', [_digestSourcesOf(it).join(', '), _dgDayLabel(_digestDayOf(it)), at && at + zt(' 美东', ' ET')].filter(Boolean).join('  ')));
+  const lang = _dgEl('span', 'dg-line'); top.appendChild(lang);   // 正文的中文对照、重翻按钮
+  top.appendChild(_dgBtn('icon quiet', 'up', '', ztt('上一条（k）', 'Previous (k)'), function() { _digestMove(-1); }));
+  top.appendChild(_dgBtn('icon quiet', 'down', '', ztt('下一条（j）', 'Next (j)'), function() { _digestMove(1); }));
+  const key = _digestItemKey(it);
+  if (key) {
+    const hb = _dgBtn('icon quiet dg-like-btn', 'heart', '', '', function() { digestToggleLike(it); });
+    hb.setAttribute('data-key', key); _digestSyncHeart(hb, key); top.appendChild(hb);
+  }
+  if (url) top.appendChild(_dgBtn('icon quiet', 'external', '', ztt('打开原文（o）', 'Open the original (o)'), function() { _digestOpenOriginal(it); }));
+  top.appendChild(_dgBtn('icon quiet', 'close', '', ztt('关闭（Esc）', 'Close (Esc)'), function() { _digestCloseStory(); }));
+  box.appendChild(top);
+  const p = _dgEl('div', 'dg-rd');
+  const h = _dgEl('h2', '', it.title || ''); h.setAttribute('data-no-i18n', '');
+  p.appendChild(h);
+  p.appendChild(_dgEl('div', 'ttl-cn', it.title_cn || ''));
+  const bd = digestSentBadge(it.sentiment), tag = _dgTagEl(it);
+  if (bd || tag) {
+    const l = _dgEl('div', 'dg-line'); l.style.margin = '0 0 12px';
+    if (bd) l.appendChild(_dgEl('span', bd.cls, bd.cls === 'zpos' ? zt('看多 ' + bd.lbl, 'Bullish ' + bd.lbl) : zt('看空 ' + bd.lbl, 'Bearish ' + bd.lbl)));
+    if (tag) { tag.style.marginLeft = '0'; l.appendChild(tag); }
+    p.appendChild(l);
+  }
+  const story = digestBuildBody(it, '', lang); story._it = it;
+  p.appendChild(story);
+  const rel = _digestRelated(it);
+  if (rel.length) {
+    p.appendChild(_dgEl('h3', '', zt('相关新闻', 'Related stories')));
+    rel.forEach(function(x) { p.appendChild(_digestRelRow(x)); });
+  }
+  box.appendChild(p);
+}
+function _digestOpenOriginal(it) {
+  const u = _dgHref(it.url); if (!u) return;
+  window.open(u, '_blank', 'noopener');
+  _digestSeenOriginal(it);
+}
+// 阅读区里的一条标题:点了在列表里选中它
+function _digestRelRow(it, tk) {
+  const b = _dgEl('button', 'dg-rel'); b.setAttribute('data-no-i18n', '');
+  // 和列表不在同一天的带上日期,不然昨天 19:57 看着像今天的
+  const day = _digestDayOf(it), here = _digestMode === 'cal' && _digestActive.date ? _digestActive.date : _dgEtFmt.format(new Date());
+  const ttl = _dgEl('span', '', it.title); if (tk) ttl.prepend(_dgEl('b', '', tk));
+  b.appendChild(ttl); b.appendChild(_dgEl('span', 'n', ((day === here ? '' : day.slice(5) + ' ') + _dgTimeOf(it)).trim()));
+  b.addEventListener('click', function() {
+    const host = _digestHost();
+    const row = host && Array.from(host.children).find(function(r) { return r._it === it || (r._it && r._it.id === it.id); });
+    if (row) { digestOpenStory(row); row.scrollIntoView({ block: 'center' }); return; }
+    _digestStory = { it: it }; _digestMarkOpened(it); _digestPaintStory();   // 被筛掉的也能读
+  });
+  return b;
+}
+
+// 标题里的词:找相关新闻、数今天在说什么
+const _DG_STOP = new Set(('about above after again against ahead all also although amid among and another any are around away back been before being below best better between big both but buy buys buying ' +
+  'call calls came can cannot come comes could cut cuts day days deal did does doing done down during each early earnings end even ever every expect expects expected face faces far feel few find finds first for from full get gets getting give gives ' +
+  'going good got great had half has have her here high higher his hit hits hold holds hot how into its just keep keeps know last late latest lead leads least less let like likely little live long look looking looks lose low lower made make makes making many may ' +
+  'mean means might million billion trillion more most much must near need needs never new news next not now number off old one only open opens other our out over own part pay people per plan plans play post price prices push put puts quarter question questions ' +
+  'raise raises rally real really report reports results right rise rises rising run runs said sales same saw say says see seen seems sees sell sells selling send set sets share shares she should show shows since small some soon stake stand start still stock stocks stop story such sure ' +
+  'take takes taking talk talks target tell test than that the their them then there these they thing things think this those three through time times today told too took top trade traders trading turn turns two under until upon use used using very want wants war was watch way ways week weeks well ' +
+  'went were what whats when where which while who why will win with without won work working worst worth would year years yes yet you your eps estimate estimates outlook beat beats revenue moving premarket full-year slow slows data growth trillion surge drop drops fall falls falling jump jumps slip slips gain gains loss losses record group inc corp plc major end ends ending cause causes ' +
+  'opinion analyst analysts investor investors market markets company companies').split(' '));
+function _dgWords(it) {
+  if (it._w) return it._w;
+  const out = new Map();
+  (String(it.title || '').match(/[A-Za-z][A-Za-z0-9'’&.-]+/g) || []).forEach(function(w) {
+    w = w.replace(/['’]s?$/i, '').replace(/[.&-]+$/, '').replace(/[.]/g, '');
+    let k = w.toLowerCase().replace(/[’']/g, '');
+    if (k.length < 3 || _DG_STOP.has(k)) return;
+    if (k.length > 4 && /[^s]s$/.test(k)) k = k.slice(0, -1);      // tariffs 和 tariff 算同一个词
+    if (!_DG_STOP.has(k)) out.set(k, w);
+  });
+  Object.defineProperty(it, '_w', { value: out, enumerable: false });
+  return out;
+}
+function _digestWordCounts(items) {
+  const n = new Map(), seen = new Set();
+  items.forEach(function(it) {
+    // 套话标题只差代码和数字(「Why XX Shares Are Trading Lower…」),算一次,不然全是它们的词
+    const same = String(it.title || '').replace(/\\b[A-Z]{1,5}\\b|[\\d.,$%]+/g, '#');
+    if (seen.has(same)) return;
+    seen.add(same);
+    _dgWords(it).forEach(function(w, k) { const e = n.get(k) || { n: 0, forms: {} }; e.n++; e.forms[w] = (e.forms[w] || 0) + 1; n.set(k, e); });
+  });
+  return n;
+}
+// 相关 = 同一只股票,或者标题里共用少见的词
+function _digestRelated(it) {
+  const pool = (_digestMode === 'today' || _digestMode === 'cal') ? (_digestActive.items || []) : (window._digestLastRendered || []);
+  const df = _digestWordCounts(pool), mine = _dgWords(it), tks = new Set((it.tickers || []).map(_dgSym));
+  const out = [];
+  pool.forEach(function(x) {
+    if (x === it || x.id === it.id || x.title === it.title) return;
+    let s = 0;
+    (x.tickers || []).forEach(function(t) { if (tks.has(_dgSym(t))) s += 4; });
+    _dgWords(x).forEach(function(w, k) { if (mine.has(k)) s += Math.log(pool.length / (df.get(k) || { n: 1 }).n); });
+    if (s >= 4) out.push([s, x]);
+  });
+  return out.sort(function(a, b) { return b[0] - a[0]; }).slice(0, 8).map(function(p) { return p[1]; });
+}
+
+// 价格:热力图那份实时快照,一分钟取一次;没有的再看持仓里有没有
+let _digestPx = {}, _digestPxDay = '', _digestPxAt = 0, _digestPxAsk = null;
+function _digestLoadPx() {
+  if (_digestPxAsk && Date.now() - _digestPxAt < 50000) return _digestPxAsk;
+  _digestPxAt = Date.now();
+  _digestPxAsk = fetch('/api/live_prices').then(function(r) { return r.ok ? r.json() : {}; }).then(function(d) {
+    (d.signals || []).forEach(function(s) { const k = _dgSym(s.ticker); if (k && s.price > 0) _digestPx[k] = { price: s.price, pct: s.change_pct }; });
+    _digestPxDay = d.day || '';
+    _digestPaintPx();
+  }).catch(function() {});
+  return _digestPxAsk;
+}
+function _digestFillPx(cells, tk) {
+  const px = _digestPxOf(tk), pct = _dgPct(px.pct);
+  cells[2].textContent = _dgPx(px.price);
+  cells[3].textContent = pct; cells[3].className = pct.charAt(0) === '+' ? 'zpos' : pct.charAt(0) === '-' ? 'zneg' : '';
+}
+// 表画好以后价格还会变,取到新的就地换掉
+function _digestPaintPx() {
+  document.querySelectorAll('#tab-digest .dg-tkrow.head').forEach(_digestPxHead);
+  document.querySelectorAll('#tab-digest .dg-tkrow[data-tk]').forEach(function(b) { _digestFillPx(b.children, b.getAttribute('data-tk')); });
+}
+// 价格是哪天的:今天的写「现价」,周末和开盘前是上一个交易日的收盘,写上日期
+function _digestPxHead(head) {
+  const old = _digestPxDay && _digestPxDay !== _dgEtFmt.format(new Date());
+  head.children[2].textContent = old ? zt(_digestPxDay.slice(5) + ' 收盘', _digestPxDay.slice(5) + ' close') : zt('现价', 'Last');
+  head.title = (old ? ztt('价格和涨跌是 ' + _digestPxDay + ' 那个交易日的', 'Price and change are those of the ' + _digestPxDay + ' session') : ztt('现价和今天的涨跌', 'Price and today’s change'))
+    + ztt('，来自热力图的行情，一分钟更新一次。空着 = 那里没有这只股票', ', from the heatmap quotes, renewed every minute. Empty means the heatmap does not carry the ticker');
+}
+function _digestPxOf(tk) { return _digestPx[tk] || _dgAiPriceOf(tk) || {}; }
+// 一张股票小表:代码、条数、现价、涨跌。rows = [[代码, 条数, 提示]]
+function _dgTkTable(rows, on, pick) {
+  const f = document.createDocumentFragment();
+  const head = _dgEl('div', 'dg-tkrow head');
+  [zt('股票', 'Ticker'), zt('新闻', 'Stories'), zt('现价', 'Last'), zt('涨跌', 'Chg')].forEach(function(t) { head.appendChild(_dgEl('span', '', t)); });
+  _digestPxHead(head);
+  f.appendChild(head);
+  rows.forEach(function(r) {
+    const b = _dgEl('button', 'dg-tkrow' + (on === r[0] ? ' on' : ''));
+    b.setAttribute('data-tk', r[0]); if (r[2]) b.title = r[2];
+    b.appendChild(_dgEl('span', '', r[0] || zt('全部', 'All')));
+    b.appendChild(_dgEl('span', '', String(r[1])));
+    b.appendChild(_dgEl('span')); b.appendChild(_dgEl('span'));
+    _digestFillPx(b.children, r[0]);
+    b.addEventListener('click', function() { pick(r[0]); });
+    f.appendChild(b);
+  });
+  return f;
+}
+// 没点开新闻时的阅读区:AI 总结、要公布的数据和财报、持仓股票的新闻、必读、提到最多的股票。点了就打开或者筛
+let _digestHomeSig = '';
+// 持仓是哪些股票、今天(收盘后是下一天)有什么要公布。5 分钟内不重取,内容变了才重画
+let _dgBrief = null, _dgBriefAt = 0, _dgBriefSig = '';
+function _digestBriefLoad() {
+  if (Date.now() - _dgBriefAt < 300000) return;
+  _dgBriefAt = Date.now();
+  _dgGet('/api/digest/brief').catch(function() { _dgBriefAt = Date.now() - 240000; return _dgBrief || { held: [], econ: [], earnings: [] }; }).then(function(d) {
+    _dgBrief = d;
+    const sig = JSON.stringify([d.held, d.day, d.econ, d.earnings]);
+    if (sig !== _dgBriefSig) { _dgBriefSig = sig; if (!_digestStory) _digestPaintHome(); }
   });
 }
-function _digestTkSetTitle(text) {
-  var el = document.getElementById('digestTkTitle'); if (el) el.textContent = text;
+// 提到持仓股票的新闻 → [[条目, 代码], ...]。免费源不带代码,按标题里的公司名认。不管列表上开着什么筛选
+function _digestMine(items, held) {
+  if (!held.length) return [];
+  const by = new Map(held.map(function(h) { return [h.ticker, h]; })), names = held.filter(function(h) { return h.re; }).map(function(h) { return [new RegExp(h.re, h.i ? 'i' : ''), h.ticker]; }), out = [];
+  for (let i = 0; i < items.length && out.length < 7; i++) {
+    const it = items[i];
+    if (it.noise) continue;
+    const t = (it.tickers || []).map(_dgSym).find(function(x) { return by.has(x); }) || (it._bilingual && (names.find(function(n) { return n[0].test(it.title || ''); }) || [])[1]);
+    if (t) out.push([it, t]);
+  }
+  return out;
 }
-function _digestTkSetStatus(text) {
-  var el = document.getElementById('digestTkStatus'); if (el) el.textContent = text || '';
+function _digestHomeDue(p, d) {
+  const now = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit' }).format(new Date());
+  const on = d.day === d.today ? zt('今天', 'today') : _dgDayLabel(d.day);
+  const table = function(head, rows) {
+    const t = _dgEl('table', 'dg-due'), tr = _dgEl('tr'); t.setAttribute('data-no-i18n', '');
+    head.forEach(function(h) { tr.appendChild(_dgEl('th', h[1], h[0])); });
+    t.appendChild(tr); rows.forEach(function(r) { t.appendChild(r); }); p.appendChild(t);
+  };
+  const row = function(past, cells) {
+    const tr = _dgEl('tr', past ? 'past' : '');
+    cells.forEach(function(c) { const td = _dgEl('td', c[1]); if (c[0] instanceof Node) td.appendChild(c[0]); else td.textContent = c[0] == null ? '' : String(c[0]); tr.appendChild(td); });
+    return tr;
+  };
+  const link = function(url, parts) {
+    const u = _dgHref(url), a = _dgEl(u ? 'a' : 'span'); if (u) { a.href = u; a.target = '_blank'; a.rel = 'noopener'; }
+    parts.forEach(function(x) { a.append(x); }); return a;
+  };
+  if (d.econ.length) {
+    p.appendChild(_dgEl('h3', '', zt(on + '公布的数据', 'Economic data ' + (d.day === d.today ? on : 'on ' + on))));
+    table([[zt('美东', 'ET'), 't'], ['', ''], [zt('公布', 'Actual'), 'n'], [zt('预测', 'Forecast'), 'n'], [zt('前值', 'Previous'), 'n prev']], d.econ.map(function(e) {
+      return row(d.day === d.today && e.time && e.time < now, [[e.time, 't'], [link(e.url, [e.name]), ''], [e.actual, 'n'], [e.forecast, 'n'], [e.previous, 'n prev']]);
+    }));
+  }
+  if (d.earnings.length) {
+    p.appendChild(_dgEl('h3', '', zt(on + '的财报', 'Earnings ' + (d.day === d.today ? on : 'on ' + on))));
+    table([[zt('时间', 'When'), 't'], ['', ''], [zt('EPS 预测', 'EPS forecast'), 'n']], d.earnings.map(function(e) {
+      return row(false, [[e.session === 'BMO' ? zt('盘前', 'Before open') : e.session === 'AMC' ? zt('盘后', 'After close') : zt('未定', 'Not set'), 't'], [link(e.url, [_dgEl('b', '', e.ticker), e.name]), ''], [e.eps_forecast, 'n']]);
+    }));
+  }
 }
-function _digestTkShowGrid(show) {
-  var grid = document.getElementById('digestTkContent');
-  var list = document.getElementById('digestTkList');
-  if (grid) grid.style.display = show ? '' : 'none';
-  if (list) list.style.display = show ? 'none' : '';
+function _digestPaintHome() {
+  const box = document.getElementById('digestReader'); if (!box || _digestStory) return;
+  const items = window._digestLastRendered || [], m = _digestMode, date = _digestActive.date || '';
+  const news = m === 'today' || m === 'cal', brief = news && _dgBrief;
+  if (news) _digestBriefLoad();
+  const mine = brief ? _digestMine(_digestDedup(_digestActive.items || []), brief.held) : [];
+  const due = brief && (brief.econ.length || brief.earnings.length) && (m === 'today' || date === brief.today);
+  const sig = [_dgBriefSig, mine.map(function(x) { return x[0].id; }).join(), m, date, items.length, (items[0] || {}).id, (items[items.length - 1] || {}).id, items.filter(function(it) { return it.mr === 1; }).length, _digestTkView.ticker, _digestPosView.filter].join('|');
+  if (sig === _digestHomeSig) return;
+  _digestHomeSig = sig;
+  const p = _dgEl('div', 'dg-rd');
+  if ((m === 'today' || m === 'cal') && date) _digestHomeAi(p, date);
+  if (due) _digestHomeDue(p, brief);
+  if (mine.length) {
+    p.appendChild(_dgEl('h3', '', zt('你持仓的股票', 'Stocks you hold')));
+    mine.forEach(function(x) { p.appendChild(_digestRelRow(x[0], x[1])); });
+  }
+  const must = items.filter(function(it) { return it.mr === 1; });
+  if (must.length) {
+    const h = _dgEl('h3', '', zt('必读', 'Must-read')); h.appendChild(_dgEl('span', 'note', zt(must.length + ' 条', String(must.length)))); p.appendChild(h);
+    must.slice(0, 7).forEach(function(it) { p.appendChild(_digestRelRow(it)); });
+  }
+  const cnt = new Map();
+  items.forEach(function(it) { new Set((it.tickers || []).map(_dgSym)).forEach(function(t) { if (t) cnt.set(t, (cnt.get(t) || 0) + 1); }); });
+  const self = m === 'tickers' ? _digestTkView.ticker : m === 'positions' ? _digestPosView.filter : '';
+  const tks = Array.from(cnt).filter(function(e) { return e[0] !== self; }).sort(function(a, b) { return b[1] - a[1]; }).slice(0, 10);
+  const words = Array.from(_digestWordCounts(items)).filter(function(e) { return e[1].n >= (items.length > 60 ? 3 : 2) && !cnt.has(e[0].toUpperCase()); })
+    .sort(function(a, b) { return b[1].n - a[1].n; }).slice(0, 14);
+  const cols = _dgEl('div', 'dg-cols');
+  if (tks.length) {
+    const c = _dgEl('div');
+    c.appendChild(_dgEl('h3', '', self ? zt('一起提到的股票', 'Mentioned with ' + self) : zt('提到最多的股票', 'Most mentioned tickers')));
+    const t = _dgEl('div'); t.appendChild(_dgTkTable(tks, '', _digestPickTk)); c.appendChild(t); cols.appendChild(c);
+    _digestLoadPx();
+  }
+  // 常见词只是凑数的:有持仓新闻或者要公布的数据就不放。还没取回来时也先不放,免得闪一下
+  if (words.length > 3 && !(news && !brief) && !mine.length && !due) {
+    const c = _dgEl('div');
+    c.appendChild(_dgEl('h3', '', zt('标题里出现最多的词', 'Most used words in headlines')));
+    words.slice(0, tks.length ? 10 : 14).forEach(function(e) {
+      const f = e[1].forms, top = Object.keys(f).sort(function(a, b) { return f[b] - f[a]; })[0], w = top.charAt(0).toUpperCase() + top.slice(1);
+      const b = _dgEl('button', 'dg-rel'); b.setAttribute('data-no-i18n', '');
+      b.appendChild(_dgEl('span', '', w)); b.appendChild(_dgEl('span', 'n', String(e[1].n)));
+      if (m === 'today' || m === 'cal') b.addEventListener('click', function() { _digestSetQuery(e[0]); });
+      else b.disabled = true;
+      c.appendChild(b);
+    });
+    cols.appendChild(c);
+  }
+  if (cols.firstChild) p.appendChild(cols);
+  box.replaceChildren(p); box.scrollTop = 0;
 }
-// 时间切换: 排行榜 → 重新拉排行榜; 详情页 → 保持在当前 ticker, 拉新时间窗
+function _digestPickTk(tk) {
+  if (_digestMode === 'today' || _digestMode === 'cal') { _digestSetQuery(tk); return; }
+  if (_digestMode !== 'tickers') digestMode('tickers', tk); else digestTkOpen(tk);
+}
+function _digestHomeAi(p, date) {
+  // 总结只有中文;英文界面没开中文时不占地方
+  if (!_dgShowCn()) return;
+  _dgGet('/api/digest/ai_summary/status?date=' + encodeURIComponent(date) + '&scope=').then(function(d) {
+    const h = _dgEl('h3', '', zt('AI 总结', 'AI summary'));
+    if (d.status !== 'done' || !d.summary) {
+      h.appendChild(_dgBtn('', 'spark', zt('总结这一天', 'Summarize this day'), ztt('把现在显示的标题合并成一段中文速读，需要在设置里选好 AI', 'Merges the headlines on screen into a short Chinese summary; needs an AI provider in Settings'), digestAiSummary));
+      p.prepend(h);
+      return;
+    }
+    h.appendChild(_dgEl('span', 'note', [_dgAiN(d.n || 0), d.at ? _dgStamp(d.at) : ''].filter(Boolean).join('  ')));
+    const b = _dgEl('div', 'dg-ai'); b.setAttribute('data-no-i18n', ''); b.innerHTML = _dgAiMd(d.summary);
+    p.prepend(h, b);
+  }).catch(function() {});
+}
+
+// ── 键盘:j/k 上下一条,o 开原文,l 收藏,x 勾选,Esc 关掉正在读的 ──
+function _digestRows() { const h = _digestHost(); return h ? Array.from(h.querySelectorAll(':scope > .dg-row')) : []; }
+function _digestCursorRow() {
+  const h = _digestHost(); if (!h) return null;
+  return h.querySelector(':scope > .dg-row.sel') || (h.contains(document.activeElement) && document.activeElement.closest('.dg-row')) || null;
+}
+function _digestMove(d) {
+  const rows = _digestRows(); if (!rows.length) return;
+  const cur = _digestCursorRow();
+  const i = cur ? Math.max(0, Math.min(rows.length - 1, rows.indexOf(cur) + d)) : 0;
+  _digestSetCursor(rows[i]);
+  if (_dgReads()) digestOpenStory(rows[i]);
+  rows[i].focus({ preventScroll: true });
+  rows[i].scrollIntoView({ block: 'nearest' });
+}
+document.addEventListener('keydown', function(e) {
+  if (currentTopTab !== 'digest' || !_DG_HOST[_digestMode] || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+  const t = e.target;
+  if (e.key === 'Escape' && _digestFiltersFloat()) { digestFiltersToggle(); document.getElementById('dgFiltBtn').focus(); e.preventDefault(); return; }
+  if (t && (t.isContentEditable || /^(TEXTAREA|SELECT)$/.test(t.tagName) || (t.tagName === 'INPUT' && t.type !== 'checkbox'))) return;
+  // 页面中间被别的窗口盖住(设置、帮助、AI 总结、个股详情)就不接键
+  const mid = document.elementFromPoint(window.innerWidth / 2, window.innerHeight * 0.6);
+  if (!mid || !mid.closest('#tab-digest')) return;
+  const row = _digestCursorRow(), inList = t && t.closest && t.closest('.dg-list');
+  const k = e.key;
+  if (k === 'j' || (k === 'ArrowDown' && (row || inList))) _digestMove(1);
+  else if (k === 'k' || (k === 'ArrowUp' && (row || inList))) _digestMove(-1);
+  else if (k === 'Escape' && _digestStory) _digestCloseStory();
+  else if (!row) return;
+  else if (k === 'Enter' && t.closest('button, a')) return;
+  else if (k === 'Enter' && !row.classList.contains('sel')) { if (_dgReads()) digestOpenStory(row); else digestToggleRow(row); }
+  else if (k === 'Enter' || k === 'o') _digestOpenOriginal(row._it);
+  else if (k === 'l') digestToggleLike(row._it);
+  else if (k === 'x') digestToggleSelect(row._it, !_digestSel.has(_digestItemKey(row._it)));
+  else return;
+  e.preventDefault();
+}, true);
+// 阅读区藏起来(或窗口变窄):正在读的那条先记着,再打开时接着读
+let _dgReadOn, _dgReadHeld = null;
+function _dgReadSync() {
+  const on = _dgReads(); if (on === _dgReadOn) return;
+  _dgReadOn = on;
+  if (!on) { _dgReadHeld = _digestStory && _digestStory.it; if (_digestStory) _digestCloseStory(true); return; }
+  const it = _dgReadHeld, rows = _digestRows(); _dgReadHeld = null;
+  const row = rows.find(function(r) { return it && r._it && (r._it === it || _digestItemKey(r._it) === _digestItemKey(it)); }) || (_digestMode === 'like' && rows[0]);
+  if (row) digestOpenStory(row); else { _digestHomeSig = ''; _digestPaintHome(); }
+}
+window.addEventListener('resize', _dgReadSync);
+// 第一次的宽度跟着窗口走,用户拖过以后用记下的那个
+document.getElementById('digestReader').setAttribute('data-zside-w', Math.round(Math.min(860, Math.max(380, window.innerWidth * 0.44))));
+document.getElementById('mcSide').setAttribute('data-zside-w', Math.round(Math.min(460, Math.max(300, window.innerWidth * 0.26))));
+// [ 和 ] 在 zeus_ui.js 里按整行找栏,会关掉这个视图里没有的那一栏(「今天」没有左栏),所以先在这里挑看得见的
+document.addEventListener('keydown', function(e) {
+  if (currentTopTab !== 'digest' || (e.key !== '[' && e.key !== ']') || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+  const t = e.target;
+  if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+  e.preventDefault();
+  const bars = Array.from(document.querySelectorAll('#tab-digest .zside-bar')).filter(function(b) { return b.offsetParent && b.classList.contains('right') === (e.key === ']'); });
+  const open = bars.filter(function(b) { return !b.classList.contains('off'); });
+  (open.length ? open.slice(0, 1) : bars).forEach(function(b) { b.querySelector('.hide').click(); });      // 两栏在同一边:一次藏一栏,都藏了就一起打开
+}, true);
+// 「EN + 中文」开关(zeus.js 的 cnToggle)切了:中文标题和正文要补翻,打开的正文按新语言重画
+document.addEventListener('zeus-cn', function() {
+  if (!_digestLoaded) return;
+  const a = _digestActive;
+  if (_digestMode === 'today' || _digestMode === 'cal') (a.bzDates || []).forEach(digestTranslateTitles);
+  if (_digestStory) _digestPaintStory(); else { _digestHomeSig = ''; _digestPaintHome(); }
+  if (_digestMode === 'premarket') bzAutoTranslate();
+});
+
+// ══════════ 热门股票:左边按新闻条数排行,中间是选中那只在这段时间里的全部新闻 ══════════
+// 窄窗口两栏放不下:先看排行,点了一只再看它的新闻,「返回排行」回来。
+var _digestTkView = { days: 1, ticker: null, loading: false, items: [] };
+function digestTkViewToggle() { digestMode('tickers'); }
+function _digestTkDetail(on) { document.getElementById('tab-digest').classList.toggle('tk-detail', !!on); }
+function _digestTkSetTitle(text) { var el = document.getElementById('digestTkTitle'); if (el) el.textContent = text || ''; }
+function _digestTkSetStatus(text) { var el = document.getElementById('digestTkStatus'); if (el) el.textContent = text || ''; }
+// 换了时间窗,旧的排行和新闻先撤掉:取 30 天要几秒,这几秒里不能让 1 天的数字挂在「30 天」下面
+function _digestPeriodWait(list, side) {
+  _digestCloseStory(true);
+  document.getElementById(side).replaceChildren();
+  _digestShow([], { host: list, empty: _dgLoading() });
+}
+// 时间切换: 排行和右边这只的新闻一起换到新时间窗
 function digestTkDays(n) {
   if (_digestTkView.days === n) return;
   _digestTkView.days = n;
-  _digestTkSyncDayChips();
-  if (_digestTkView.ticker) digestTkOpen(_digestTkView.ticker);
-  else digestTkLoad();
+  _digestPeriodWait('digestTkList', 'digestTkContent'); _digestTkSetTitle(''); _digestTkSetStatus('');
+  document.querySelectorAll('#tab-digest .dg-tk-day').forEach(function(b) { b.classList.toggle('active', parseInt(b.getAttribute('data-days'), 10) === n); });
+  digestTkLoad();
 }
-// 排行榜
 function digestTkLoad() {
   if (_digestTkView.loading) return;
   _digestTkView.loading = true;
-  _digestTkSetTitle('按 ticker 新闻数排行 · 最近 ' + _digestTkView.days + ' 天');
-  _digestTkSetStatus('加载中…');
-  var host = document.getElementById('digestTkContent');
-  if (host) host.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">加载中…</div>';
-  _digestTkShowGrid(true);
-  // 并发拉 ticker 排行 + heatmap 实时价格 (DXLink 快照, 700 票 universe,
-  // 剩下 4000+ tickers 无价格显 "-")
+  var side = document.getElementById('digestTkContent'), list = document.getElementById('digestTkList');
+  if (!side.firstChild) side.replaceChildren(_dgLoading());
+  var days = _digestTkView.days;
+  // 排行和价格一起取。价格来自热力图那份实时快照,清单外的股票没有,留空
   Promise.all([
-    fetch('/api/digest/tickers?days=' + _digestTkView.days).then(function(r){ return r.json(); }),
-    fetch('/api/live_prices').then(function(r){ return r.ok ? r.json() : { signals: [] }; }).catch(function(){ return { signals: [] }; })
+    _dgGet('/api/digest/tickers?days=' + days),
+    _digestLoadPx()
   ]).then(function(pair) {
     _digestTkView.loading = false;
-    var d = pair[0], px = pair[1] || { signals: [] };
-    var items = (d && d.items) || [];
-    // 价格表: ticker(upper, 去 $) → {price, change_pct}
-    var pxMap = {};
-    (px.signals || []).forEach(function(s) {
-      var k = String(s.ticker || '').toUpperCase().replace(/^\\$/, '');
-      if (k) pxMap[k] = { p: s.price, c: s.change_pct };
-    });
-    var haveN = 0; items.forEach(function(it) { if (pxMap[String(it.ticker).toUpperCase().replace(/^\\$/, '')]) haveN++; });
-    _digestTkSetStatus(items.length + ' 个 ticker (' + haveN + ' 带价格) · 时间窗 ' + (d.days || _digestTkView.days) + ' 天');
-    if (!items.length) {
-      if (host) host.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">该时间窗内无新闻</div>';
+    if (_digestTkView.days !== days) { digestTkLoad(); return; }   // 取的时候又换了时间窗
+    var d = pair[0] || {};
+    _digestTkView.items = d.items || [];
+    _digestTkSetStatus(zt(_digestTkView.items.length + ' 只股票有新闻', _digestTkView.items.length + ' tickers in the news'));
+    if (!_digestTkView.items.length) {
+      side.replaceChildren(); _digestTkSetTitle(''); _digestTkDetail(true);
+      if (_digestMode === 'tickers') _digestShow([], { host: 'digestTkList', empty: _digestNoBz(zt('这段时间没有带股票代码的新闻', 'No stories with a ticker in this period')) });
       return;
     }
-    // 用 data-tk 属性 + 事件委托 (避免 JS-in-Python 里 \\' 被吞掉的坑,
-    var frag = '<div class="dg-tk-grid">';
-    for (var i = 0; i < items.length; i++) {
-      var it = items[i];
-      var sym = (it.ticker || '').replace(/["<>&']/g,'');
-      var latest = (it.latest || '').replace(/["<>&']/g,'');
-      var px_i = pxMap[sym.toUpperCase().replace(/^\\$/, '')];
-      var pxLine = '';
-      if (px_i && px_i.p > 0) {
-        var pStr = px_i.p >= 100 ? px_i.p.toFixed(2) : px_i.p.toFixed(2);
-        var cPct = (px_i.c == null) ? null : Number(px_i.c);
-        var cColor = (cPct == null) ? '#6e7681' : (cPct > 0 ? '#3fb950' : (cPct < 0 ? '#f85149' : '#8b949e'));
-        var cStr = (cPct == null) ? '' : ((cPct > 0 ? '+' : '') + cPct.toFixed(2) + '%');
-        pxLine = '<div class="dg-tk-px">$' + pStr
-              + (cStr ? (' <span style="color:' + cColor + '">' + cStr + '</span>') : '')
-              + '</div>';
-      }
-      frag += '<div class="dg-tk-card" data-tk="' + sym + '" title="点击看 ' + sym + ' 的全部新闻">'
-        +   '<div style="min-width:0;flex:1"><div class="dg-tk-sym">' + sym + '</div>'
-        +   pxLine
-        +   (latest ? '<div class="dg-tk-latest">最近 ' + latest + '</div>' : '')
-        +   '</div>'
-        +   '<span class="dg-tk-cnt">' + it.count + '</span>'
-        + '</div>';
-    }
-    frag += '</div>';
-    if (host) {
-      host.innerHTML = frag;
-      // 委托: 一次绑定, cover 所有 card
-      host.onclick = function(ev) {
-        var c = ev.target.closest ? ev.target.closest('.dg-tk-card') : null;
-        if (c) { var tk = c.getAttribute('data-tk'); if (tk) digestTkOpen(tk); }
-      };
-    }
-  }).catch(function(e){
-    _digestTkView.loading = false;
-    _digestTkSetStatus('');
-    if (host) host.innerHTML = '<div style="color:#f85149;padding:40px;text-align:center">加载失败: ' + (e && e.message || e) + '</div>';
+    _digestTkPaint();
+    if (_digestMode !== 'tickers') return;
+    if (_digestTkView.ticker) digestTkOpen(_digestTkView.ticker);
+    else if (_dgPhone.matches) _digestTkDetail(false);
+    else digestTkOpen(_digestTkView.items[0].ticker);
+  }).catch(function(e) {
+    _digestTkView.loading = false; side.replaceChildren(); _digestTkSetStatus(''); _digestTkSetTitle('');
+    if (_digestMode === 'tickers') _digestShow([], { host: 'digestTkList', empty: _dgFail(e, digestTkLoad) });
   });
 }
-// 打开某 ticker 详情, 复用 renderDigestList (自动带 ↻/❤️/展开双语)
+function _digestTkPaint() {
+  var side = document.getElementById('digestTkContent'), y = side.scrollTop;
+  side.replaceChildren(_dgTkTable(_digestTkView.items.map(function(it) {
+    const at = _digestTsMs(it.latest_ts);
+    return [_dgSym(it.ticker), it.count, at ? ztt('最近一条 ' + _dgStamp(at), 'Latest ' + _dgStamp(at)) : ''];
+  }), _digestTkView.ticker, digestTkOpen));
+  side.scrollTop = y;
+}
+// 打开某只股票, 复用 renderDigestList
 function digestTkOpen(ticker) {
-  var tk = (ticker || '').toUpperCase();
-  if (!tk) return;
+  var tk = _dgSym(ticker); if (!tk) return;
+  var list = document.getElementById('digestTkList'), days = _digestTkView.days;
+  if (_digestTkView.ticker !== tk) { _digestCloseStory(true); list.replaceChildren(_dgLoading()); }
   _digestTkView.ticker = tk;
-  var back = document.getElementById('digestTkBackBtn'); if (back) back.style.display = '';
-  _digestTkSetTitle('📌 ' + tk + ' · 最近 ' + _digestTkView.days + ' 天新闻');
-  _digestTkSetStatus('加载中…');
-  _digestTkShowGrid(false);
-  var list = document.getElementById('digestTkList');
-  if (list) list.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">加载中…</div>';
-  fetch('/api/digest/by_ticker?ticker=' + encodeURIComponent(tk) + '&days=' + _digestTkView.days)
-    .then(function(r){ return r.json(); }).then(function(d){
+  _digestTkDetail(true);
+  _digestTkPaint();
+  _digestTkSetTitle(tk);
+  _dgGet('/api/digest/by_ticker?ticker=' + encodeURIComponent(tk) + '&days=' + days).then(function(d) {
+      if (_digestTkView.ticker !== tk || _digestTkView.days !== days || _digestMode !== 'tickers') return;
       var items = (d && d.items) || [];
-      _digestTkSetStatus(items.length + ' 条 · ' + tk + ' · 时间窗 ' + (d.days || _digestTkView.days) + ' 天');
-      if (!items.length) {
-        if (list) list.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">该时间窗内 ' + tk + ' 无新闻</div>';
-        return;
-      }
-      // renderDigestList 需要 items 有 id 且惟一; benzinga id 全局惟一, 跨天不冲突。
-      // showDate=true 让每行头部显示日期(跨天视图必要)。
-      renderDigestList(items, list, true, null);
-    }).catch(function(e){
-      _digestTkSetStatus('');
-      if (list) list.innerHTML = '<div style="color:#f85149;padding:40px;text-align:center">加载失败: ' + (e && e.message || e) + '</div>';
+      _digestTkSetTitle(zt(tk + '，' + items.length + ' 条', tk + ', ' + items.length + (items.length === 1 ? ' story' : ' stories')));
+      _digestShow(items, { host: 'digestTkList', showDate: true, empty: _dgEmpty('news', zt(tk + ' 这段时间没有新闻', 'No news for ' + tk + ' in this period'), zt('换长一点的时间再看。', 'Try a longer period.')) });
+    }).catch(function(e) {
+      if (_digestTkView.ticker === tk && _digestMode === 'tickers') _digestShow([], { host: 'digestTkList', empty: _dgFail(e, function() { digestTkOpen(tk); }) });
     });
 }
-// 返回排行榜
-function digestTkBack() {
-  _digestTkView.ticker = null;
-  var back = document.getElementById('digestTkBackBtn'); if (back) back.style.display = 'none';
-  digestTkLoad();
-}
+// 返回排行榜(窄窗口)
+function digestTkBack() { _digestCloseStory(true); _digestTkDetail(false); }
 
-// ══════════ 💼 持仓 news 视图 ══════════
-// 从 TastyTrade 实时拉持仓 tickers → 过滤最近 N 天所有 news 合并显示。
+// ══════════ 我的持仓:左边持仓股票和条数,点一只只看它,再点一次看全部 ══════════
 // 持仓变了 news 也跟着变 (每次点开/切时间都实时重拉持仓)。
-// filter=null → 全部持仓票; filter='SPCX' → 只看 SPCX (chip 点击切换)
-var _digestPosView = { days: 1, loading: false, open: false,
-                       items: [], tickers: [], counts: {}, filter: null };
-function _digestPosSyncDayChips() {
-  document.querySelectorAll('#digestPanePositions .dg-pos-day').forEach(function(b){
-    b.classList.toggle('active', parseInt(b.getAttribute('data-days'),10) === _digestPosView.days);
-  });
-}
-function digestPosViewToggle() {
-  var pane = document.getElementById('digestPanePositions');
-  var todayList = document.getElementById('digestTodayList');
-  var tkPane = document.getElementById('digestPaneTickers');
-  var btn = document.getElementById('dgPosToggleBtn');
-  if (!pane || !todayList) return;
-  var toOpen = !_digestPosView.open;
-  // 打开时把 Tickers 视图收起 (两个子视图互斥)
-  if (toOpen && _digestTkView && _digestTkView.open) _digestTkResetIfOpen();
-  _digestPosView.open = toOpen;
-  pane.style.display = toOpen ? '' : 'none';
-  todayList.style.display = toOpen ? 'none' : '';
-  if (btn) {
-    btn.textContent = toOpen ? '📰 回新闻列表' : '💼 持仓 news';
-    btn.title = toOpen ? '返回今天新闻列表' : '只看当前持仓 tickers 的新闻 (持仓从 TastyTrade 实时拉, 变了立即反映)';
-    btn.style.background = toOpen ? '#238636' : '#238636';
-  }
-  if (toOpen) {
-    _digestPosSyncDayChips();
-    digestPosLoad();
-  }
-}
-function _digestPosResetIfOpen() {
-  if (!_digestPosView.open) return;
-  _digestPosView.open = false;
-  var pane = document.getElementById('digestPanePositions');
-  var todayList = document.getElementById('digestTodayList');
-  var btn = document.getElementById('dgPosToggleBtn');
-  if (pane) pane.style.display = 'none';
-  if (todayList) todayList.style.display = '';
-  if (btn) { btn.textContent = '💼 持仓 news'; btn.title = '只看当前持仓 tickers 的新闻 (持仓从 TastyTrade 实时拉, 变了立即反映)'; }
-}
+var _digestPosView = { days: 1, loading: false, items: [], tickers: [], counts: {}, filter: null };
+function digestPosViewToggle() { digestMode('positions'); }
 function digestPosDays(n) {
   if (_digestPosView.days === n) return;
   _digestPosView.days = n;
-  _digestPosSyncDayChips();
+  _digestPeriodWait('digestPosList', 'digestPosTickers'); document.getElementById('digestPosMeta').textContent = '';
+  document.querySelectorAll('#tab-digest .dg-pos-day').forEach(function(b) { b.classList.toggle('active', parseInt(b.getAttribute('data-days'), 10) === n); });
   digestPosLoad();
 }
 function digestPosLoad() {
   if (_digestPosView.loading) return;
   _digestPosView.loading = true;
-  _digestPosView.filter = null;      // 换时间窗/重拉时清 filter
-  var meta = document.getElementById('digestPosMeta');
-  var chips = document.getElementById('digestPosTickers');
-  var list = document.getElementById('digestPosList');
-  if (meta) meta.textContent = '加载中…';
-  if (chips) chips.innerHTML = '';
-  if (list) list.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">加载中…</div>';
-  fetch('/api/digest/positions_news?days=' + _digestPosView.days + '&_t=' + Date.now())
-    .then(function(r){ return r.json(); }).then(function(d){
-      _digestPosView.loading = false;
-      if (d.error) {
-        if (meta) meta.textContent = '拉持仓失败: ' + d.error;
-        if (list) list.innerHTML = '<div style="color:#f85149;padding:40px;text-align:center">' + (d.error || '拉持仓失败') + '</div>';
-        return;
-      }
-      _digestPosView.tickers = d.tickers || [];
-      _digestPosView.counts = d.counts || {};
-      _digestPosView.items = d.items || [];
-      _digestPosRender();
-    }).catch(function(e){
-      _digestPosView.loading = false;
-      if (meta) meta.textContent = '';
-      if (list) list.innerHTML = '<div style="color:#f85149;padding:40px;text-align:center">加载失败: ' + (e && e.message || e) + '</div>';
-    });
+  var meta = document.getElementById('digestPosMeta'), side = document.getElementById('digestPosTickers'), list = document.getElementById('digestPosList'), days = _digestPosView.days;
+  if (!list.querySelector('.dg-row')) list.replaceChildren(_dgLoading());
+  Promise.all([
+    _dgGet('/api/digest/positions_news?days=' + days + '&_t=' + Date.now()),
+    _digestLoadPx()
+  ]).then(function(pair) {
+    var d = pair[0];
+    _digestPosView.loading = false;
+    if (_digestPosView.days !== days) { digestPosLoad(); return; }
+    // 券商没连上是最常见的原因,服务器给的是中文短句;别的错误原样写出来
+    if (d.error) throw new Error(/TT client/.test(d.error) ? zt('还没有连上券商。在设置里连接，连上后点重试。', 'No broker is connected yet. Connect one in Settings, then try again.') : d.error);
+    _digestPosView.tickers = (d.tickers || []).map(_dgSym);
+    _digestPosView.counts = d.counts || {};
+    _digestPosView.items = d.items || [];
+    if (_digestPosView.tickers.indexOf(_digestPosView.filter) < 0) _digestPosView.filter = null;
+    _digestPosRender();
+  }).catch(function(e) {
+    _digestPosView.loading = false;
+    meta.textContent = ''; side.replaceChildren();
+    if (_digestMode === 'positions') _digestShow([], { host: 'digestPosList', empty: _dgEmpty('briefcase', zt('读不到持仓', 'Could not read your positions'), e.message, [
+      _dgBtn('', 'refresh', zt('重试', 'Try again'), '', digestPosLoad), _dgBtn('', 'sliders', zt('打开设置', 'Open Settings'), '', function() { if (window.zeusOpenSettings) zeusOpenSettings(); })]) });
+  });
 }
-// filter chip 切换: 复用现有 items 数据 (不重拉), 只改前端过滤 + 重渲染
+// 左边点一只: 复用现有 items 数据 (不重拉), 只改前端过滤 + 重渲染
 function digestPosFilter(tk) {
-  var v = tk || '';
-  _digestPosView.filter = (_digestPosView.filter === v && v) ? null : (v || null);
-  _digestPosRender();
+  _digestPosView.filter = (tk && _digestPosView.filter !== tk) ? tk : null;
+  _digestCloseStory(true);
+  _digestPosRender(true);
 }
-function _digestPosRender() {
-  var meta = document.getElementById('digestPosMeta');
-  var chips = document.getElementById('digestPosTickers');
-  var list = document.getElementById('digestPosList');
-  var flt = _digestPosView.filter;
-  var all = _digestPosView.items;
-  var tickers = _digestPosView.tickers;
-  var counts = _digestPosView.counts;
-  // filter items
-  var items = flt
-    ? all.filter(function(it) {
-        return (it.tickers || []).some(function(t) {
-          return String(t).toUpperCase().replace(/^\\$/, '') === flt;
-        });
-      })
-    : all;
-  if (meta) meta.textContent = tickers.length + ' 持仓票 · '
-    + items.length + (flt ? ('/' + all.length) : '') + ' 条'
-    + (flt ? (' · 只看 ' + flt) : '')
-    + ' · 时间窗 ' + _digestPosView.days + ' 天';
-  // chips: 「全部」+ 每 ticker (点击 filter, 委托绑定)
-  if (chips) {
-    var frag = '<span class="dg-pos-tk dg-pos-all' + (flt ? '' : ' active') + '" data-tk="">全部 <span class="n">' + all.length + '</span></span>';
-    for (var i = 0; i < tickers.length; i++) {
-      var tk = tickers[i];
-      var n = counts[tk] || 0;
-      var active = flt === tk;
-      frag += '<span class="dg-pos-tk' + (active ? ' active' : '') + '" data-tk="' + tk + '">' + tk + ' <span class="n">' + n + '</span></span>';
-    }
-    chips.innerHTML = frag;
-    // 事件委托 (chip 内含 .n span, 用 closest 定位)
-    chips.onclick = function(ev) {
-      var c = ev.target.closest ? ev.target.closest('.dg-pos-tk') : null;
-      if (c) digestPosFilter(c.getAttribute('data-tk') || '');
-    };
-  }
-  if (!items.length) {
-    if (list) list.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">'
-      + (tickers.length ? (flt ? ('该时间窗内 ' + flt + ' 无新闻') : '该时间窗内你持仓的 ticker 无新闻')
-                        : '暂无持仓 (等 TastyTrade client 连上)')
-      + '</div>';
-    return;
-  }
-  renderDigestList(items, list, true, null);
+function _digestPosRender(top) {
+  if (_digestMode !== 'positions') return;
+  var V = _digestPosView, side = document.getElementById('digestPosTickers'), flt = V.filter;
+  var items = flt ? V.items.filter(function(it) { return (it.tickers || []).some(function(t) { return _dgSym(t) === flt; }); }) : V.items;
+  document.getElementById('digestPosMeta').textContent = V.tickers.length
+    ? zt('持仓 ' + V.tickers.length + ' 只股票，' + items.length + ' 条新闻', V.tickers.length + (V.tickers.length === 1 ? ' ticker held, ' : ' tickers held, ') + items.length + (items.length === 1 ? ' story' : ' stories')) : '';
+  side.style.display = V.tickers.length ? '' : 'none';
+  side.replaceChildren(_dgTkTable([['', V.items.length]].concat(V.tickers.map(function(t) { return [t, V.counts[t] || 0]; })
+    .sort(function(a, b) { return b[1] - a[1]; })), flt || '', digestPosFilter));
+  _digestShow(items, { host: 'digestPosList', showDate: true, top: top, empty: !V.tickers.length
+    ? _dgEmpty('briefcase', zt('还没有持仓', 'No positions yet'), zt('在「持仓」页连上券商或录入持仓，这里就会列出它们的新闻。', 'Connect a broker or enter positions on the Positions page, and their news shows up here.'))
+    : _digestNoBz(flt ? zt(flt + ' 这段时间没有新闻', 'No news for ' + flt + ' in this period') : zt('你的持仓这段时间没有新闻', 'No news on your positions in this period')) });
 }
-// ✦finviz AI:「今天/日历」筛选条里的一个开关(不是独立 tab)。开 → 当前列表只显示该 active
-// 日期的 finviz AI「为何异动」(读 finviz_ai 每日库, 已双语)。复用现有 ticker 输入做同日搜索、
-// 日历选历史日。digestRenderActive 里按 active 日期惰性载入对应库日。
-let _digestFvaiItems = null, _digestFvaiDate = null, _digestFvaiLoading = false;
-function _digestSetFvaiChip() {
-  const b = document.querySelector('#digestInDayBar .dg-fvai');
-  if (b) b.classList.toggle('active', !!_digestInFilter.fvai);
+// 按股票找新闻靠 Benzinga(免费源不带代码):没连上时空页面要说清楚这一点
+function _digestNoBz(title) {
+  return _dgEmpty('news', title, _digestBzMissing ? zt('按股票找新闻要连 Benzinga，免费来源的新闻不带股票代码。', 'News by ticker needs Benzinga; stories from the free sources carry no tickers.')
+                                                  : zt('换长一点的时间再看。', 'Try a longer period.'),
+    _digestBzMissing ? [_dgBtn('', 'sliders', zt('去设置里连接', 'Connect in Settings'), '', function() { if (window.zeusOpenSettings) zeusOpenSettings('news'); })] : []);
 }
+// AI 解读:「今天/日历」筛选条里的一个开关。开 → 当前列表只显示 Finviz 的 AI「为何异动」(已双语)。
+// 「今天」给库里最新的一天(盘前还是昨天的,列表里写着日期);日历给选中的那天,没有就是没有。
+let _digestFvaiItems = null, _digestFvaiDate = null, _digestFvaiLoading = false, _digestFvaiAt = 0, _digestFvaiErr = null;
 function digestFvai() {
   _digestInFilter.fvai = !_digestInFilter.fvai;
   // 分类/必读 会把 finviz AI(channels=[✦AI]、无 mr)过滤空 → 开 finviz AI 时清掉这俩
   if (_digestInFilter.fvai) { _digestInFilter.channel = ''; _digestInFilter.mustread = false; }
   digestRenderActive(true);
 }
-function digestMode(m) {
-  reorgTabs();
-  _digestMode = m;
-  document.querySelectorAll('#tab-digest .dg-mode').forEach(function(b) { b.classList.toggle('active', b.getAttribute('data-mode') === m); });
-  const pt = document.getElementById('digestPaneToday'), pc = document.getElementById('digestPaneCal');
-  const pm = document.getElementById('digestPanePremarket');
-  const pl = document.getElementById('digestPaneLike');
-  const pch = document.getElementById('digestPaneChart');
-  if (pt) pt.style.display = (m === 'today') ? '' : 'none';
-  if (pc) pc.style.display = (m === 'cal') ? '' : 'none';
-  if (pm) pm.style.display = (m === 'premarket') ? '' : 'none';
-  if (pl) pl.style.display = (m === 'like') ? '' : 'none';
-  if (pch) pch.style.display = (m === 'chart') ? '' : 'none';
-  // 本日筛选条只对 今天/日历 的 Benzinga 新闻日报有意义
-  const bar = document.getElementById('digestInDayBar');
-  if (bar) bar.style.display = (m === 'today' || m === 'cal') ? '' : 'none';
-  // 切换今天↔日历 → 清掉上一视图的本日筛选(否则筛选+计数带到新视图, 而 _digestActive
-  // 还指向旧列表 → "显示2个但无内容"那类串台 bug)。清输入/高亮/信息。
-  if (m === 'today' || m === 'cal') {
-    _digestInFilter = { channel: '', ticker: '', sentiment: '', mustread: false, fvai: false };
-    const itk = document.getElementById('digestInTk'); if (itk) itk.value = '';
-    const inf = document.getElementById('digestInDayInfo'); if (inf) inf.textContent = '';
-    document.querySelectorAll('#digestInDayBar .dg-chanf, #digestInDayBar .dg-sentf').forEach(function(b) { b.classList.remove('active'); });
+// 手里有没有要的那天;没有就去取,取到再画一次
+function _digestFvaiReady(want, resetScroll) {
+  if (_digestFvaiDate === want && Date.now() - _digestFvaiAt < 600000) return true;
+  if (!_digestFvaiLoading) {
+    _digestFvaiLoading = true;
+    const done = function(items, err) {
+      _digestFvaiItems = items; _digestFvaiErr = err; _digestFvaiDate = want; _digestFvaiAt = Date.now(); _digestFvaiLoading = false;
+      digestRenderActive(resetScroll);
+    };
+    _dgGet('/api/digest/finviz_ai?_t=' + Date.now() + (want ? '&date=' + encodeURIComponent(want) : ''))
+      .then(function(d) {
+        done((d.items || []).map(function(it) { it._date = d.date; return it; }), null);
+        if (_digestFvaiItems.some(function(it) { return !it.title_cn; })) digestTranslateTitles(d.date);      // 抓取时没翻成的,打开时再翻
+      })
+      .catch(function(e) { done([], e); });
   }
-  if (m === 'today') { digestTodayLoad(); digestSSEConnect(); }   // digestTodayLoad 总是恢复 active=今天并重渲
+  return _digestFvaiDate === want;       // 过了十分钟的先看旧的,新的取到再换
+}
+function _digestResetFilters() {
+  _digestInFilter = { channel: '', ticker: '', sentiment: '', mustread: false, fvai: false };
+  const el = document.getElementById('digestInTk'); if (el) el.value = '';
+}
+function digestMode(m, tk) {
+  reorgTabs();
+  const root = document.getElementById('tab-digest');
+  _digestMode = m;
+  root.querySelectorAll('.dg-mode').forEach(function(b) { const on = b.getAttribute('data-mode') === m; b.classList.toggle('active', on); b.setAttribute('aria-selected', on); });
+  const bar = root.querySelector('.zsub'), tab = bar.querySelector('.active');      // 手机上标签放不下,把选中的挪到中间
+  if (tab) bar.scrollLeft = tab.offsetLeft - bar.offsetLeft - (bar.clientWidth - tab.offsetWidth) / 2;
+  // 每块写明自己属于哪些视图(data-in)
+  root.querySelectorAll('[data-in]').forEach(function(e) { e.hidden = e.getAttribute('data-in').split(' ').indexOf(m) < 0; });
+  document.getElementById('digestMain').classList.remove('noread');
+  root.setAttribute('data-view', m);
+  _digestStory = null; _dgReadHeld = null; _digestHomeSig = ''; window._digestLastRendered = [];
+  root.querySelectorAll('.dg-row.sel').forEach(function(r) { r.classList.remove('sel'); });
+  document.getElementById('digestReader').replaceChildren();
+  digestClearSel();
+  // 切换今天↔日历 → 清掉上一视图的本日筛选(否则筛选+计数带到新视图, 而 _digestActive
+  // 还指向旧列表 → "显示2个但无内容"那类串台 bug)。来源、清单、去噪是长期设置,留着。
+  if (m === 'today' || m === 'cal') _digestResetFilters();
+  if (m === 'today') {                                            // 先画手里有的,再去取新的
+    _digestActive = _digestTodayActive || _digestWaiting(); digestRenderActive();
+    digestTodayLoad(); digestSSEConnect();
+  }
   else { digestSSEClose(); }
+  if (m === 'report') digestReportLoad(_dgRep.date === _dgRep.days[0] ? '' : _dgRep.date); else clearTimeout(_dgRepTimer);
+  if (m === 'tickers') { if (tk) _digestTkView.ticker = tk; digestTkLoad(); }
+  if (m === 'positions') digestPosLoad();
   if (m === 'cal') {
-    if (!_digestCalInited) { _digestCalInited = true; digestLoadCalendar(); digestLoad(''); }
-    else {
-      // 重新进日历 → 恢复 active 到日历内容并重渲(否则 active 还指向今天列表)
-      _digestActive = _digestCalActive || { items: _digestDayItems || [], host: 'digestContent', date: _digestDayDate || '', showDate: false };
-      digestRenderActive();
-    }
+    // 重新进日历 → 恢复 active 到日历内容并重渲(否则 active 还指向今天列表)
+    if (_digestCalActive) { _digestActive = _digestCalActive; digestRenderActive(); }
+    digestLoadCalendar();
+    if (!_digestCalActive) digestLoad('');
+    else if (!_digestCalActive.query && _digestCalDate === _digestToday()) digestLoad(_digestCalDate, true);      // 今天还在长,回来时补上
   }
   if (m === 'premarket') pmInit();
   if (m === 'like') digestLikeLoad();
   if (m === 'chart') { if (window.MarketChart) { MarketChart.open(); requestAnimationFrame(function(){ MarketChart.relayout(); }); } }
-  // 切换到别的 mode 时把 tickers/持仓 子视图收回, 避免"今天"下次显示时留着这些界面
-  if (m !== 'today') { _digestTkResetIfOpen(); _digestPosResetIfOpen(); }
-  // 今天/日历/盘前共用 #tab-digest 这一个滚动容器。切视图后必须回顶,
-  // 否则上一视图的滚动量(如在"今天"看多筛选后停在某条)会带进新视图,
-  // 看起来像"切到日历就跳到那条看多帖子"。作者切视图应从顶部开始。
-  const _dsc = document.getElementById('tab-digest'); if (_dsc) _dsc.scrollTop = 0;
+}
+function digestRefresh() {
+  const m = _digestMode, b = document.getElementById('dgRefreshBtn');
+  b.disabled = true; setTimeout(function() { b.disabled = false; }, 1200);
+  _digestPxAsk = null; _digestFvaiAt = 0;
+  if (m === 'today') digestTodayLoad(true);
+  else if (m === 'report') digestReportLoad(_dgRep.date);
+  else if (m === 'tickers') digestTkLoad();
+  else if (m === 'positions') digestPosLoad();
+  else if (m === 'cal') { digestLoadCalendar(true); if (_digestActive.query) digestSearch(); else digestLoad(_digestCalDate, true); }
+  else if (m === 'like') digestLikeLoad();
+  else if (m === 'chart') MarketChart.refresh();
 }
 
-// ══════════════════ ❤️ 喜欢(收藏)══════════════════
+// ══════════════════ 早报 ══════════════════
+// 内容由服务器画成 HTML(news_report.py 里已转义,链接只留 http),这里管选日期、重新生成,和今天那份到哪一步了。
+let _dgRep = { days: [], date: '' }, _dgRepAsk = 0, _dgRepTimer = null;
+function digestReportLoad(date) {
+  const ask = ++_dgRepAsk, box = document.getElementById('dgReport');
+  clearTimeout(_dgRepTimer);
+  if (!box.firstChild) box.replaceChildren(_dgEmpty('sunrise', zt('加载中', 'Loading')));
+  return _dgGet('/api/digest/report?lang=' + zeusLang() + '&date=' + encodeURIComponent(date || '')).then(function(d) {
+    if (ask !== _dgRepAsk || _digestMode !== 'report') return;       // 连点几天时,只画最后点的
+    _digestReportPaint(d);
+    // 正在生成就常问;今天那份还没出来就每分钟看一眼。离开这一页就不问了
+    const wait = d.running ? 3000 : d.session && d.auto === 'on' && d.days.indexOf(d.today) < 0 ? 60000 : 0;
+    if (wait) _dgRepTimer = setTimeout(function again() {
+      if (currentTopTab !== 'digest' || document.hidden) { _dgRepTimer = setTimeout(again, 5000); return; }
+      digestReportLoad(date);
+    }, wait);
+  }).catch(function(e) {
+    if (ask === _dgRepAsk && _digestMode === 'report') box.replaceChildren(_dgFail(e, function() { digestReportLoad(date); }));
+  });
+}
+// 今天那份的情况,一句话
+function _digestReportNote(d) {
+  if (d.running) return zt('正在生成今天的早报，大约一分钟', 'Making today’s report, about a minute');
+  if (d.failed) {
+    const why = _dgReason(d.failed), at = d.date === d.today ? d.generated_at.slice(11, 16) : '';
+    return d.good && at ? zt('这次没有做好，还是美东 ' + at + ' 那份：', 'That try failed, this is still the one from ' + at + ' ET: ') + why : zt('今天的没有做好：', 'Today’s report has a problem: ') + why;
+  }
+  if (d.days.indexOf(d.today) >= 0) return d.date === d.today ? zt('美东 ' + d.generated_at.slice(11, 16) + ' 生成', 'Made at ' + d.generated_at.slice(11, 16) + ' ET') : '';
+  if (!d.session) return zt('今天休市，没有新的早报', 'The market is closed today, so there is no new report');
+  if (!d.ai) return zt('没有配置 AI，不会自动生成。手动生成的只有标题', 'No AI is set up, so none is made by itself. One made by hand has headlines only');
+  if (d.auto !== 'on') return d.auto === 'paused' ? zt('定时 AI 暂停了，今天的要手动生成', 'Scheduled AI is paused; make today’s report by hand') : zt('定时 AI 任务关着，今天的要手动生成', 'Scheduled AI jobs are off; make today’s report by hand');
+  return d.before_start ? zt('今天的会在美东 ' + d.start + ' 自动生成', 'Today’s report is made at ' + d.start + ' ET') : zt('今天的还没有，几分钟内会自动生成', 'Today’s report is not here yet; it is made within minutes');
+}
+function _digestReportPaint(d) {
+  const el = function(id) { return document.getElementById(id); }, i = d.days.indexOf(d.date), sel = el('dgRepDay');
+  _dgRep = { days: d.days, date: d.date };
+  sel.replaceChildren.apply(sel, d.days.map(function(x) { const o = _dgEl('option', '', x === d.today && !_dgPhone.matches ? _dgDayName(x) + zt('（今天）', ' (today)') : _dgDayName(x)); o.value = x; return o; }));
+  sel.value = d.date; sel.hidden = !d.days.length; sel.setAttribute('aria-label', zt('哪一天的早报', 'Day of the report'));
+  el('dgRepPrev').disabled = i < 0 || i >= d.days.length - 1; el('dgRepNext').disabled = i <= 0;
+  el('dgRepNote').textContent = el('dgRepNote').title = _digestReportNote(d); el('dgRepNote').classList.toggle('warn', !!d.failed && !d.running);
+  el('dgRepOpen').hidden = i < 0; el('dgRepOpen').href = '/digest/report/' + d.date + '.html';
+  const b = el('dgRepRun'), made = d.days.indexOf(d.today) >= 0;
+  b.replaceChildren(_dgEl('i', 'zi zi-refresh s'), _dgEl('span', '', made ? zt('重新生成', 'Make again') : zt('现在生成', 'Make it now')));
+  b.title = d.session ? ztt('用现在的新闻和价格做今天的早报', 'Makes today’s report from the news and prices of this moment') : ztt('今天休市', 'The market is closed today');
+  b.disabled = d.running || !d.session;
+  const box = el('dgReport');
+  if (d.html) { box.innerHTML = d.html; return; }
+  box.replaceChildren(_dgEmpty('sunrise', i < 0 && d.date ? zt('这一天没有早报', 'No report for this day') : zt('还没有早报', 'No report yet'),
+    zt('每个交易日美东 ' + d.start + ' 自动生成一页：隔夜大事、期货、盘前涨跌大的股票、今天的数据和财报。', 'One page every trading day at ' + d.start + ' ET: what happened overnight, futures, big movers, and today’s data and earnings.')));
+}
+function _dgDayName(day) { return day + ' ' + new Date(day + 'T12:00:00Z').toLocaleDateString(zeusLang() === 'en' ? 'en-US' : 'zh-CN', { weekday: 'short', timeZone: 'UTC' }); }
+function digestReportStep(n) { const d = _dgRep.days[_dgRep.days.indexOf(_dgRep.date) + n]; if (d) digestReportLoad(d); }
+function digestReportRun() {
+  document.getElementById('dgRepRun').disabled = true;
+  _dgGet('/api/digest/report/run', { method: 'POST' }).then(function() { return digestReportLoad(''); })
+    .catch(function(e) { document.getElementById('dgRepRun').disabled = false; _dgSay(zt('没有开始生成：', 'Could not start: ') + e.message); });
+}
+
+// ══════════════════ 喜欢(收藏)══════════════════
 // 服务端持久(/api/digest/liked),跨"已读"/跨天。稳定 key = url 或 _date#id;
 // 快照条目直接带 .key。心形在 _digestMakeRow 里逐行渲染。
 let _digestLiked = new Set();
@@ -4393,59 +5323,68 @@ function _digestItemKey(it) {
 }
 function _digestSyncHeart(el, key) {
   const liked = _digestLiked.has(key);
-  el.textContent = liked ? '❤️' : '🤍';
-  el.title = liked ? '取消喜欢' : '喜欢(收藏)';
+  el.classList.toggle('on', liked);
+  el.firstChild.className = 'zi zi-heart' + (liked ? '-on' : '') + ' s';
+  el.title = liked ? ztt('取消收藏（l）', 'Remove from Liked (l)') : ztt('收藏（l）', 'Save to Liked (l)');
 }
 function _digestSyncAllHearts() {
-  document.querySelectorAll('#tab-digest .dg-like').forEach(function(el) {
-    _digestSyncHeart(el, el.getAttribute('data-key'));
-  });
+  document.querySelectorAll('#tab-digest [data-key]').forEach(function(el) { _digestSyncHeart(el, el.getAttribute('data-key')); });
 }
 function _digestLikeSnapshot(it) {
-  const fields = ['url','title','title_cn','source','ts','hhmm','_date','sentiment','tickers','channels','_bilingual','teaser'];
+  const fields = ['url','title','title_cn','source','ts','hhmm','_date','sentiment','tickers','channels','_bilingual','teaser','_noTime'].concat(it._bilingual ? ['body', 'body_cn'] : []);      // 免费源的正文就是一两句摘要,一起存
   const o = {}; fields.forEach(function(k) { if (it[k] != null) o[k] = it[k]; });
   if (it.id != null) o.id = it.id;                 // 无 url 时服务端算 _date#id 用
   return o;
 }
-function digestToggleLike(it, el) {
+let _digestLikeQueue = Promise.resolve();      // 一个接一个发:连点两下时「取消」不能跑到「收藏」前面
+function _digestLikePost(payload) {
+  const p = _digestLikeQueue.then(function() {
+    return _dgGet('/api/digest/liked', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  }).then(function(d) { if (!d || !d.ok) throw new Error(zt('服务器没有存上。', 'The server did not save it.')); });
+  _digestLikeQueue = p.catch(function() {});
+  return p;
+}
+function digestToggleLike(it) {
   const key = _digestItemKey(it); if (!key) return;
   const wasLiked = _digestLiked.has(key);
-  if (wasLiked) _digestLiked.delete(key); else _digestLiked.add(key);   // 乐观更新
-  if (el) _digestSyncHeart(el, key);
+  const set = function(on) { if (on) _digestLiked.add(key); else _digestLiked.delete(key); _digestSyncAllHearts(); };
+  set(!wasLiked);                                  // 乐观更新,没存上再改回来
   const payload = wasLiked ? { action: 'remove', key: key }
                            : { action: 'add', item: _digestLikeSnapshot(it) };
-  fetch('/api/digest/liked', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-    .then(function(r) { return r.json(); })
-    .then(function(d) {
-      if (!d || !d.ok) { if (wasLiked) _digestLiked.add(key); else _digestLiked.delete(key); if (el) _digestSyncHeart(el, key); return; }
-      if (_digestMode === 'like') digestLikeLoad();  // 在喜欢 tab 里增/删后重渲
-    })
-    .catch(function() { if (wasLiked) _digestLiked.add(key); else _digestLiked.delete(key); if (el) _digestSyncHeart(el, key); });
+  _digestLikePost(payload)
+    .then(function() { if (_digestMode === 'like') digestLikeLoad(); })      // 在喜欢 tab 里增/删后重渲
+    .catch(function(e) { set(wasLiked); _dgSay((wasLiked ? zt('没有取消成功：', 'Could not remove it: ') : zt('没有收藏成功：', 'Could not save it: ')) + e.message); });
 }
 function _digestLoadLiked() {
-  return fetch('/api/digest/liked').then(function(r) { return r.json(); }).then(function(d) {
+  return _dgGet('/api/digest/liked').then(function(d) {
     _digestLiked = new Set(d.keys || []);
     _digestSyncAllHearts();
   }).catch(function() {});
 }
 function digestLikeLoad() {
-  const host = document.getElementById('digestLikeList');
-  const cnt = document.getElementById('digestLikeCount');
-  fetch('/api/digest/liked').then(function(r) { return r.json(); }).then(function(d) {
+  const host = document.getElementById('digestLikeList'), cnt = document.getElementById('digestLikeCount');
+  if (!host.firstChild) host.replaceChildren(_dgLoading());
+  _dgGet('/api/digest/liked').then(function(d) {
     const items = d.items || [];
     _digestLiked = new Set(d.keys || []);
     items.forEach(function(it) { if (it.id == null) it.id = it.key; });  // renderDigestList 按 id 去重
-    _digestActive = { items: items, host: 'digestLikeList', date: '', showDate: true };
-    if (cnt) cnt.textContent = items.length ? (items.length + ' 条收藏') : '还没有收藏 — 在任意新闻右侧点 🤍 即可';
-    renderDigestList(items, host, true, null);
-  }).catch(function() { if (host) host.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">加载失败</div>'; });
+    if (_digestMode !== 'like') return;
+    cnt.textContent = items.length ? zt('收藏了 ' + items.length + ' 条', items.length + (items.length === 1 ? ' story saved' : ' stories saved')) : '';
+    document.getElementById('dgLikeClearBtn').style.display = items.length ? '' : 'none';
+    cnt.parentNode.classList.toggle('dg-none', !items.length);      // 没有收藏时不留一条空的工具行
+    const at = _digestRows().findIndex(function(r) { return r.classList.contains('sel'); });      // 取消收藏正在读的那条:它离开列表,接着读补上来的那条
+    _digestShow(items, { host: 'digestLikeList', showDate: 'row', strict: true, empty: _dgEmpty('heart', zt('还没有收藏', 'Nothing saved yet'), zt('点新闻右边的心形，它就会一直留在这里。', 'Click the heart on a story to keep it here.')) });
+    _digestSyncAllHearts();
+    // 收藏都是看过的,没有概览可放,直接打开一条
+    const rows = _digestRows();
+    if (_dgReads() && !_digestStory && rows.length) digestOpenStory(rows[Math.max(0, Math.min(at, rows.length - 1))]);
+  }).catch(function(e) { if (_digestMode === 'like') { cnt.parentNode.classList.add('dg-none'); _digestShow([], { host: 'digestLikeList', empty: _dgFail(e, digestLikeLoad) }); } });
 }
 function digestClearLikes() {
-  if (!confirm('清空所有喜欢?此操作不可撤销。')) return;
-  fetch('/api/digest/liked', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear' }) })
-    .then(function(r) { return r.json(); })
+  if (!confirm(zt('清空全部收藏？清空后找不回来。', 'Remove every saved story? This cannot be undone.'))) return;
+  _digestLikePost({ action: 'clear' })
     .then(function() { _digestLiked = new Set(); digestLikeLoad(); _digestSyncAllHearts(); })
-    .catch(function() {});
+    .catch(function(e) { _dgSay(zt('没有清空：', 'Nothing was removed: ') + e.message); });
 }
 
 // ══════════════════ 🧭 市场判断(决策树) ══════════════════
@@ -4458,244 +5397,231 @@ function mbEsc(s) {
   return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
-function _mbBar(label, p, color, note) {
+// The AI writes these fixed words in Chinese; the English interface needs its own.
+var _MB_EN = { "偏强": "Fairly strong", "中性": "Neutral", "偏弱": "Fairly weak", "过度": "More than fully", "合理": "About right", "不足": "Not enough",
+               "低": "Low", "中": "Medium", "高": "High", "基准": "Base case", "上行": "Upside", "下行": "Downside" };
+// '趋势向上(未确认)' and the like: the state by its English name, whatever follows it dropped in English
+function _mbTrend(s) {
+  var k = Object.keys(_IG_BAR).filter(function (x) { return String(s || "").indexOf(x) === 0; })[0];
+  return k ? mbEsc(zt(s, _IG_BAR[k].en)) : _mbWord(s);
+}
+function _mbWord(s) { return mbEsc(zt(s || "", _MB_EN[s] || s || "")); }
+// The AI writes its sentences in Chinese. data-no-i18n keeps the page translator from swapping single
+// words in them for English, which reads worse than either language.
+function _mbSection(title, inner, note, mixed) {
+  return '<section class="mb-sec"><h3>' + title + (note ? '<span class="n">' + note + '</span>' : '') + '</h3><div' + (mixed ? '' : ' data-no-i18n') + '>' + inner + '</div></section>';
+}
+function _mbOdds(label, p, base) {
   var pct = Math.round((p || 0) * 100);
-  return '<div style="margin-bottom:7px">'
-    + '<div style="display:flex;align-items:baseline;gap:8px;font-size:12px">'
-    +   '<span style="color:#e6edf3;min-width:150px">' + mbEsc(label) + '</span>'
-    +   '<span style="color:' + color + ';font-weight:700;font-size:15px;min-width:46px">' + pct + '%</span>'
-    +   '<span style="color:#6e7681;font-size:11px">' + mbEsc(note || "") + '</span>'
-    + '</div>'
-    + '<div style="height:7px;background:#161b22;border-radius:4px;overflow:hidden;margin-top:3px">'
-    +   '<div style="height:100%;width:' + pct + '%;background:' + color + '"></div></div></div>';
+  return '<span>' + label + '</span><span class="mb-bar"><i style="width:' + pct + '%"></i></span><b>' + pct + '%</b><span class="r">' + base + '</span>';
 }
-function _mbSection(title, inner) {
-  return '<div style="margin:16px 0 6px;color:#8b949e;font-size:12px;font-weight:700;'
-    + 'border-bottom:1px solid #21262d;padding-bottom:4px">' + title + '</div>' + inner;
+// The stores answer in notes for developers ("本地库为空, 先跑 refresh()", "链库不在: <path>"); the page says what to do instead.
+function _mbWhy(err, text) {
+  if (!err || /\\(\\)/.test(err)) return text;
+  if (/^链库/.test(err)) return zt("还没有存过期权链。在设置的「期权链存档」里选股票，之后每天收盘后会自动下载。", "No option chains are stored yet. Pick stocks under Option chain archive in Settings; their chains then download after every close.");
+  if (/^没算出/.test(err)) return zt("存下来的期权链里没有能用的报价。", "The stored option chains have no usable quotes.");
+  if (/^universe/.test(err)) return zt("行业名单是空的。", "The list of industry stocks is empty.");
+  if (/^(下载失败|无有效数据)/.test(err)) return zt("行情源没有给数据，过几分钟再试。", "The price source sent nothing. Try again in a few minutes.");
+  return mbEsc(err);
 }
-var _MB_GRADE = { "偏强": "#3fb950", "中性": "#8b949e", "偏弱": "#f85149" };
-var _MB_PRICED = { "过度": "#3fb950", "合理": "#8b949e", "不足": "#f85149" };
-var _MB_SEV = { "低": "#3fb950", "中": "#d29922", "高": "#f85149" };
+// A refresh that fails must not wipe what is already on screen: draw the earlier data again and say why it is old
+function _mbKeep(boxId, old, d, draw) {
+  var keep = d && d.error && old && !old.error;
+  draw(keep ? old : d);
+  var box = document.getElementById(boxId);
+  if (keep && box) box.insertAdjacentHTML("afterbegin", '<div class="mb-warn act"><i class="zi zi-warning s"></i><span>'
+    + zt("没有更新，下面还是之前的数据。", "Not updated; below is the earlier data. ") + _mbWhy(d.error, "") + '</span></div>');
+}
+// A request that fails says so in words; the browser's own "Unexpected token 'I'" helps nobody.
+function _mbJson(r) {
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+function _mbNetWhy(e) {
+  var n = /^HTTP (\\d+)/.exec((e && e.message) || "");
+  return n ? zt("服务器出错了（" + n[1] + "）。", "The server answered with error " + n[1] + ".") : zt("连不上 ZEUS。看看程序是不是还开着。", "ZEUS does not answer. Check that it is still running.");
+}
+function _mbFail(e, retry) {
+  return _mbEmpty(zt("没有读到数据", "Could not load"), _mbNetWhy(e), '<button class="zb" onclick="' + retry + '"><i class="zi zi-refresh s"></i>' + zt("再试一次", "Try again") + '</button>');
+}
+function _mbEmpty(title, text, button) {
+  return '<div class="zempty">' + (title ? '<b>' + title + '</b>' : '') + (text ? '<span>' + text + '</span>' : '') + (button || '') + '</div>';
+}
+// The server's "AI is not configured" comes in two languages at once; the page says it in its own, with the way there
+function _aiOff(err) { return /AI is not configured|no_ai/.test(String(err || "")); }
+function _aiOffHtml() {
+  return _mbEmpty(zt("还没有设置 AI", "No AI is set up yet"), zt("选一个提供方之后，这里才能分析。", "Choose a provider first; then this can run."),
+    '<button class="zb" onclick="zeusOpenSettings(&quot;ai&quot;)"><i class="zi zi-sliders s"></i>' + zt("打开 AI 设置", "Open AI settings") + '</button>');
+}
+// Which close the numbers are from. Yellow when a newer close exists.
+function _mbClose(el, day, due, n) {
+  var old = !!(day && due && day < due);
+  el.textContent = zt((day || "?") + " 收盘" + (old ? "，不是最新的（最近是 " + due.slice(5) + "）" : "") + "，" + (n || 0) + " 组",
+    "Close of " + (day || "?") + (old ? ", out of date (latest: " + due.slice(5) + ")" : "") + ", " + (n || 0) + " groups");
+  el.style.color = old ? "var(--yellow)" : "";
+}
+var _MB_RUN = '<button class="zb" onclick="mbRun(true)"><i class="zi zi-play s"></i>';
 
 function mbRender(d) {
   var body = document.getElementById("mbBody"); if (!body) return;
+  var meta = document.getElementById("mbMeta");
   if (!d || d.status === "none") {
-    body.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">'
-      + '还没有今天的分析<br><span style="font-size:11px">点右上角「🔄 重新分析」生成(约 3 分钟)</span></div>';
+    if (meta) meta.textContent = "";
+    body.innerHTML = _mbEmpty(zt("今天还没有大盘判断", "No market brief yet today"),
+      zt("AI 会读各板块的数据和当天的分析文章，大约 3 分钟。", "The AI reads the sector data and today's analysis articles. About 3 minutes."),
+      _MB_RUN + zt("生成今天的判断", "Write today's brief") + '</button>');
     return;
   }
   if (d.status === "error" || d.error) {
-    body.innerHTML = '<div style="color:#f85149;padding:24px">分析失败: ' + mbEsc(d.error || "") + '</div>';
+    if (_aiOff(d.error)) { body.innerHTML = _aiOffHtml(); return; }
+    body.innerHTML = _mbEmpty(zt("分析失败", "The analysis failed"), mbEsc(d.error || ""), _MB_RUN + zt("再试一次", "Try again") + '</button>');
     return;
   }
-  var h = "";
-  var st = d.state || {};
+  var main = "", side = "", st = d.state || {};
   if (st.desc) {
-    var conf = (st.confidence != null) ? Math.round(st.confidence * 100) + "%" : "—";
-    h += '<div style="background:#0d1117;border:1px solid #21262d;border-left:3px solid #58a6ff;'
-      + 'border-radius:6px;padding:12px 14px">'
-      + '<div style="display:flex;align-items:baseline;gap:8px;margin-bottom:5px">'
-      +   '<strong style="color:#58a6ff;font-size:13px">现状刻画</strong>'
-      +   '<span style="color:#6e7681;font-size:11px">对现状的置信度 ' + conf
-      +   ' · 这是「是什么」不是「会怎样」</span></div>'
-      + '<div style="color:#e6edf3;font-size:13px;line-height:1.65">' + mbEsc(st.desc) + '</div>'
-      + (st.confidence_why ? '<div style="color:#6e7681;font-size:11px;margin-top:6px;line-height:1.5">'
-          + mbEsc(st.confidence_why) + '</div>' : '')
-      + '</div>';
+    var conf = st.confidence != null ? Math.round(st.confidence * 100) + "%" : "";
+    main += _mbSection(zt("现在的状况", "Where the market is"), '<p class="mb-lead">' + mbEsc(st.desc) + '</p>'
+      + (st.confidence_why ? '<p class="mb-small">' + mbEsc(st.confidence_why) + '</p>' : ''),
+      conf ? zt("把握 " + conf, conf + " confident") : "");
   }
   var o = d.drawdown_odds || {};
   if (o.normal != null) {
-    h += _mbSection("📉 这轮下跌会走多远(概率)",
-      '<div style="background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:12px 14px">'
-      + _mbBar("只是 3-5% 正常波动", o.normal, "#3fb950", "历史上每年约 3 次")
-      + _mbBar("走成 10% 级别回调", o.correction, "#d29922", "历史上每年约 1 次")
-      + _mbBar("走成 20%+ 熊市", o.bear, "#f85149", "历史上每 4-5 年 1 次")
-      + (o.why ? '<div style="color:#8b949e;font-size:11.5px;line-height:1.6;margin-top:8px;'
-          + 'border-top:1px solid #21262d;padding-top:8px">' + mbEsc(o.why) + '</div>' : '')
-      + '</div>');
+    main += _mbSection(zt("这轮下跌会走多远", "How far this decline may go"), '<div class="mb-odds">'
+      + _mbOdds(zt("3% 到 5% 的正常波动", "A normal dip of 3% to 5%"), o.normal, zt("历史上每年约 3 次", "about 3 times a year"))
+      + _mbOdds(zt("10% 左右的回调", "A correction of about 10%"), o.correction, zt("历史上每年约 1 次", "about once a year"))
+      + _mbOdds(zt("20% 以上的熊市", "A bear market, 20% or more"), o.bear, zt("历史上 4 到 5 年 1 次", "once in 4 to 5 years"))
+      + '</div>' + (o.why ? '<p>' + mbEsc(o.why) + '</p>' : ''));
   }
   var sp = d.support || {};
-  var cards = [["news", "📰 消息面"], ["tech", "📊 技术面"], ["fund", "📈 基本面"]]
+  var cols = [["news", zt("消息面", "News")], ["tech", zt("技术面", "Technicals")], ["fund", zt("基本面", "Fundamentals")]]
     .filter(function (p) { return sp[p[0]] && (sp[p[0]].grade || sp[p[0]].why); })
     .map(function (p) {
-      var v = sp[p[0]], col = _MB_GRADE[v.grade] || "#8b949e";
-      return '<div style="flex:1;min-width:230px;background:#0d1117;border:1px solid #21262d;'
-        + 'border-top:2px solid ' + col + ';border-radius:6px;padding:10px 12px">'
-        + '<div style="display:flex;align-items:baseline;gap:6px;margin-bottom:4px">'
-        +   '<strong style="color:#e6edf3;font-size:12px">' + p[1] + '</strong>'
-        +   '<span style="color:' + col + ';font-size:12px;font-weight:700">' + mbEsc(v.grade) + '</span></div>'
-        + '<div style="color:#8b949e;font-size:11px;line-height:1.6">' + mbEsc(v.why) + '</div></div>';
+      return '<div><h4>' + p[1] + '<span>' + _mbWord(sp[p[0]].grade) + '</span></h4>' + mbEsc(sp[p[0]].why) + '</div>';
     }).join("");
-  if (cards) {
-    h += _mbSection("三层支撑(互相矛盾时, 矛盾本身就是信息)",
-      '<div style="display:flex;gap:10px;flex-wrap:wrap">' + cards + '</div>'
-      + (sp.conflict ? '<div style="margin-top:8px;background:#1c1408;border:1px solid #d2992255;'
-          + 'border-radius:6px;padding:9px 12px;color:#e3b341;font-size:11.5px;line-height:1.6">'
-          + '⚠️ 矛盾: ' + mbEsc(sp.conflict) + '</div>' : ''));
-  }
+  if (cols) main += _mbSection(zt("三层支撑", "Three layers of support"), '<div class="mb-cols">' + cols + '</div>'
+    + (sp.conflict ? '<div class="mb-warn"><i class="zi zi-warning s"></i><span>' + zt("互相矛盾：", "They disagree: ") + mbEsc(sp.conflict) + '</span></div>' : ''));
   var secs = d.sectors || [];
   if (secs.length) {
-    var rows = secs.map(function (s) {
-      var sev = _MB_SEV[s.severity] || "#8b949e", pr = _MB_PRICED[s.priced_in] || "#8b949e";
-      return '<tr style="border-bottom:1px solid #161b22">'
-        + '<td style="padding:7px 8px;color:#e6edf3;font-size:12px;font-weight:600;white-space:nowrap">'
-        +   mbEsc(s.name) + (s.tickers && s.tickers.length
-              ? '<div style="color:#6e7681;font-size:10px;font-weight:400">' + mbEsc(s.tickers.join(" ")) + '</div>' : '')
-        + '</td>'
-        + '<td style="padding:7px 8px;color:#8b949e;font-size:11px;white-space:nowrap">' + mbEsc(s.trend)
-        +   (s.price_move ? '<div style="color:#6e7681;font-size:10px">' + mbEsc(s.price_move) + '</div>' : '') + '</td>'
-        + '<td style="padding:7px 8px;white-space:nowrap"><span style="color:' + sev + ';font-size:12px;font-weight:700">'
-        +   mbEsc(s.severity) + '</span>'
-        +   (s.structural ? '<div style="color:#f85149;font-size:10px">结构性</div>'
-                          : '<div style="color:#6e7681;font-size:10px">一次性</div>') + '</td>'
-        + '<td style="padding:7px 8px;color:' + pr + ';font-size:12px;font-weight:700;white-space:nowrap">'
-        +   mbEsc(s.priced_in) + '</td>'
-        + '<td style="padding:7px 8px;color:#c9d1d9;font-size:11px;line-height:1.55">' + mbEsc(s.why)
-        +   (s.falsify ? '<div style="color:#8b949e;font-size:10.5px;margin-top:3px">'
-              + '↩︎ 证伪: ' + mbEsc(s.falsify) + '</div>' : '') + '</td>'
-        + '</tr>';
-    }).join("");
-    h += _mbSection("各板块: 坏消息有多坏 vs 价格反映了多少",
-      '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;min-width:760px">'
-      + '<tr style="color:#6e7681;font-size:10.5px;text-align:left">'
-      +   '<th style="padding:4px 8px">板块</th><th style="padding:4px 8px">趋势</th>'
-      +   '<th style="padding:4px 8px">坏度</th><th style="padding:4px 8px">定价</th>'
-      +   '<th style="padding:4px 8px">机制与证伪条件</th></tr>' + rows + '</table></div>');
+    main += _mbSection(zt("各板块：坏消息有多坏，价格反映了多少", "Sectors: how bad the news is, and how much is in the price"),
+      '<div class="mb-scroll"><table class="mb-t" style="min-width:720px"><tr><th>' + zt("板块", "Sector") + '</th><th>' + zt("趋势", "Trend") + '</th><th>'
+      + zt("坏消息", "Bad news") + '</th><th>' + zt("价格反映", "In the price") + '</th><th>' + zt("原因，以及什么会证明它错", "Why, and what would prove it wrong") + '</th></tr>'
+      + secs.map(function (s) {
+          return '<tr><td class="nm">' + mbEsc(s.name) + (s.tickers && s.tickers.length ? '<small>' + mbEsc(s.tickers.join(" ")) + '</small>' : '') + '</td>'
+            + '<td style="white-space:nowrap">' + _mbTrend(s.trend) + (s.price_move ? '<small>' + mbEsc(s.price_move) + '</small>' : '') + '</td>'
+            + '<td style="white-space:nowrap"><span' + (s.severity === "高" ? ' class="mb-y"' : '') + '>' + _mbWord(s.severity) + '</span><small>'
+            +   (s.structural ? zt("长期", "Lasting") : zt("一次性", "One-off")) + '</small></td>'
+            + '<td style="white-space:nowrap">' + _mbWord(s.priced_in) + '</td>'
+            + '<td data-no-i18n>' + mbEsc(s.why) + (s.falsify ? '<div style="margin-top:4px"><span class="mb-k">' + zt("判断错了的信号：", "Wrong if: ") + '</span>' + mbEsc(s.falsify) + '</div>' : '') + '</td></tr>';
+        }).join("") + '</table></div>', "", true);   // the sector names have English ones in the dictionary
   }
   var scen = d.scenarios || [];
-  if (scen.length) {
-    var sc = scen.map(function (s) {
-      var pct = Math.round((s.prob || 0) * 100);
-      return '<div style="flex:1;min-width:250px;background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:10px 12px">'
-        + '<div style="display:flex;align-items:baseline;gap:8px;margin-bottom:4px">'
-        +   '<strong style="color:#e6edf3;font-size:12px">' + mbEsc(s.name) + '</strong>'
-        +   '<span style="color:#58a6ff;font-size:15px;font-weight:700">' + pct + '%</span></div>'
-        + '<div style="color:#c9d1d9;font-size:11.5px;line-height:1.6">' + mbEsc(s.desc) + '</div>'
-        + (s.mechanism ? '<div style="color:#8b949e;font-size:11px;line-height:1.55;margin-top:5px">机制: '
-            + mbEsc(s.mechanism) + '</div>' : '')
-        + (s.watch ? '<div style="color:#6e7681;font-size:10.5px;margin-top:5px">👁 ' + mbEsc(s.watch) + '</div>' : '')
-        + '</div>';
-    }).join("");
-    h += _mbSection("情景分布", '<div style="display:flex;gap:10px;flex-wrap:wrap">' + sc + '</div>');
-  }
-  if (d.wrong_where) {
-    h += _mbSection("我最可能错在哪",
-      '<div style="background:#0d1117;border:1px solid #21262d;border-left:3px solid #d29922;'
-      + 'border-radius:6px;padding:11px 13px;color:#c9d1d9;font-size:12px;line-height:1.65">'
-      + mbEsc(d.wrong_where) + '</div>');
-  }
-  var un = d.unknowns || [], wa = d.watch || [];
-  if (un.length || wa.length) {
-    var col = function (title, arr, icon) {
-      if (!arr.length) return "";
-      return '<div style="flex:1;min-width:280px">'
-        + '<div style="color:#8b949e;font-size:11px;font-weight:700;margin-bottom:5px">' + title + '</div>'
-        + arr.map(function (x) {
-            return '<div style="color:#c9d1d9;font-size:11.5px;line-height:1.6;margin-bottom:4px">'
-              + icon + ' ' + mbEsc(x) + '</div>'; }).join("")
-        + '</div>';
-    };
-    h += _mbSection("不知道的事 / 接下来盯什么",
-      '<div style="display:flex;gap:16px;flex-wrap:wrap">'
-      + col("我不知道但会影响判断的", un, "?") + col("观察清单", wa, "👁") + '</div>');
-  }
+  if (scen.length) main += _mbSection(zt("接下来的几种可能", "What may come next"), '<div class="mb-cols">' + scen.map(function (s) {
+    return '<div><h4><span class="big">' + Math.round((s.prob || 0) * 100) + '%</span>' + _mbWord(s.name) + '</h4>' + mbEsc(s.desc)
+      + (s.mechanism ? '<div style="margin-top:4px"><span class="mb-k">' + zt("原因：", "Why: ") + '</span>' + mbEsc(s.mechanism) + '</div>' : '')
+      + (s.watch ? '<div style="margin-top:4px"><span class="mb-k">' + zt("看什么：", "Watch: ") + '</span>' + mbEsc(s.watch) + '</div>' : '') + '</div>';
+  }).join("") + '</div>');
+  if (d.wrong_where) main += _mbSection(zt("最可能错在哪", "Where this is most likely wrong"), '<p>' + mbEsc(d.wrong_where) + '</p>');
+
+  // the right column: what the text above rests on
   var ev = d.evidence || [];
-  if (ev.length) {
-    h += _mbSection("底层证据(可与上面的判断对账)",
-      '<div style="display:flex;gap:8px;flex-wrap:wrap">'
-      + ev.map(function (e) {
-          return '<div style="background:#0d1117;border:1px solid #21262d;border-radius:5px;padding:7px 10px;min-width:150px">'
-            + '<div style="color:#6e7681;font-size:10px">' + mbEsc(e.name) + '</div>'
-            + '<div style="color:#e6edf3;font-size:13px;font-weight:600">' + mbEsc(e.value) + '</div>'
-            + (e.note ? '<div style="color:#6e7681;font-size:10px">' + mbEsc(e.note) + '</div>' : '')
-            + '</div>'; }).join("") + '</div>');
-  }
+  if (ev.length) side += _mbSection(zt("用到的数据", "The numbers behind it"), '<div class="mb-kv">' + ev.map(function (e) {
+    return '<span>' + mbEsc(e.name) + (e.note ? '<br><span class="s">' + mbEsc(e.note) + '</span>' : '') + '</span><span class="v">' + mbEsc(e.value) + '</span>';
+  }).join("") + '</div>');
+  var list = function (title, arr) {
+    return arr && arr.length ? _mbSection(title, '<ul class="mb-ul">' + arr.map(function (x) { return '<li>' + mbEsc(x) + '</li>'; }).join("") + '</ul>') : "";
+  };
+  side += list(zt("接下来盯什么", "What to watch"), d.watch) + list(zt("还不知道的事", "Still unknown"), d.unknowns);
   var au = d.audit || {};
   if (au.checks && au.checks.length) {
-    var sc = au.score || 0;
-    var scol = sc >= 90 ? "#3fb950" : (sc >= 70 ? "#d29922" : "#f85149");
-    h += _mbSection("输出质量审计(自动跑, 不达标会重新生成一次)",
-      '<div style="background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:10px 12px">'
-      + '<div style="display:flex;align-items:baseline;gap:8px;margin-bottom:6px">'
-      +   '<span style="color:' + scol + ';font-size:18px;font-weight:700">' + sc + '</span>'
-      +   '<span style="color:#6e7681;font-size:11px">/100'
-      +   (d.n_calls > 1 ? ' · 已自动重生成 ' + (d.n_calls - 1) + ' 次' : '') + '</span></div>'
-      + '<div style="display:flex;gap:6px;flex-wrap:wrap">'
-      + au.checks.map(function (c) {
-          return '<span title="' + mbEsc(c.detail) + '" style="font-size:10.5px;padding:2px 7px;border-radius:3px;'
-            + 'background:' + (c.ok ? "#3fb95022" : "#f8514922") + ';color:' + (c.ok ? "#3fb950" : "#f85149") + '">'
-            + (c.ok ? "✓" : "✗") + " " + mbEsc(c.name) + '</span>'; }).join("")
-      + '</div></div>');
+    var bad = au.checks.filter(function (c) { return !c.ok; });
+    side += _mbSection(zt("自动检查", "Automatic check"), '<div>' + (bad.length
+      ? bad.map(function (c) { return '<div class="mb-warn" style="margin-top:0"><i class="zi zi-warning s"></i><span>' + mbEsc(c.name) + (c.detail ? '<br><span class="mb-k">' + mbEsc(c.detail) + '</span>' : '') + '</span></div>'; }).join("")
+      : zt("每一项都通过", "Every rule passed"))
+      + (d.n_calls > 1 ? '<div class="mb-small">' + zt("没达标，重写过 " + (d.n_calls - 1) + " 次", "Rewritten " + (d.n_calls - 1) + " time(s) to pass") + '</div>' : '') + '</div>',
+      zt((au.score || 0) + " 分，满分 100", (au.score || 0) + " of 100"));
   }
   var src = d.sources || [];
-  if (src.length) {
-    h += _mbSection("用到的分析文章(" + src.length + " 篇, 已按「是否含机制分析」筛选)",
-      '<div style="color:#8b949e;font-size:11px;line-height:1.7">'
-      + src.map(function (s) {
-          return '<div>· ' + mbEsc(s.title)
-            + (s.channels && s.channels.length
-                ? ' <span style="color:#6e7681">(' + mbEsc(s.channels.join("/")) + ')</span>' : '')
-            + '</div>'; }).join("") + '</div>');
-  }
-  body.innerHTML = h || '<div style="color:#8b949e;padding:40px;text-align:center">没有内容</div>';
-  var meta = document.getElementById("mbMeta");
-  var u = d.usage || {};
-  var tot = ["in", "out", "cache_write", "cache_read"].reduce(function (a, k) {
-    return a + (typeof u[k] === "number" ? u[k] : 0); }, 0);
-  if (meta) meta.textContent = (d.date || "") + (d.model ? " · " + d.model : "")
-    + (d.ts ? " · " + String(d.ts).replace("T", " ").slice(5, 16) : "")
-    + (tot ? " · " + Math.round(tot / 1000) + "k tok" : "")
-    + (d.summary_day && d.summary_day !== d.date ? " · 新闻取自 " + d.summary_day : "");
+  if (src.length) side += _mbSection(zt("读过的文章", "Articles it read"), '<ul class="mb-ul">' + src.map(function (s) {
+    return '<li>' + mbEsc(s.title) + (s.channels && s.channels.length ? ' <span class="mb-k">' + mbEsc(s.channels.join(", ")) + '</span>' : '') + '</li>';
+  }).join("") + '</ul>', String(src.length));
+  body.innerHTML = (main || side) ? '<div class="mb-page"><div>' + main + '</div><aside data-zside="picker-brief" data-zside-name="依据和关注点|Numbers and watch list" data-zside-w="360" data-zside-min="260" data-zside-max="560">' + side + '</aside></div>'
+    : _mbEmpty("", zt("这次分析没有内容", "This brief has no content"), _MB_RUN + zt("再试一次", "Try again") + '</button>');
+  zeusSide.scan();
+  if (!meta) return;
+  var when = d.ts ? String(d.ts).replace("T", " ").slice(0, 16) : (d.date || ""), u = d.usage || {};
+  var tot = ["in", "out", "cache_write", "cache_read"].reduce(function (a, k) { return a + (typeof u[k] === "number" ? u[k] : 0); }, 0);
+  meta.textContent = when ? zt(when + " 写的", "Written " + when) : "";
+  meta.title = [d.model ? zt("模型 " + d.model, "Model " + d.model) : "", tot ? Math.round(tot / 1000) + "k tokens" : "",
+    d.summary_day && d.summary_day !== d.date ? zt("新闻取自 " + d.summary_day, "News from " + d.summary_day) : ""].filter(Boolean).join(zt("，", ", "));
 }
 
+// A button that is working: disabled, its icon replaced by the word for what it is doing
+function _mbBusy(id, text) {
+  var btn = document.getElementById(id); if (!btn) return;
+  var span = btn.querySelector("span");
+  if (!btn.dataset.label) btn.dataset.label = span.textContent;
+  btn.disabled = !!text;
+  span.textContent = text || btn.dataset.label;
+}
 function mbRun(force) {
   var body = document.getElementById("mbBody");
-  var btn = document.getElementById("mbRunBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "分析中…"; }
-  if (body) body.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">'
-    + '正在分析(Sonnet 读全板块数据 + 当日分析文章, 约 3 分钟)…<br>'
-    + '<span style="font-size:11px">可以切走做别的, 跑完回来看</span></div>';
+  _mbBusy("mbRunBtn", zt("分析中…", "Working…"));
+  if (body) body.innerHTML = _mbEmpty(zt("正在分析", "Working on it"),
+    zt("一般 2 到 4 分钟。可以先去别的页面，写完会留在这里。", "Usually 2 to 4 minutes. You can use other pages; the result stays here."));
   fetch("/api/market_brief/run" + (force ? "?force=true" : ""), { method: "POST" })
-    .then(function (r) { return r.json(); })
+    .then(_mbJson)
     .then(function () { _mbPoll(); })
     .catch(function (e) {
-      if (body) body.innerHTML = '<div style="color:#f85149;padding:24px">启动失败: ' + mbEsc("" + e) + '</div>';
-      if (btn) { btn.disabled = false; btn.textContent = "🔄 重新分析"; }
+      if (body) body.innerHTML = _mbEmpty(zt("没能开始分析", "Could not start"), _mbNetWhy(e), _MB_RUN + zt("再试一次", "Try again") + '</button>');
+      _mbBusy("mbRunBtn", "");
     });
 }
+var _mbPollMiss = 0;
 function _mbPoll() {
   if (_mbPollTimer) clearTimeout(_mbPollTimer);
-  fetch("/api/market_brief/status").then(function (r) { return r.json(); }).then(function (d) {
+  fetch("/api/market_brief/status").then(_mbJson).then(function (d) {
+    _mbPollMiss = 0;
     if (d.status === "running") {
-      var body = document.getElementById("mbBody");
-      if (body) body.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">'
-        + '正在分析… ' + Math.round(d.elapsed || 0) + 's<br>'
-        + '<span style="font-size:11px">Sonnet 读全板块 + 分析文章, 通常 2-4 分钟</span></div>';
+      var body = document.getElementById("mbBody"), s = Math.round(d.elapsed || 0);
+      _mbBusy("mbRunBtn", zt("分析中…", "Working…"));
+      if (body) body.innerHTML = _mbEmpty(zt("正在分析，已经 " + s + " 秒", "Working on it, " + s + " s so far"),
+        zt("一般 2 到 4 分钟。可以先去别的页面，写完会留在这里。", "Usually 2 to 4 minutes. You can use other pages; the result stays here."));
       _mbPollTimer = setTimeout(_mbPoll, 4000);
       return;
     }
-    var btn = document.getElementById("mbRunBtn");
-    if (btn) { btn.disabled = false; btn.textContent = "🔄 重新分析"; }
+    _mbBusy("mbRunBtn", "");
     mbRender(d);
-  }).catch(function () {
-    var btn = document.getElementById("mbRunBtn");
-    if (btn) { btn.disabled = false; btn.textContent = "🔄 重新分析"; }
+    if (d.run_error) {
+      var b = document.querySelector("#mbBody .mb-page > div"), off = _aiOff(d.run_error);
+      if (b) b.insertAdjacentHTML("afterbegin", '<div class="mb-warn act"><i class="zi zi-warning s"></i><span>'
+        + (off ? zt("没有重新分析：还没有设置 AI。下面是之前写好的。", "Not analyzed again: no AI is set up yet. Below is the earlier brief.")
+               : zt("这次分析失败，下面是之前写好的。", "This run failed. Below is the earlier brief.") + ' <span class="n">' + mbEsc(d.run_error) + '</span>') + '</span>'
+        + (off ? '<button class="zb" onclick="zeusOpenSettings(&quot;ai&quot;)">' + zt("打开 AI 设置", "Open AI settings") + '</button>' : '') + '</div>');
+    }
+  }).catch(function (e) {
+    // the analysis runs on the server and goes on without this page: ask again, and give up only after a minute
+    if (++_mbPollMiss < 15) { _mbPollTimer = setTimeout(_mbPoll, 4000); return; }
+    _mbPollMiss = 0;
+    _mbBusy("mbRunBtn", "");
+    var body = document.getElementById("mbBody"); if (body) body.innerHTML = _mbFail(e, "_mbPoll()");
   });
 }
-// ── 🔄 行业轮动(81 组细分行业, 短/中/长) ──
+// ── 行业轮动(81 组细分行业, 短/中/长) ──
 var _igData = null;
-var _IG_STATE_COL = { "趋势向上": "#3fb950", "高位回调": "#d29922",
-                      "超跌反弹": "#58a6ff", "趋势向下": "#f85149" };
 // 柱状图: 涨的在横轴上方、跌的在下方, 按当前周期排序。
 // ⚠️ 颜色按**状态**而非涨跌 —— 「超跌反弹」和「趋势向上」都是正的但含义完全不同
 //    (前者中期仍弱、未确认转势), 这个区别比涨跌本身更该被一眼看到。
 var _igTipData = {};      // {组名: 组数据} —— 悬浮时即时渲染, 不用原生 title
 var _IG_BAR = {
-  "趋势向上": { fill: "#3fb950", label: "趋势向上" },
-  "超跌反弹": { fill: "#58a6ff", label: "超跌反弹(未确认)" },
-  "高位回调": { fill: "#d29922", label: "高位回调" },
-  "趋势向下": { fill: "#f85149", label: "趋势向下" }
+  "趋势向上": { fill: "#3fb950", label: "趋势向上", en: "Uptrend" },
+  "超跌反弹": { fill: "#4db5f5", label: "超跌反弹，未确认", en: "Oversold bounce, unconfirmed" },
+  "高位回调": { fill: "#d29922", label: "高位回调", en: "Pullback from highs" },
+  "趋势向下": { fill: "#f85149", label: "趋势向下", en: "Downtrend" }
 };
+// the API grades in Chinese
+var _IG_GRADE = { "强": "strong", "中": "medium", "弱": "weak" };
+function _igGrade(g) { return zt(g, _IG_GRADE[g] || g); }
+function _igState(s) { var m = _IG_BAR[s]; return m ? zt(m.label, m.en) : mbEsc(s || ""); }
 function igDrawChart(rows, k) {
   var host = document.getElementById("igChart"); if (!host) return;
   var data = rows.filter(function (g) { return typeof g[k] === "number"; });
@@ -4718,11 +5644,12 @@ function igDrawChart(rows, k) {
     }
   }
   igDrawChart._t = 0;
-  var W = Math.max(host.clientWidth || 1200, 700);
+  var W = Math.max(host.clientWidth || 1200, 320);
   // English group names run longer than the Chinese ones: give them a little more room
   var enLabels = !!(window.zeusLang && window.zeusLang() === "en");
   // the left margin holds the ±% scale and the start of the first rotated labels
-  var padL = 50, padR = 8, labelH = enLabels ? 100 : 88, chartH = 400;
+  // the chart takes about a third of the window, so that the table below it starts on the first screen
+  var padL = 50, padR = 8, labelH = enLabels ? 112 : 96, chartH = Math.max(220, Math.min(400, Math.round(window.innerHeight * 0.34)));
   var innerW = W - padL - padR;
   var bw = innerW / data.length;
   var maxPos = Math.max(0, Math.max.apply(null, data.map(function (g) { return g[k]; })));
@@ -4735,16 +5662,16 @@ function igDrawChart(rows, k) {
   // Rotated labels need about 13px between neighbours or they overprint each other:
   // on a narrow window label every 2nd (or 3rd) bar, keeping about 12 labels at each end.
   var stride = Math.max(1, Math.ceil(13 / bw)), lastLab = -1e9;
-  // 参考线: ±10% / ±20%
-  [10, 20, 30, 50].forEach(function (v) {
+  // 参考线: 幅度小时加 ±5%
+  (span < 30 ? [5, 10, 20] : [10, 20, 30, 50]).forEach(function (v) {
     [v, -v].forEach(function (sv) {
       var y = zeroY - (sv / span) * chartH;
       if (y < 2 || y > chartH - 2) return;
       grid += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR)
-        + '" y2="' + y.toFixed(1) + '" stroke="#21262d" stroke-width="1" stroke-dasharray="2,3"/>';
+        + '" y2="' + y.toFixed(1) + '" stroke="#1b1f40" stroke-width="1" stroke-dasharray="2,3"/>';
       // the value sits in the left margin, clear of the bars
-      gridText += '<text x="' + (padL - 5) + '" y="' + (y + 3).toFixed(1)
-        + '" text-anchor="end" fill="#6e7681" font-size="9">' + (sv > 0 ? "+" : "") + sv + '%</text>';
+      gridText += '<text x="' + (padL - 5) + '" y="' + (y + 4).toFixed(1)
+        + '" text-anchor="end" fill="#8088a6" font-size="11">' + (sv > 0 ? "+" : "") + sv + '%</text>';
     });
   });
 
@@ -4753,7 +5680,7 @@ function igDrawChart(rows, k) {
     var x = padL + i * bw;
     var h = Math.abs(v / span) * chartH;
     var y = v >= 0 ? (zeroY - h) : zeroY;
-    var meta = _IG_BAR[g.state] || { fill: "#8b949e", label: g.state };
+    var meta = _IG_BAR[g.state] || { fill: "#a6acc4", label: g.state };
     _igTipData[g.name] = g;   // 悬浮内容由 _igTip 即时渲染成 HTML(原生 title 要等 ~1s)
     bars += '<rect x="' + (x + bw * 0.12).toFixed(1) + '" y="' + y.toFixed(1) + '" '
       + 'width="' + (bw * 0.76).toFixed(1) + '" height="' + Math.max(h, 1).toFixed(1) + '" '
@@ -4767,23 +5694,19 @@ function igDrawChart(rows, k) {
         && i - lastLab >= stride) {
       lastLab = i;
       // the full name goes in (so the interface language can translate it) and is fitted below
-      labels += '<text class="ig-lab" x="' + lx.toFixed(1) + '" y="' + ly + '" fill="#8b949e" font-size="9.5" '
+      labels += '<text class="ig-lab" x="' + lx.toFixed(1) + '" y="' + ly + '" fill="#a6acc4" font-size="11" '
         + 'text-anchor="end" transform="rotate(-55,' + lx.toFixed(1) + ',' + ly + ')">'
         + mbEsc(g.name) + '</text>';
     }
   });
 
   var legend = Object.keys(_IG_BAR).map(function (kk) {
-    return '<span style="display:inline-flex;align-items:center;gap:4px;margin-right:12px">'
-      + '<span style="width:9px;height:9px;background:' + _IG_BAR[kk].fill + ';border-radius:2px"></span>'
-      + '<span style="color:#8b949e;font-size:10.5px">' + _IG_BAR[kk].label + '</span></span>';
+    return '<span><span class="mb-sq" style="background:' + _IG_BAR[kk].fill + '"></span>' + _igState(kk) + '</span>';
   }).join("");
 
-  var _html = '<div style="background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:10px 8px 4px;margin-bottom:12px">'
-    + '<div style="display:flex;align-items:baseline;gap:10px;padding:0 6px 6px;flex-wrap:wrap">'
-    +   '<span style="color:#e6edf3;font-size:12px;font-weight:600">行业强弱</span>'
-    +   '<span style="color:#6e7681;font-size:10.5px">柱高=涨跌幅 · 颜色=趋势状态 · 仅标注两端各12组, 悬停看全名</span>'
-    +   '<span style="flex:1"></span>' + legend + '</div>'
+  var _html = '<div style="margin-bottom:16px"><div class="ig-head"><b>' + zt("行业强弱", "Industry strength") + '</b>'
+    + '<span class="mb-k">' + zt("柱高是涨跌幅，停在柱子上看成分股", "Bar height is the change. Hover a bar for its stocks") + '</span>'
+    + '<span class="ig-leg">' + legend + '</span></div>'
     + '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" style="display:block">'
     +   grid
     +   '<line x1="' + padL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (W - padR)
@@ -4834,9 +5757,6 @@ function _igTipEl() {
   if (!el) {
     el = document.createElement("div");
     el.id = "igTipBox";
-    el.style.cssText = "position:fixed;z-index:9999;display:none;pointer-events:none;"
-      + "background:#161b22;border:1px solid #30363d;border-radius:6px;padding:9px 11px;"
-      + "box-shadow:0 6px 20px rgba(0,0,0,.6);max-width:430px;font-size:11px;line-height:1.6";
     document.body.appendChild(el);
   }
   return el;
@@ -4844,33 +5764,21 @@ function _igTipEl() {
 function _igTipShow(name, ev) {
   var g = _igTipData[name]; if (!g) return;
   var el = _igTipEl();
-  var meta = _IG_BAR[g.state] || { fill: "#8b949e", label: g.state };
-  function num(v) {
-    if (v == null) return '<span style="color:#484f58">—</span>';
-    var c = v > 0 ? "#3fb950" : (v < 0 ? "#f85149" : "#8b949e");
-    return '<span style="color:' + c + '">' + (v > 0 ? "+" : "") + v.toFixed(1) + '</span>';
-  }
-  var h = '<div style="color:#e6edf3;font-weight:700;font-size:12.5px;margin-bottom:3px">' + mbEsc(g.name)
-    + ' <span style="color:' + meta.fill + ';font-weight:600;font-size:11px">' + mbEsc(meta.label) + '</span></div>'
-    + '<div style="color:#8b949e">5日 ' + num(g.d5) + ' · 1月 ' + num(g.m1) + ' · 3月 ' + num(g.m3)
-    + ' · 6月 ' + num(g.m6) + ' · 1年 ' + num(g.y1) + '</div>'
-    + '<div style="color:#6e7681;margin-bottom:5px">' + g.n + ' 只 · 组内 '
-    + (g.pct_above_ma50 == null ? "?" : g.pct_above_ma50) + '% 在 MA50 上方'
-    + (g.skewed ? ' · <span style="color:#d29922">分化(涨的是少数)</span>' : '') + '</div>';
+  var num = _igPct;
+  var h = '<div><b>' + mbEsc(g.name) + '</b></div><div><span class="mb-sq" style="background:' + ((_IG_BAR[g.state] || {}).fill || "#a6acc4") + '"></span>' + _igState(g.state) + '</div>'
+    + '<div>' + [[zt("5 日", "5 d"), g.d5], [zt("1 月", "1 m"), g.m1], [zt("3 月", "3 m"), g.m3], [zt("6 月", "6 m"), g.m6], [zt("1 年", "1 y"), g.y1]]
+        .map(function (q) { return '<span style="margin-right:10px;white-space:nowrap">' + q[0] + ' ' + num(q[1]) + '</span>'; }).join("") + '</div>'
+    + '<div class="mb-k">' + zt(g.n + " 只，", g.n + " stocks, ") + (g.pct_above_ma50 == null ? "?" : g.pct_above_ma50) + zt("% 在 50 日均线上方", "% above their 50-day average") + '</div>'
+    + (g.skewed ? '<div class="mb-y">' + zt("涨的只是少数几只", "Only a few of them are moving") + '</div>' : '');
   var mem = g.members || [];
   if (mem.length) {
-    h += '<div style="color:#6e7681;border-top:1px solid #21262d;padding-top:5px;margin-bottom:2px">成分股(3月收益):</div>'
-      + '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:2px 8px">'
+    h += '<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--line)">' + zt("成分股 3 个月涨跌", "Each stock over 3 months") + '</div>'
+      + '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:1px 12px">'
       + mem.map(function (m) {
-          var c = (m.r == null) ? "#484f58" : (m.r > 0 ? "#3fb950" : "#f85149");
-          return '<span style="color:#c9d1d9;white-space:nowrap">' + mbEsc(m.t)
-            + ' <span style="color:' + c + '">'
-            + (m.r == null ? "—" : ((m.r > 0 ? "+" : "") + m.r.toFixed(0))) + '</span></span>';
+          return '<span style="display:flex;justify-content:space-between;gap:6px"><span style="color:var(--text)">' + mbEsc(m.t) + '</span>' + _igPct(m.r, 0) + '</span>';
         }).join("") + '</div>';
   }
-  if (g.missing && g.missing.length) {
-    h += '<div style="color:#484f58;margin-top:4px">无数据: ' + mbEsc(g.missing.join(" ")) + '</div>';
-  }
+  if (g.missing && g.missing.length) h += '<div class="mb-k" style="margin-top:4px">' + zt("没有数据：", "No data: ") + mbEsc(g.missing.join(" ")) + '</div>';
   el.innerHTML = h;
   el.style.display = "block";
   var r = el.getBoundingClientRect();          // 贴鼠标但不越出视口
@@ -4885,11 +5793,26 @@ function _igTipHide() {
   if (el) el.style.display = "none";
 }
 
+// '+3.2%' in the color of a gain or a loss
+function _igPct(v, dec, plain) {
+  if (v == null) return '<span class="mb-k">—</span>';
+  if (plain) return (v > 0 ? "+" : "") + v.toFixed(dec) + "%";        // in a shaded cell the shade is the color
+  return '<span class="' + (v > 0 ? "zpos" : v < 0 ? "zneg" : "") + '">' + (v > 0 ? "+" : "") + v.toFixed(dec == null ? 1 : dec) + '%</span>';
+}
+// a percentage as a short bar and its number
+function _mbPctBar(p, hi, unit) {
+  if (p == null) return '<span class="mb-k">' + zt("样本不足", "Too little data") + '</span>';
+  return '<span class="mb-pc' + (hi ? " hi" : "") + '"><span class="mb-bar"><i style="width:' + p + '%"></i></span><b>' + p + (unit || "") + '</b></span>';
+}
+
 function igRender() {
   var box = document.getElementById("igBody"); if (!box) return;
   var d = _igData;
   if (!d || d.error) {
-    box.innerHTML = '<div style="color:#f85149;padding:24px">' + mbEsc((d && d.error) || "无数据") + '</div>';
+    var chart = document.getElementById("igChart"); if (chart) chart.innerHTML = "";
+    box.innerHTML = _mbEmpty(zt("还没有行业数据", "No industry data yet"),
+      _mbWhy(d && d.error, zt("约 570 只股票，1 到 2 分钟。", "About 570 stocks, 1 to 2 minutes.")),
+      '<button class="zb" onclick="igRefresh()"><i class="zi zi-download s"></i>' + zt("下载日线", "Download daily prices") + '</button>');
     return;
   }
   var k = (document.getElementById("igHorizon") || {}).value || "m1";   // 默认 1 个月 ≈ 用户 2-5 周持仓期
@@ -4906,62 +5829,39 @@ function igRender() {
   var chartRows = onlyBig
     ? rows.filter(function (g) { return typeof g[k] === "number" && Math.abs(g[k]) >= 3; })
     : rows.slice();
-  function cell(v) {
-    if (v == null) return '<td style="padding:5px 7px;color:#484f58;text-align:right">—</td>';
-    var c = v > 0 ? "#3fb950" : (v < 0 ? "#f85149" : "#8b949e");
-    return '<td style="padding:5px 7px;color:' + c + ';text-align:right;font-variant-numeric:tabular-nums">'
-      + (v > 0 ? "+" : "") + v.toFixed(1) + '</td>';
-  }
-  function bar(pct) {
-    if (pct == null) return "—";
-    var c = pct >= 60 ? "#3fb950" : (pct >= 30 ? "#d29922" : "#f85149");
-    return '<span style="display:inline-block;width:34px;height:6px;background:#161b22;border-radius:3px;overflow:hidden;vertical-align:middle">'
-      + '<span style="display:block;height:100%;width:' + pct + '%;background:' + c + '"></span></span>'
-      + ' <span style="color:#6e7681;font-size:10px">' + pct + '%</span>';
-  }
-  var h = '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;min-width:820px">'
-    + '<tr style="color:#6e7681;font-size:10.5px;text-align:left">'
-    + '<th style="padding:4px 7px">行业组</th><th style="padding:4px 7px;text-align:right">5日</th>'
-    + '<th style="padding:4px 7px;text-align:right">1月</th><th style="padding:4px 7px;text-align:right">3月</th>'
-    + '<th style="padding:4px 7px;text-align:right">6月</th><th style="padding:4px 7px;text-align:right">1年</th>'
-    + '<th style="padding:4px 7px">组内>MA50</th><th style="padding:4px 7px">状态</th>'
-    + '<th style="padding:4px 7px">最强 / 最弱(3月)</th></tr>';
+  var COLS = [["d5", zt("5 日", "5 days")], ["m1", zt("1 个月", "1 month")], ["m3", zt("3 个月", "3 months")], ["m6", zt("6 个月", "6 months")], ["y1", zt("1 年", "1 year")]];
+  var h = '<div class="mb-scroll"><table class="mb-t one" style="min-width:860px"><tr><th>' + zt("行业组", "Industry group") + '</th>'
+    + COLS.map(function (c) { return '<th class="r' + (c[0] === k ? " on" : "") + '">' + c[1] + '</th>'; }).join("")
+    + '<th>' + zt("在 50 日均线上方", "Above 50-day average") + '</th><th>' + zt("状态", "State") + '</th><th>' + zt("3 个月最强 / 最弱", "Best / worst over 3 months") + '</th></tr>';
+  var heat = {};
+  COLS.forEach(function (c) { heat[c[0]] = zeusHeatScale(rows.map(function (g) { return g[c[0]]; })); });
   rows.forEach(function (g) {
-    var col = _IG_STATE_COL[g.state] || "#8b949e";
-    var top = (g.top || []).map(function (x) { return x.t; }).join(" ");
-    var bot = (g.bottom || []).map(function (x) { return x.t; }).join(" ");
-    h += '<tr style="border-bottom:1px solid #161b22">'
-      + '<td style="padding:5px 7px;color:#e6edf3;font-size:12px;font-weight:600;white-space:nowrap">'
-      +   mbEsc(g.name) + ' <span style="color:#6e7681;font-size:10px;font-weight:400">' + g.n + '只</span>'
-      +   (g.skewed ? ' <span title="中位数与均值差异大 = 组内分化, 涨的是少数" style="color:#d29922;font-size:10px">⚠分化</span>' : '')
-      + '</td>'
-      + cell(g.d5) + cell(g.m1) + cell(g.m3) + cell(g.m6) + cell(g.y1)
-      + '<td style="padding:5px 7px;white-space:nowrap">' + bar(g.pct_above_ma50) + '</td>'
-      + '<td style="padding:5px 7px;white-space:nowrap"><span style="color:' + col + ';font-size:11px;font-weight:700">'
-      +   mbEsc(g.state) + '</span><span style="color:#6e7681;font-size:10px">·' + mbEsc(g.grade) + '</span></td>'
-      + '<td style="padding:5px 7px;color:#6e7681;font-size:10px;white-space:nowrap">'
-      +   '<span style="color:#3fb950">' + mbEsc(top) + '</span> / <span style="color:#f85149">' + mbEsc(bot) + '</span></td>'
-      + '</tr>';
+    var names = function (a) { return mbEsc((a || []).map(function (x) { return x.t; }).join(" ")); };
+    h += '<tr><td class="nm">' + mbEsc(g.name) + '<small>' + zt(g.n + " 只", g.n + " stocks") + '</small>'
+      +   (g.skewed ? '<small class="mb-y" title="' + ztt("中位数与均值差异大 = 组内分化, 涨的是少数", "The median and the mean are far apart: only a few stocks are moving") + '">' + zt("分化", "split") + '</small>' : '') + '</td>'
+      + COLS.map(function (c) { return '<td class="r" style="background:' + zeusHeat(g[c[0]], heat[c[0]]) + ';color:var(--text)">' + _igPct(g[c[0]], 1, true) + '</td>'; }).join("")
+      + '<td>' + _mbPctBar(g.pct_above_ma50, false, "%") + '</td>'
+      + '<td><span class="mb-sq" style="background:' + ((_IG_BAR[g.state] || {}).fill || "#a6acc4") + '"></span>' + _igState(g.state)
+      +   (g.grade ? ' <span class="mb-k">' + mbEsc(_igGrade(g.grade)) + '</span>' : '') + '</td>'
+      + '<td>' + names(g.top) + ' <span class="mb-k">/ ' + names(g.bottom) + '</span></td></tr>';
   });
   h += '</table></div>';
   var r = d.rotation || {};
   if (r.warming || r.cooling) {
-    h = '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">'
-      + '<div style="flex:1;min-width:250px;background:#0d1117;border:1px solid #21262d;border-left:3px solid #3fb950;border-radius:6px;padding:9px 12px">'
-      +   '<div style="color:#3fb950;font-size:11px;font-weight:700;margin-bottom:3px">📈 升温(短期强于中期趋势)</div>'
-      +   '<div style="color:#c9d1d9;font-size:11.5px;line-height:1.6">' + mbEsc((r.warming || []).join(" · ")) + '</div></div>'
-      + '<div style="flex:1;min-width:250px;background:#0d1117;border:1px solid #21262d;border-left:3px solid #f85149;border-radius:6px;padding:9px 12px">'
-      +   '<div style="color:#f85149;font-size:11px;font-weight:700;margin-bottom:3px">📉 降温(短期弱于中期趋势)</div>'
-      +   '<div style="color:#c9d1d9;font-size:11.5px;line-height:1.6">' + mbEsc((r.cooling || []).join(" · ")) + '</div></div>'
-      + '</div>' + h;
+    var side = function (title, note, arr) {
+      return '<div><h4>' + title + '<span>' + note + '</span></h4>' + (arr || []).map(function (n) { return '<span>' + mbEsc(n) + '</span>'; }).join(zt("、", ", ")) + '</div>';
+    };
+    h = '<div class="mb-cols" style="margin-bottom:14px">'
+      + side(zt("升温", "Heating up"), zt("近一个月强于中期趋势", "the last month beats the medium-term trend"), r.warming)
+      + side(zt("降温", "Cooling down"), zt("近一个月弱于中期趋势", "the last month trails the medium-term trend"), r.cooling) + '</div>' + h;
   }
   box.innerHTML = h;
   igDrawChart(chartRows, k);
   var meta = document.getElementById("igMeta");
-  if (meta) meta.textContent = zt("截至 " + (d.as_of || "?") + " · " + (d.n_groups || 0) + " 组 / "
-    + (d.n_tickers || 0) + " 只" + ((d.stale && d.stale.length) ? " · 剔除陈旧 " + d.stale.length : ""),
-    "As of " + (d.as_of || "?") + " · " + (d.n_groups || 0) + " groups / "
-    + (d.n_tickers || 0) + " tickers" + ((d.stale && d.stale.length) ? " · " + d.stale.length + " stale left out" : ""));
+  if (!meta) return;
+  _mbClose(meta, d.as_of, d.due, d.n_groups);
+  meta.title = zt((d.n_tickers || 0) + " 只股票", (d.n_tickers || 0) + " stocks")
+    + ((d.stale && d.stale.length) ? zt("，" + d.stale.length + " 只数据太旧，没有算进去", ", " + d.stale.length + " left out because their data is old") : "");
 }
 // 容器尺寸变了就重画(切 tab、拖窗口、开合侧栏都会触发)
 var _igRO = null;
@@ -4978,75 +5878,61 @@ function igWatchResize() {
 
 function igLoad(force) {
   fetch("/api/industry_groups" + (force ? "?force=true" : ""))
-    .then(function (r) { return r.json(); })
+    .then(_mbJson)
     .then(function (d) { _igData = d; igRender(); })
     .catch(function (e) {
       var b = document.getElementById("igBody");
-      if (b) b.innerHTML = '<div style="color:#f85149;padding:24px">加载失败: ' + mbEsc("" + e) + '</div>';
+      if (b) b.innerHTML = _mbFail(e, "igLoad()");
     });
 }
 function igRefresh() {
-  var btn = document.getElementById("igRefreshBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "重拉中…"; }
+  _mbBusy("igRefreshBtn", zt("下载中…", "Downloading…"));
   var b = document.getElementById("igBody");
-  if (b) b.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">'
-    + '正在重拉 572 只票的日线(约 1-2 分钟)…<br><span style="font-size:11px">'
-    + '必须全量重拉 —— 半量会让新旧数据混算, 横向排名失效</span></div>';
+  // 必须全量重拉: 只拉一半会让新旧数据混着算, 横向排名失效
+  if (b) b.innerHTML = _mbEmpty(zt("正在下载日线", "Downloading daily prices"), zt("约 570 只股票，1 到 2 分钟。", "About 570 stocks, 1 to 2 minutes."));
   fetch("/api/industry_groups/refresh", { method: "POST" })
-    .then(function (r) { return r.json(); })
-    .then(function (d) { _igData = d; igRender(); })
-    .catch(function (e) { if (b) b.innerHTML = '<div style="color:#f85149;padding:24px">失败: ' + mbEsc("" + e) + '</div>'; })
-    .finally(function () { if (btn) { btn.disabled = false; btn.textContent = "🔄 重拉数据"; } });
+    .then(_mbJson)
+    .catch(function (e) { return { error: _mbNetWhy(e) }; })
+    .then(function (d) { _mbKeep("igBody", _igData, d, function (x) { _igData = x; igRender(); }); })
+    .finally(function () { _mbBusy("igRefreshBtn", ""); });
 }
 
-// ── 🎲 板块期权情绪(IV / 25Δ 偏斜 / P-C 的自身历史百分位) ──────────────
+// ── 板块期权情绪(IV / 25Δ 偏斜 / P-C 的自身历史百分位) ──────────────
 // 只渲染百分位驱动的结论。绝对 IV 一并显示但只作参考 —— 板块之间比绝对 IV
 // 没有意义(小盘生技常年 90%, 大行常年 25%), 唯一可比的是"各自离自己的常态多远"。
 var _opData = null;
 
 function opLoad() {
   var b = document.getElementById("opBody");
-  if (b) b.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">加载中…</div>';
+  if (b) b.innerHTML = _mbEmpty("", zt("加载中…", "Loading…"));
   fetch("/api/options_pulse")
-    .then(function (r) { return r.json(); })
+    .then(_mbJson)
     .then(function (d) { _opData = d; opRender(); })
     .catch(function (e) {
-      if (b) b.innerHTML = '<div style="color:#f85149;padding:24px">失败: ' + mbEsc("" + e) + '</div>';
+      if (b) b.innerHTML = _mbFail(e, "opLoad()");
     });
 }
 
 function opRefresh() {
-  var btn = document.getElementById("opRefreshBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "汇总中…"; }
+  _mbBusy("opRefreshBtn", zt("汇总中…", "Adding…"));
   var b = document.getElementById("opBody");
-  if (b) b.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">'
-    + '正在从 EOD 全链汇总新交易日…<br><span style="font-size:11px">'
-    + '只算日汇总里还没有的日期, 已有的不重算</span></div>';
+  if (b) b.innerHTML = _mbEmpty(zt("正在汇总新交易日", "Adding the new trading days"), zt("只算还没有的日期。", "Only the dates that are still missing."));
   fetch("/api/options_pulse/refresh", { method: "POST" })
-    .then(function (r) { return r.json(); })
-    .then(function (d) { _opData = d; opRender(); })
-    .catch(function (e) { if (b) b.innerHTML = '<div style="color:#f85149;padding:24px">失败: ' + mbEsc("" + e) + '</div>'; })
-    .finally(function () { if (btn) { btn.disabled = false; btn.textContent = "🔄 汇总新交易日"; } });
+    .then(_mbJson)
+    .catch(function (e) { return { error: _mbNetWhy(e) }; })
+    .then(function (d) { _mbKeep("opBody", _opData, d, function (x) { _opData = x; opRender(); }); })
+    .finally(function () { _mbBusy("opRefreshBtn", ""); });
 }
 
-// 百分位 → 颜色。高 = 已定价(暖色), 低 = 未定价(冷色)。刻意不用红绿:
-// 红绿在交易界面里天然被读成"跌/涨", 而这里根本不是方向。
-function _opPctColor(p) {
-  if (p == null) return "#6e7681";
-  if (p >= 80) return "#d29922";
-  if (p >= 60) return "#a78948";
-  if (p <= 20) return "#58a6ff";
-  if (p <= 40) return "#4d7ea8";
-  return "#8b949e";
-}
-
-function _opBar(p) {
-  if (p == null) return '<span style="color:#6e7681;font-size:11px">样本不足</span>';
-  var c = _opPctColor(p);
-  return '<span style="display:inline-flex;align-items:center;gap:5px">'
-    + '<span style="display:inline-block;width:52px;height:6px;background:#21262d;border-radius:3px;overflow:hidden;vertical-align:middle">'
-    + '<span style="display:block;height:6px;width:' + p + '%;background:' + c + '"></span></span>'
-    + '<span style="color:' + c + ';font-size:11px;font-variant-numeric:tabular-nums;min-width:26px">' + p + '</span></span>';
+// The store words its verdict in Chinese, one of four fixed sentences
+var _OP_READ = [
+  [/^坏消息/, "坏消息大概率已经算进价格了。这时候追空容易接在最低点。", "Most of the bad news is probably in the price. Shorting now often means selling near the low."],
+  [/^市场尚未/, "价格里还没算风险。真出事的话，下跌没有保护。", "No risk is in the price yet. If something breaks, nobody is protected."],
+  [/^定价处于/, "正常，不贵也不便宜。", "Normal: neither expensive nor cheap."],
+  [/^样本不足/, "存下来的还不到 20 天，比不出高低。", "Fewer than 20 stored days, so there is nothing to compare with yet."]];
+function _opRead(t) {
+  var m = _OP_READ.filter(function (x) { return x[0].test(t || ""); })[0];
+  return m ? zt(m[1], m[2]) : mbEsc(t || "");
 }
 
 function opRender() {
@@ -5054,13 +5940,13 @@ function opRender() {
   if (!host) return;
   var d = _opData || {};
   if (d.error) {
-    host.innerHTML = '<div style="color:#f85149;padding:24px">' + mbEsc(d.error)
-      + '<div style="color:#8b949e;font-size:12px;margin-top:10px">'
-      + '首次使用请点右上角「🔄 汇总新交易日」从 EOD 链建日汇总。</div></div>';
+    host.innerHTML = _mbEmpty(zt("还没有期权情绪数据", "No options data yet"),
+      _mbWhy(d.error, zt("用每天收盘后下载的期权链算。", "Worked out from the option chains downloaded after each close.")),
+      '<button class="zb" onclick="opRefresh()"><i class="zi zi-refresh s"></i>' + zt("从收盘期权链汇总", "Build it from the option chains") + '</button>');
     return;
   }
   var rows = (d.rows || []).slice();
-  if (!rows.length) { host.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">暂无数据</div>'; return; }
+  if (!rows.length) { host.innerHTML = _mbEmpty("", zt("没有数据", "No data")); return; }
 
   var hideLow = !!(document.getElementById("opHideLow") || {}).checked;
   var key = ((document.getElementById("opSortKey") || {}).value) || "atm_iv_pctl";
@@ -5074,68 +5960,225 @@ function opRender() {
   });
 
   var m = document.getElementById("opMeta");
-  if (m) m.textContent = "截至 " + (d.asof || "?") + " · " + (d.n_groups || 0) + " 组 / "
-    + (d.n_tickers || 0) + " 只 · 历史中位 " + (d.hist_days || 0) + " 天"
-    + (d.n_low_coverage ? (" · 低覆盖 " + d.n_low_coverage + " 组") : "");
-
-  var h = '<table style="width:100%;border-collapse:collapse;font-size:12px">'
-    + '<thead><tr style="color:#8b949e;font-size:11px;text-align:left;border-bottom:1px solid #21262d">'
-    + '<th style="padding:6px 8px">板块</th>'
-    + '<th style="padding:6px 8px">覆盖</th>'
-    + '<th style="padding:6px 8px">IV 百分位</th>'
-    + '<th style="padding:6px 8px">偏斜百分位</th>'
-    + '<th style="padding:6px 8px">P/C 量</th>'
-    + '<th style="padding:6px 8px">IV</th>'
-    + '<th style="padding:6px 8px">读数</th></tr></thead><tbody>';
-
-  rows.forEach(function (g, i) {
-    var lowTag = g.low_coverage
-      ? '<span title="该组在分类表里的票大多不在期权池里, 用少数几只代表整个板块会失真; 因此不参与排行榜" '
-        + 'style="color:#d29922;font-size:10px;border:1px solid #6b5326;border-radius:3px;padding:0 4px;margin-left:5px">低覆盖</span>'
-      : '';
-    var iv = (g.atm_iv != null) ? (g.atm_iv * 100).toFixed(1) + "%" : "—";
-    var pcv = (g.pc_vol != null) ? g.pc_vol.toFixed(2) : "—";
-    h += '<tr style="border-bottom:1px solid #161b22;' + (i % 2 ? 'background:#0d111744' : '') + '">'
-      + '<td style="padding:6px 8px;color:#e6edf3">' + mbEsc(g.name) + lowTag + '</td>'
-      + '<td style="padding:6px 8px;color:#6e7681;font-size:11px;font-variant-numeric:tabular-nums">'
-        + g.n + "/" + g.n_listed + '</td>'
-      + '<td style="padding:6px 8px">' + _opBar(g.atm_iv_pctl) + '</td>'
-      + '<td style="padding:6px 8px">' + _opBar(g.skew25_pctl) + '</td>'
-      + '<td style="padding:6px 8px">' + _opBar(g.pc_vol_pctl) + '</td>'
-      + '<td style="padding:6px 8px;color:#8b949e;font-variant-numeric:tabular-nums">' + iv
-        + '<span style="color:#565f6a;font-size:10px"> ·pc ' + pcv + '</span></td>'
-      + '<td style="padding:6px 8px;color:#8b949e;font-size:11px;line-height:1.5">'
-        + mbEsc(g.priced_in || "") + '</td>'
-      + '</tr>';
+  if (m) {
+    _mbClose(m, d.asof, d.due, d.n_groups);
+    m.title = zt((d.n_tickers || 0) + " 只股票，跟过去 " + (d.hist_days || 0) + " 天比", (d.n_tickers || 0) + " stocks, ranked against " + (d.hist_days || 0) + " days")
+      + (d.n_low_coverage ? zt("，" + d.n_low_coverage + " 组覆盖低", ", " + d.n_low_coverage + " groups with low coverage") : "");
+  }
+  // 百分位刻意不用红绿: 红绿在交易界面里天然被读成"跌/涨", 而这里根本不是方向。80 以上(已经很贵)标黄。
+  var pc = function (p) { return '<td>' + _mbPctBar(p, p >= 80) + '</td>'; };
+  var h = '<div class="mb-scroll"><table class="mb-t one" style="min-width:860px"><tr><th>' + zt("板块", "Sector") + '</th><th class="r">' + zt("覆盖", "Coverage") + '</th><th>'
+    + zt("IV 百分位", "IV percentile") + '</th><th>' + zt("偏斜百分位", "Skew percentile") + '</th><th>' + zt("P/C 量百分位", "P/C volume percentile") + '</th><th class="r">IV</th><th class="r">P/C</th><th>'
+    + zt("读数", "Reading") + '</th></tr>';
+  rows.forEach(function (g) {
+    h += '<tr><td class="nm">' + mbEsc(g.name) + (g.low_coverage ? '<small class="mb-y" title="'
+        + ztt("这组的股票大多不在期权数据里，用一两只代表整个板块会失真，所以不参加排名", "Most of this group's stocks have no option data, so one or two would stand for the whole sector. It is left out of the ranking")
+        + '">' + zt("低覆盖", "low coverage") + '</small>' : '') + '</td>'
+      + '<td class="r">' + g.n + ' / ' + g.n_listed + '</td>' + pc(g.atm_iv_pctl) + pc(g.skew25_pctl) + pc(g.pc_vol_pctl)
+      + '<td class="r">' + (g.atm_iv != null ? (g.atm_iv * 100).toFixed(1) + "%" : "—") + '</td>'
+      + '<td class="r">' + (g.pc_vol != null ? g.pc_vol.toFixed(2) : "—") + '</td>'
+      + '<td style="white-space:normal;min-width:380px">' + _opRead(g.priced_in) + '</td></tr>';
   });
-  h += '</tbody></table>';
+  h += '</table></div>';
   host.innerHTML = h;
+}
+
+// ── 期权大单(Benzinga 的异动期权): 看涨的票在左, 看跌的在右, 点开一只看它的每一笔和盈亏图 ──
+var _flData = null, _flSel = null, _flTrades = null, _flAsk = 0;
+
+function _flMoney(v) {
+  v = Math.abs(v || 0);
+  return v >= 1e9 ? "$" + (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? "$" + (v / 1e6).toFixed(1) + "M" : v >= 1e3 ? "$" + Math.round(v / 1e3) + "K" : "$" + Math.round(v);
+}
+function _flVal(id) { return (document.getElementById(id) || {}).value || ""; }
+function _flQuery(date) {
+  return "date=" + encodeURIComponent(date || "") + "&min_premium=" + (_flVal("flMin") || 0) + (_flVal("flDte") ? "&max_dte=" + _flVal("flDte") : "");
+}
+function _flGet(date) {
+  return fetch("/api/market-events/option_activity/summary?" + _flQuery(date)).then(function (r) {
+    if (!r.ok) { var e = new Error("HTTP " + r.status); e.status = r.status; throw e; }
+    return r.json();
+  });
+}
+function _flN(d) { return ((d && d.bull) || []).length + ((d && d.bear) || []).length; }
+
+// The server keeps one week of trades. The list of days comes from its clock, not from this browser's.
+function _flDays(today) {
+  var sel = document.getElementById("flDate");
+  if (!sel || sel.options.length) return;
+  var t = new Date(today + "T12:00:00"), h = "";
+  for (var i = 0; i <= 7; i++) {
+    var d = new Date(t); d.setDate(t.getDate() - i);
+    var iso = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    if (i && d.getDay() % 6 === 0) continue;       // no trading on weekends
+    h += '<option value="' + iso + '">' + (i ? iso : zt("今天", "Today") + " " + iso.slice(5)) + '</option>';
+  }
+  sel.innerHTML = h;
+}
+async function flLoad() {
+  var box = document.getElementById("flBody"), ask = ++_flAsk, sel = document.getElementById("flDate");
+  if (!box) return;
+  var first = !_flData, date = sel ? sel.value : "";
+  if (first) box.innerHTML = _mbEmpty("", zt("加载中…", "Loading…"));
+  else { var m = document.getElementById("flMeta"); if (m) m.textContent = zt("加载中…", "Loading…"); }
+  var d = null, err = null;
+  try { d = await _flGet(date); } catch (e) { err = e; }
+  if (ask !== _flAsk) return;
+  if (first) {
+    var n = new Date(), today = (d && d.date) || n.getFullYear() + "-" + String(n.getMonth() + 1).padStart(2, "0") + "-" + String(n.getDate()).padStart(2, "0");
+    _flDays(today);
+    // Before the open, on a holiday or without Benzinga today is empty: open on the last day that has trades
+    for (var i = 1; !_flN(d) && sel && i < sel.options.length; i++) {
+      try { var o = await _flGet(sel.options[i].value); if (_flN(o)) { d = o; err = null; } } catch (e) { break; }
+      if (ask !== _flAsk) return;
+    }
+    if (d && sel) sel.value = d.date;
+  }
+  _flData = d || { error: err }; _flSel = null;
+  flRender();
+}
+function flClear() {
+  document.getElementById("flMin").value = "0"; document.getElementById("flDte").value = ""; document.getElementById("flQ").value = "";
+  flLoad();
+}
+function flRefresh() {
+  _mbBusy("flRefreshBtn", zt("更新中…", "Updating…"));
+  fetch("/api/market-events/option_activity/refresh", { method: "POST" })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (d) {
+      if (!d.fetched) { var m = document.getElementById("flMeta"); if (m) m.textContent = zt("没有新的成交", "No new trades"); return; }
+      var s = document.getElementById("flDate"); if (s) { s.innerHTML = ""; } _flData = null; return flLoad();
+    })
+    .catch(function (e) { var m = document.getElementById("flMeta"); if (m) m.textContent = e.message === "503" ? zt("还没连上 Benzinga Pro", "Benzinga Pro is not connected") : zt("更新失败", "Update failed"); })
+    .finally(function () { _mbBusy("flRefreshBtn", ""); });
+}
+function flRender() {
+  var box = document.getElementById("flBody"), d = _flData || {}, on = 0;
+  if (!box) return;
+  [["flMin", "0"], ["flDte", ""], ["flQ", ""]].forEach(function (x) {       // a filter in use is blue
+    var e = document.getElementById(x[0]), act = e && e.value.trim() !== x[1];
+    if (e) e.classList.toggle("on", !!act); if (act) on++;
+  });
+  document.getElementById("flClear").style.display = on ? "" : "none";
+  var meta = document.getElementById("flMeta");
+  if (meta) meta.textContent = d.last ? zt("最后一笔 " + d.last + "（美东）", "Last trade " + d.last + " ET") : "";
+  if (d.error) {
+    var off = d.error.status === 503;
+    box.innerHTML = _mbEmpty(off ? zt("还没连上 Benzinga Pro", "Benzinga Pro is not connected") : zt("没有读到成交", "Could not load the trades"),
+      off ? zt("期权大单来自 Benzinga Pro。在设置的「新闻源」里连上后，这里每 15 分钟更新一次。", "These trades come from Benzinga Pro. Connect it under News sources in Settings, and this page updates every 15 minutes.") : _mbNetWhy(d.error),
+      off ? '<button class="zb" onclick="zeusOpenSettings(&quot;news&quot;)">' + zt("打开设置", "Open Settings") + '</button>' : '<button class="zb" onclick="flLoad()">' + zt("再试一次", "Try again") + '</button>');
+    return;
+  }
+  var q = _flVal("flQ").trim().toUpperCase(), hit = function (x) { return !q || x.ticker.indexOf(q) === 0; };
+  var bull = (d.bull || []).filter(hit), bear = (d.bear || []).filter(hit);
+  if (!bull.length && !bear.length) {
+    box.innerHTML = _mbEmpty(on ? zt("没有符合条件的成交", "No trade matches the filters") : zt("这一天没有记录", "Nothing recorded on this day"), "",
+      on ? '<button class="zb" onclick="flClear()">' + zt("清除筛选", "Clear the filters") + '</button>' : "");
+    return;
+  }
+  // One scale for both sides, so that equal amounts look equal. Amounts run from thousands to billions,
+  // so length and depth follow the square root, or everything below the largest would vanish.
+  var top = Math.max.apply(null, bull.map(function (x) { return x.bull_prem; }).concat(bear.map(function (x) { return x.bear_prem; })));
+  var sum = function (a, k) { return _flMoney(a.reduce(function (s, x) { return s + x[k]; }, 0)); };
+  var col = function (cls, title, arr, k) {
+    return '<div class="fl-' + cls + '"><h3>' + title + '<span class="n"><span class="c">' + zt(arr.length + " 只，", arr.length + (arr.length === 1 ? " ticker, " : " tickers, ")) + '</span>' + sum(arr, k) + '</span></h3>'
+      + arr.map(function (x) {
+        var f = Math.sqrt(x[k] / top), m = k === "bull_prem" ? x.bull_n : x.bear_n;      // the trades that make up the amount, not every trade of the stock
+        var rest = x.count - x.bull_n - x.bear_n;
+        var tip = zt("看涨 " + x.bull_n + " 笔 " + _flMoney(x.bull_prem) + "，看跌 " + x.bear_n + " 笔 " + _flMoney(x.bear_prem) + (rest ? "，中性 " + rest + " 笔 " + _flMoney(x.premium - x.bull_prem - x.bear_prem) : ""),
+          "Bullish: " + x.bull_n + " for " + _flMoney(x.bull_prem) + ". Bearish: " + x.bear_n + " for " + _flMoney(x.bear_prem) + (rest ? ". Neutral: " + rest + " for " + _flMoney(x.premium - x.bull_prem - x.bear_prem) : "") + ".");
+        return '<button class="bb ' + cls + '" data-fl="' + mbEsc(x.ticker) + '" title="' + mbEsc(tip) + '" style="--w:' + Math.max(4, f * 100).toFixed(1) + '%;--a:' + (0.22 + f * 0.63).toFixed(2) + '"><span class="t">' + mbEsc(x.ticker) + '</span><span class="n">'
+          + zt(m + " 笔", m + (m === 1 ? " trade" : " trades")) + '</span><span class="v">' + _flMoney(x[k]) + '</span></button>';
+      }).join("") + '</div>';
+  };
+  box.innerHTML = '<div class="fl" data-no-i18n><div class="fl-main"><div class="fl-two">' + col("up", zt("看涨", "Bullish"), bull, "bull_prem") + col("dn", zt("看跌", "Bearish"), bear, "bear_prem")
+    + '</div></div><aside id="flSide" data-zside="picker-flow" data-zside-name="成交和盈亏图|Trades and graph" data-zside-w="500" data-zside-min="400" data-zside-max="760"></aside></div>';
+  zeusSide.scan();
+  box.querySelectorAll("[data-fl]").forEach(function (b) { b.onclick = function () { flOpen(b.dataset.fl, true); }; });
+  var all = bull.concat(bear).sort(function (a, b) { return Math.max(b.bull_prem, b.bear_prem) - Math.max(a.bull_prem, a.bear_prem); });
+  var keep = all.some(function (x) { return x.ticker === _flSel; }) ? _flSel : (window.innerWidth >= 760 ? all[0].ticker : null);
+  if (keep) flOpen(keep, false);
+}
+function flOpen(tk, click) {
+  var side = document.getElementById("flSide"); if (!side) return;
+  _flSel = tk;
+  document.querySelectorAll("#flBody [data-fl]").forEach(function (b) { b.classList.toggle("sel", b.dataset.fl === tk); });
+  side.innerHTML = '<h3>' + mbEsc(tk) + '<span class="n">' + zt("加载中…", "Loading…") + '</span></h3>';
+  if (click && (zeusSide.get("picker-flow") || {}).hidden) zeusSide.toggle("picker-flow", true);     // the click asks for what the panel shows
+  if (click && side.getBoundingClientRect().top < 0) side.scrollIntoView({ block: "start" });
+  fetch("/api/market-events/option_activity/ticker?ticker=" + encodeURIComponent(tk) + "&" + _flQuery(_flData.date))
+    .then(_mbJson)
+    .then(function (d) {
+      if (_flSel !== tk) return;
+      _flTrades = (d.events || []).slice().sort(function (a, b) { return (+b.cost_basis || 0) - (+a.cost_basis || 0); });
+      flSide(0);
+    })
+    .catch(function (e) { if (_flSel === tk) side.innerHTML = '<h3>' + mbEsc(tk) + '</h3>' + _mbFail(e, "flOpen(_flSel, false)"); });
+}
+// Benzinga gives call or put and bullish or bearish, not who started the trade. Together they say which side
+// it was: a bullish put was sold, a bearish one bought. A neutral trade is drawn as bought.
+function _flTrade(e) {
+  var call = /^C/i.test(e.put_call || ""), s = String(e.sentiment || "").toUpperCase(), up = s.indexOf("BULL") >= 0, dn = s.indexOf("BEAR") >= 0;
+  return { call: call, side: up ? "up" : dn ? "dn" : "", sold: call ? dn : up, unsure: !up && !dn, k: +e.strike_price, px: +e.price, n: +e.size || 0,
+           exp: String(e.date_expiration || "").slice(0, 10), spot: +e.underlying_price, cost: +e.cost_basis || 0, time: String(e.time || "").slice(0, 5) };
+}
+function _flName(t) {
+  var k = +t.k.toFixed(2);
+  return zt((t.unsure ? "" : t.sold ? "卖 " : "买 ") + k + (t.call ? " 看涨" : " 看跌"), (t.unsure ? "" : t.sold ? "Sold " : "Bought ") + k + (t.call ? " call" : " put"));
+}
+function flSide(i) {
+  var side = document.getElementById("flSide"), list = (_flTrades || []).map(_flTrade);
+  if (!side) return;
+  if (!list.length) { side.innerHTML = '<h3>' + mbEsc(_flSel) + '</h3>' + _mbEmpty("", zt("没有符合条件的成交", "No trade matches the filters")); return; }
+  var t = list[i], pay = { legs: [{ type: t.call ? "C" : "P", strike: t.k, qty: t.sold ? -1 : 1 }], net: (t.sold ? -1 : 1) * t.px * 100, spot: t.spot, h: 190 };
+  var ok = t.k > 0 && t.px > 0, st = ok && zeusPayoff.stats(pay), usd = function (v) { return isFinite(v) ? "$" + Math.round(Math.abs(v)).toLocaleString("en-US") : zt("没有上限", "no limit"); };
+  var max = Math.max.apply(null, list.map(function (x) { return x.cost; })) || 1;
+  side.innerHTML = '<h3>' + mbEsc(_flSel) + '<span class="n">' + _flName(t) + zt("，", ", ") + mbEsc(t.exp) + zt(" 到期，每张合约", ", per contract") + '</span>' + (ok ? '<button class="zb" id="flPaper">' + zt("放进模拟盘", "Paper trade") + '</button>' : '') + '</h3>'
+    + (ok ? '<div id="flPay" style="height:190px"></div><div class="fl-nums"><span>' + zt("最多赚", "Max profit") + '<b class="zpos">' + usd(st.maxProfit) + '</b></span><span>' + zt("最多亏", "Max loss") + '<b class="zneg">' + usd(st.maxLoss) + '</b></span><span>'
+      + zt("盈亏平衡", "Breakeven") + '<b>' + st.breakevens.map(function (b) { return "$" + b.toFixed(2); }).join(" / ") + '</b></span></div>'
+      : '<p class="mb-small">' + zt("这一笔没有成交价，画不出盈亏图。", "This trade has no price, so there is no graph.") + '</p>')
+    + '<div class="fl-list"><table class="fl-t"><tr><th class="k">' + zt("美东时间", "Time, ET") + '</th><th>' + zt("合约", "Contract") + '</th><th>' + zt("到期", "Expires") + '</th><th class="r">' + zt("张数", "Size") + '</th><th class="r">' + zt("价格", "Price") + '</th><th class="r">' + zt("金额", "Amount") + '</th></tr>'
+    + list.map(function (x, j) {
+      var a = (0.12 + Math.sqrt(x.cost / max) * 0.5).toFixed(2);
+      return '<tr data-i="' + j + '"' + (j === i ? ' class="sel"' : '') + '><td class="k">' + mbEsc(x.time) + '</td><td>' + _flName(x) + '</td><td>' + mbEsc(x.exp) + '</td><td class="r">' + x.n.toLocaleString("en-US") + '</td><td class="r">' + (x.px > 0 ? x.px.toFixed(2) : "—")
+        + '</td><td class="r"' + (x.side ? ' style="background:rgba(var(--' + (x.side === "up" ? "gain" : "loss") + '),' + a + ')"' : '') + '>' + _flMoney(x.cost) + '</td></tr>';
+    }).join("") + '</table></div><p class="mb-small">' + zt("买还是卖是按 Benzinga 标的看涨看跌推出来的。", "Bought or sold is worked out from Benzinga's bullish or bearish label.") + '</p>';
+  if (ok) {
+    zeusPayoff(document.getElementById("flPay"), pay);
+    document.getElementById("flPaper").onclick = function () {
+      PT.loadSpec({ ticker: _flSel, expiration: t.exp, legs: [{ type: t.call ? "C" : "P", strike: t.k, qty: t.sold ? -1 : 1 }] });
+    };
+  }
+  side.querySelectorAll("tr[data-i]").forEach(function (r) {
+    r.onclick = function () { var y = side.querySelector(".fl-list").scrollTop; flSide(+r.dataset.i); side.querySelector(".fl-list").scrollTop = y; };
+  });
 }
 
 function mbSub(which) {
   document.querySelectorAll("#mbSubNav button").forEach(function (b) {
-    var on = b.dataset.mb === which;
-    b.style.background = on ? "#1f6feb" : "transparent";
-    b.style.color = on ? "#fff" : "#8b949e";
-    b.style.border = on ? "none" : "1px solid #30363d";
+    b.classList.toggle("active", b.dataset.mb === which);
+    if (b.dataset.mb === which) b.scrollIntoView({ block: "nearest", inline: "nearest" });      // on a phone the four do not fit
   });
-  var isRot = (which === "rot"), isOpt = (which === "opt");
+  var isRot = (which === "rot"), isOpt = (which === "opt"), isFlow = (which === "flow");
   var bd = document.getElementById("mbBody"), rp = document.getElementById("mbRotPane");
   var op = document.getElementById("mbOptPane");
-  if (bd) bd.style.display = (isRot || isOpt) ? "none" : "";
+  var fp = document.getElementById("mbFlowPane");
+  if (bd) bd.style.display = (isRot || isOpt || isFlow) ? "none" : "";
+  if (fp) fp.style.display = isFlow ? "" : "none";
   if (rp) rp.style.display = isRot ? "" : "none";
   if (op) op.style.display = isOpt ? "" : "none";
-  var rb = document.getElementById("mbRunBtn");
-  if (rb) rb.style.display = (isRot || isOpt) ? "none" : "";
+  var hd = document.getElementById("mbHeader");        // the toolbar shows this view's controls
+  if (hd) hd.dataset.mb = isRot ? "rot" : isOpt ? "opt" : isFlow ? "flow" : "brief";
   if (isRot) { igWatchResize(); if (!_igData) igLoad(); else igRender(); }
   if (isOpt) { if (!_opData) opLoad(); else opRender(); }
+  if (isFlow && !_flData) flLoad();
 }
 
 var _mbInited = false;
 function mbInit() {
   if (_mbInited) return;
   _mbInited = true;
-  fetch("/api/market_brief").then(function (r) { return r.json(); }).then(function (d) {
+  fetch("/api/market_brief").then(_mbJson).then(function (d) {
     if (d && d.status === "done") { mbRender(d); return; }
     // 没缓存 → 看看是不是正在跑(别的窗口点过)
     fetch("/api/market_brief/status").then(function (r) { return r.json(); }).then(function (s) {
@@ -5143,7 +6186,8 @@ function mbInit() {
     }).catch(function () { mbRender(d); });
   }).catch(function (e) {
     var body = document.getElementById("mbBody");
-    if (body) body.innerHTML = '<div style="color:#f85149;padding:24px">加载失败: ' + mbEsc("" + e) + '</div>';
+    _mbInited = false;                                   // so that the next visit or the button asks again
+    if (body) body.innerHTML = _mbFail(e, "mbInit()");
   });
 }
 
@@ -5153,103 +6197,179 @@ function mbInit() {
 
 // ══════════════════ Today 实时推送 (SSE) ══════════════════
 let _digestSSE = null;
-function _digestSetLive(state) {
+let _digestBzMissing = false;      // Benzinga 没连上:只有免费源
+let _digestLive = true, _digestLiveTimer = null;
+function _digestSetLive(on) {
   const dot = document.getElementById('digestLiveDot');
   if (!dot) return;
-  // green=实时连通, amber=重连中
-  dot.style.background = state ? '#3fb950' : '#d29922';
-  dot.style.boxShadow = state ? '0 0 6px #3fb950' : 'none';
+  dot.classList.toggle('off', !on);
+  dot.title = on ? ztt('新消息会自动出现', 'New stories appear by themselves') : ztt('和服务器断开了，正在重连', 'Lost the server, reconnecting');
+  clearTimeout(_digestLiveTimer);
+  if (on === _digestLive) return;
+  // 断开几秒自己连回来很常见,不吓人;超过 4 秒才写出来
+  if (on) { _digestLive = true; _digestPaintStatus(); } else _digestLiveTimer = setTimeout(function() { _digestLive = false; _digestPaintStatus(); }, 4000);
 }
 function digestSSEConnect() {
   if (_digestSSE || typeof EventSource === 'undefined') return;
   try {
     _digestSSE = new EventSource('/api/digest/today/stream');
-    _digestSSE.addEventListener('hello', function() { _digestSetLive(true); });
+    _digestSSE.addEventListener('hello', function() {
+      const back = !_digestLive; _digestSetLive(true);
+      if (back) digestTodayLoad(false);      // 断线期间的新闻补上
+    });
     _digestSSE.addEventListener('refresh', function() { _digestSetLive(true); digestTodayLoad(false); });
     _digestSSE.onerror = function() { _digestSetLive(false); };  // EventSource 会自动重连
   } catch (e) { _digestSSE = null; }
 }
 function digestSSEClose() {
+  clearTimeout(_digestLiveTimer);
   if (_digestSSE) { try { _digestSSE.close(); } catch (e) {} _digestSSE = null; }
 }
 function digestInit() {
-  if (_digestLoaded) return;
+  // 离开 Digest 时推送断开了,回来要重新连上,顺便补上这段时间的新闻
+  if (_digestLoaded) {
+    if (_digestMode === 'today') { digestSSEConnect(); digestTodayLoad(false); }
+    if (_digestMode === 'report') digestReportLoad(_dgRep.date === _dgRep.days[0] ? '' : _dgRep.date);
+    return;
+  }
   _digestLoaded = true;
-  _digestSourceFilter = _digestLoadSourceFilter();   // 恢复来源 chip 状态
+  _digestSourceFilter = _digestLoadSourceFilter();   // 恢复来源筛选
   _digestRenderSourceChips();
-  digestLoadWatchlist();   // 载入默认筛选清单
-  _digestUpdateDnBtn();    // ✨ 去噪 chip 初始态 (localStorage 记忆)
+  _digestUpdateWlBtn(); _digestUpdateDnBtn();
   _digestLoadReadCarry();  // 跨天已读 carry (让昨天没看的今天还能看到)
   _digestLoadLiked();      // 拉喜欢 key 集合 → 各列表心形回填
   digestMode('today');  // 默认今天
   // Enter 键在筛选框触发搜索（JS 绑定，避免内联引号转义坑）
-  ['dfStart', 'dfEnd', 'dfTicker', 'dfTitle', 'dfBody', 'dfChannel'].forEach(function(id) {
+  const onEnter = function(id, fn) {
     const el = document.getElementById(id);
-    if (el) el.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') digestSearch(); });
-  });
-  const itk = document.getElementById('digestInTk');
-  if (itk) itk.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') digestInTicker(); });
+    if (el) el.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') fn(el); });
+  };
+  ['dfStart', 'dfEnd', 'dfTicker', 'dfTitle', 'dfBody', 'dfChannel'].forEach(function(id) { onEnter(id, digestSearch); });
+  onEnter('digestInTk', digestInTicker);
+  onEnter('digestTkFind', function(el) { if (el.value.trim()) { digestTkOpen(el.value); el.value = ''; } });
   // 今天自动刷新：每 90s 拉一次本地今天文件(服务器读本地，0 次 429)；条数没变不重渲染
   // tab 未 active 也照拉:三家扩展 push 进来 90s 内自动可见,切回 digest 就是最新
   setInterval(function() {
     if (_digestMode === 'today') digestTodayLoad(false);
   }, 90000);
+  // 股票表里的价格跟着热力图走,页面看得见时才取
+  setInterval(function() { if (currentTopTab === 'digest' && !document.hidden && document.querySelector('#tab-digest .dg-tkrow[data-tk]')) _digestLoadPx(); }, 60000);
 }
+let _digestSrvToday = '';            // 服务器的「今天」。手机在别的时区时和浏览器的不一样,文件按服务器的日期分
+function _digestToday() { return _digestSrvToday || _digestLocalToday(); }
+let _digestTodayActive = null, _digestTodayBusy = false, _digestTodayAgain = null;
+let _digestTodayGot = {};            // 三样东西各自最近一次取到的:Benzinga 最新一天、前一天、免费源
+let _digestTodayAt = 0;              // 最近一次全部取到时,数据是几点的
+// 今天 = Benzinga 今天的 + 前一天没看的 + 免费源近三天的。
+// 一次只跑一趟:推送来得比回答快时记下「还要再来一趟」,不叠着发
 function digestTodayLoad(force) {
   const host = document.getElementById('digestTodayList'); if (!host) return;
-  if (force) { host.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">加载中…</div>'; _digestTodayCount = -1; }
-  const yStr = _digestYesterdayStr();
-  const ts = Date.now();
-  // 并发拉今天 + 昨天(作者: "昨天没看的第二天还需要看"): 昨天条目
-  // 过滤掉跨天 carry 里已 mark 已读的, 剩下的合并进"今天"列表。
+  if (!host.firstChild || (force && !host.querySelector('.dg-row'))) host.replaceChildren(_dgLoading());
+  if (force) _digestTodaySig = '';
+  if (_digestTodayBusy) { _digestTodayAgain = { force: !!force }; return; }
+  _digestTodayBusy = true;
+  if (force || !_digestWlLoaded) digestLoadWatchlist();
+  const got = _digestTodayGot, bad = [];
+  const part = function(name, p) { return p.catch(function(e) { bad.push(name + zt('：', ': ') + e.message); }); };
   Promise.all([
-    fetch('/api/digest/day?_t=' + ts).then(function(r) { return r.json(); }),
-    fetch('/api/digest/day?date=' + yStr + '&_t=' + ts)
-      .then(function(r) { return r.json(); })
-      .catch(function() { return { items: [] }; })
-  ]).then(function(pair) {
-    const d = pair[0], yd = pair[1] || { items: [] };
-    const st = document.getElementById('digestTodayStatus');
-    const bzMissing = !!d.error;            // Benzinga 未连接 → 只显示免费源(Finviz / WSJ / MarketWatch)
-    if (bzMissing) { d.items = []; yd.items = []; }
-    const todayDate = d.date || new Date().toISOString().slice(0, 10);
-    const todayItems = (d.items || []).map(function(it) { it._date = todayDate; return it; });
-    // 昨天: 过滤掉 read carry 里已标已读的, 剩下的都是"你没看到的重要新闻"
-    const yestItems = (yd.items || [])
-      .filter(function(it) { return it && it.id != null && !_digestReadCarry.has(String(it.id)); })
-      .map(function(it) { it._date = yStr; return it; });
-    const bnzItems = todayItems.concat(yestItems);
-    _digestBlAllUndeleted(!!force).then(function(blItems) {
-      const merged = bnzItems.concat(blItems).sort(function(a, b) { return _digestTsMs(b.ts) - _digestTsMs(a.ts); });
-      const total = merged.length;
-      const changed = (total !== _digestTodayCount);
-      if (changed) { _digestTodayCount = total; _digestTodayItems = merged; }
-      // showDate=true: 昨日条目会带日期前缀; 今天条目 _date 存在但视觉一致
-      // 有跨天条目才 showDate, 否则和原来一样只显 HH:MM
-      _digestActive = { items: _digestTodayItems, host: 'digestTodayList',
-                        date: todayDate, showDate: yestItems.length > 0 };
-      digestRenderActive();
-      if (changed) {
-        digestTranslateTitles(todayDate, 'digestTodayList');
-        if (yestItems.length) digestTranslateTitles(yStr, 'digestTodayList');
-      }
-      // 存原始"总数"+ 更新时间, 供 digestRenderActive 每次筛选后重算 status 用
-      _digestActive.totalToday = todayItems.length;
-      _digestActive.totalYest = yestItems.length;
-      _digestActive.yestDate = yStr;
-      _digestActive.generatedAt = d.generated_at || '';
-      if (st) st.textContent = todayDate + ' · ' + zt(
-          todayItems.length + ' 今' + (yestItems.length ? (' + ' + yestItems.length + ' 昨未读') : '')
-          + (blItems.length ? (' + ' + blItems.length + ' 免费源双语') : '')
-          + (bzMissing ? ' · Benzinga 未连接(设置 ⚙ 里粘贴 cookie)' : (' · 更新于 ' + (d.generated_at || '?'))),
-          todayItems.length + ' today' + (yestItems.length ? (' + ' + yestItems.length + ' unread from yesterday') : '')
-          + (blItems.length ? (' + ' + blItems.length + ' bilingual from free sources') : '')
-          + (bzMissing ? ' · Benzinga not connected (paste a cookie in Settings ⚙)' : (' · updated ' + (d.generated_at || '?'))));
-      if (!merged.length && host) host.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">📭 暂无新闻 · 免费源每 5 分钟更新一次</div>';
-    });
-  }).catch(function(e) { host.innerHTML = '<div style="color:#f85149;padding:40px">加载失败：' + e + '</div>'; });
+    part('Benzinga', _dgGet('/api/digest/day?_t=' + Date.now()).then(function(d) {
+      const today = d.today || _digestLocalToday(), y = _dgDayShift(today, -1);
+      const put = function(old) { got.day = d; got.old = old; _digestSrvToday = today; };
+      // 前一天有文件才去取(昨天没看的,今天还要看到)
+      if (d.date !== today || (d.dates || []).indexOf(y) < 0) { put(null); return; }
+      return _dgGet('/api/digest/day?date=' + y + '&_t=' + Date.now()).then(put);
+    })),
+    part(zt('免费来源', 'Free sources'), _digestBlAllUndeleted(true).then(function(items) { got.bl = items; })),
+    _dgGet('/api/freenews/status').then(function(d) { _digestFeeds = d; }).catch(function() {})
+  ]).then(function() {
+    _digestTodayBusy = false;
+    if (got.day || got.bl) _digestTodayPut(bad);
+    else if (_digestMode === 'today') { _digestActive = { items: [], host: 'digestTodayList', date: '', showDate: true, err: bad.join(' ') }; digestRenderActive(); _digestPaintStatus(); }
+    const again = _digestTodayAgain; _digestTodayAgain = null;
+    if (again && _digestMode === 'today') digestTodayLoad(again.force);
+  });
 }
-// ── 🤖 AI 新闻总结: 后台生成(关窗口/断连都继续)+进度条轮询; 按 date+筛选scope 缓存; 主摘要可增量 ──
+function _digestTodayPut(bad) {
+  const d = _digestTodayGot.day || { items: [] }, today = _digestToday(), blItems = _digestTodayGot.bl || [];
+  if (_digestSrvToday) _digestRollReadDay(today);      // 先换天再挑:昨天标过已读的要按「昨天的」去掉
+  _digestBzMissing = !!d.error;            // Benzinga 未连接 → 只显示免费源(Finviz / WSJ / MarketWatch)
+  const date1 = function(day) { return function(it) { it._date = day; return it; }; };
+  const todayItems = d.date === today ? (d.items || []).map(date1(today)) : [];
+  // 前一天没看的。今天还没有文件(刚过零点、周末)时,最近那份在三天以内就当成前一天
+  const old = d.date === today ? _digestTodayGot.old : (d.date >= _dgDayShift(today, -3) ? d : null);
+  // 过滤掉 read carry 里已标已读的;今天才标的留着(由「标为已读」隐藏),不然刷新以后「显示已读」找不回来
+  const oldItems = (old && old.items || []).filter(function(it) { const k = it && it.id != null ? String(it.id) : ''; return k && (!_digestReadCarry.has(k) || _digestReadIds.has(k)); })
+    .map(date1(old && old.date));
+  const merged = _digestGroup(todayItems.concat(oldItems, blItems).sort(function(a, b) { return _digestTsMs(b.ts) - _digestTsMs(a.ts); }));
+  // 按内容比,不按条数比:来一条走一条时条数不变,Benzinga 改稿时 id 也不变
+  const sig = merged.map(function(it) { return it.id + ':' + _digestRowSig(it) + (it._seen ? '1' : ''); }).join();
+  const changed = sig !== _digestTodaySig;
+  if (changed) { _digestTodaySig = sig; _digestTodayItems = merged; }
+  const health = (_digestFeeds && _digestFeeds.health) || {};
+  const at = Math.max.apply(null, Object.keys(health).map(function(k) { return health[k].ok || 0; }).concat(d.date === today ? d.generated_ts || 0 : 0));
+  if (!bad.length) _digestTodayAt = at;      // 0 = 服务器刚开,还没取完第一遍,列的是上次存下的
+  const bzDates = [todayItems.length && today, oldItems.length && old.date].filter(Boolean);
+  _digestTodayActive = { items: _digestTodayItems, host: 'digestTodayList', date: today, showDate: true, bad: bad, bzDates: bzDates,
+                         totalToday: todayItems.length, totalYest: oldItems.length, totalFree: blItems.length, lastFile: d.date || '', bzAt: d.generated_ts || 0 };
+  if (_digestMode !== 'today') { _digestPaintStatus(); return; }     // 取的时候切走了
+  _digestActive = _digestTodayActive;
+  digestRenderActive();
+  if (changed) bzDates.forEach(digestTranslateTitles);
+}
+// Benzinga 平时天天有新闻。上一个工作日的文件都没有 = 抓取停了,多半是 cookie 过期
+function _digestBzStopped(last, today) {
+  if (!last || last >= today) return false;
+  let d = _dgDayShift(today, -1);
+  while ([0, 6].indexOf(new Date(d + 'T12:00:00').getDay()) >= 0) d = _dgDayShift(d, -1);
+  return last < d;
+}
+// 免费源的抓取情况:上一次没取到的几家
+let _digestFeeds = null;
+function _digestFeedsDown() {
+  const h = (_digestFeeds && _digestFeeds.health) || {};
+  return ((_digestFeeds && _digestFeeds.sources) || []).map(function(s) { return { name: _digestSourceCanon(s), ok: (h[s] || {}).ok || 0, error: (h[s] || {}).error || '' }; })
+    .filter(function(s) { return s.error; });
+}
+function _digestFeedsRetry(b) {
+  b.disabled = true; b.textContent = zt('正在重试', 'Trying again');
+  _dgGet('/api/freenews/refresh', { method: 'POST', headers: { 'X-Zeus-Client': '1' }, signal: AbortSignal.timeout(120000) })
+    .catch(function(e) { _dgSay(e.message); }).then(function() { b.disabled = false; digestTodayLoad(false); });
+}
+// 今天这一行状态:几点更新的;各来源多少条放在提示里。有一家连不上就单独写出来
+function _digestPaintStatus() {
+  const a = _digestActive, st = document.getElementById('digestTodayStatus'), bz = document.getElementById('dgBzNote'), fd = document.getElementById('dgFeedNote');
+  const T = _digestTodayActive, stopped = !_digestBzMissing && T && _digestBzStopped(T.lastFile, T.date);
+  if (bz) {
+    bz.style.display = _digestBzMissing || stopped ? '' : 'none';
+    bz.classList.toggle('warn', !!stopped);
+    if (stopped) {
+      bz.textContent = zt('Benzinga 停在 ' + T.lastFile.slice(5), 'Benzinga stopped on ' + T.lastFile.slice(5));
+      bz.title = ztt('之后没有抓到新的，多半是登录过期了。在设置里重新粘贴 Benzinga Pro 的 cookie', 'Nothing has arrived since; the login has probably expired. Paste a new Benzinga Pro cookie in Settings');
+    } else {
+      bz.textContent = zt('未连接 Benzinga', 'Benzinga not connected');
+      bz.title = ztt('现在只有免费来源。在设置里粘贴 Benzinga Pro 的 cookie，就有实时新闻、分类、情绪和股票代码', 'Only the free sources for now. Paste a Benzinga Pro cookie in Settings to add live news, categories, sentiment and tickers');
+    }
+  }
+  if (fd && !fd.disabled) {
+    const down = _digestFeedsDown(), names = down.map(function(s) { return s.name; });
+    fd.style.display = names.length ? '' : 'none';
+    fd.textContent = zt(names.join('、') + ' 连不上', names.join(', ') + ' not answering');
+    fd.title = down.map(function(s) { return s.name + zt('：', ': ') + s.error + (s.ok ? ztt('。上次取到是 ' + _dgStamp(s.ok), '. Last good fetch ' + _dgStamp(s.ok)) : ''); }).join(String.fromCharCode(10)) + String.fromCharCode(10) + ztt('点一下马上重试', 'Click to try again now');
+  }
+  if (!st || _digestMode !== 'today') return;
+  const warn = !!a.err || !!(a.bad && a.bad.length) || !_digestLive;
+  st.classList.toggle('warn', warn);
+  if (a.err) { st.textContent = ''; return; }
+  if (!T) return;
+  const at = _digestTodayAt ? _dgStamp(_digestTodayAt) : '', br = String.fromCharCode(10);
+  st.textContent = !_digestLive ? zt('和服务器断开了，正在重连', 'Lost the server, reconnecting')
+    : !T.bad.length ? (at ? zt(at + ' 更新', 'Updated ' + at) : ((_digestFeeds && _digestFeeds.sources) || []).length ? zt('正在更新', 'Updating') : '')
+    : at ? zt(at + ' 之后没有更新', 'Not updated since ' + at) : zt('没有加载全', 'Partly loaded');
+  st.title = (T.bad.length ? T.bad.join(br) + br : '')
+    + ztt(T.date + '：Benzinga ' + T.totalToday + ' 条' + (T.bzAt && T.totalToday ? '（' + _dgStamp(T.bzAt) + '）' : '') + '，之前没看的 ' + T.totalYest + ' 条，免费来源近三天 ' + T.totalFree + ' 条',
+          T.date + ': ' + T.totalToday + ' from Benzinga' + (T.bzAt && T.totalToday ? ' (' + _dgStamp(T.bzAt) + ')' : '') + ', ' + T.totalYest + ' unread from before, ' + T.totalFree + ' from the free sources over three days');
+}
+// ── AI 新闻总结: 后台生成(关窗口/断连都继续)+进度条轮询; 按 date+筛选scope 缓存; 主摘要可增量 ──
 var _dgAiPollTimer = null;
 var _dgAiCtx = { date: '', scope: '' };
 // Cheap ticker price lookup: 优先 heatmap scrData.signals(160 tickers 都有),
@@ -5303,15 +6423,18 @@ function _dgHash(s) { var h = 0; for (var i = 0; i < s.length; i++) { h = ((h <<
 function _dgAiScope() {
   var f = {}; try { f = _digestInFilter || {}; } catch (e) {}
   var parts = [];
-  if (f.ticker) parts.push('tk=' + String(f.ticker).toUpperCase());
+  if (f.ticker) parts.push('tk=' + String(f.ticker));      // 大小写不能抹平:ALL 是股票,all 是词
   if (f.channel) parts.push('ch=' + f.channel);
   if (f.sentiment) parts.push('sv=' + f.sentiment);
   if (f.mustread) parts.push('mr');
   if (f.fvai) parts.push('ai');
+  // 只看某几家来源时也不是那天的全部,不能存成整天的总结
+  try { if (_digestSourceFilter && !f.fvai) parts.push('src=' + Array.from(_digestSourceFilter).sort().join(',')); } catch (e) {}
   // 「只看清单」关掉时条目数天差地别(241 → 918), 必须进 key,
   // 否则两个视图共用一份缓存 → 看全量时拿到清单版的旧总结。
   // 只在「关」时加标记:默认(开)保持 scope='',与后台每日生成的口径一致、旧缓存不失效。
   try { if (!_digestWatchlistOn) parts.push('all'); } catch (e) {}
+  try { if (!_digestDenoiseOn) parts.push('noise'); } catch (e) {}
   return parts.length ? _dgHash(parts.join(';')) : '';
 }
 function _dgAiCtxNow() {
@@ -5333,81 +6456,81 @@ function digestAiSummary() {
     _dgAiKick('auto');
   }
 }
+function _dgAiNote(text, sub) {
+  return '<div class="zempty" style="min-height:140px"><b>' + _dgAiEsc(text) + '</b>' + (sub ? '<span>' + _dgAiEsc(sub) + '</span>' : '') + '</div>';
+}
+function _dgAiN(n) { return zt(n + ' 条', n + (n === 1 ? ' story' : ' stories')); }
 function _dgAiKick(mode) {
   var ctx = _dgAiCtxNow();
   _dgAiCtx = { date: ctx.date, scope: ctx.scope };
   var sub = document.getElementById('dgAiSub');
   var bd = document.getElementById('dgAiBody');
-  if (sub) sub.textContent = (ctx.scope ? '筛选子集 · ' : '') + (ctx.date === 'adhoc' ? '搜索结果' : ctx.date) + ' · ' + ctx.items.length + ' 条';
-  // auto 模式打开 modal 瞬间的占位: 别空白让作者以为在重跑, 明说"从缓存加载"
-  if (mode === 'auto' && bd) {
-    bd.innerHTML = '<div style="color:#8b949e;padding:30px;text-align:center;font-size:12px">📦 检查今日缓存中… <br><span style="font-size:10px;color:#6e7681">(当天已总结过则秒开; 若无缓存才后台生成)</span></div>';
-  } else if (mode !== 'auto') {
-    _dgAiRenderRunning(0, mode, ctx.items.length);
-  }
-  fetch('/api/digest/ai_summary', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: ctx.items, date: ctx.date, scope: ctx.scope, mode: mode }) })
-    .then(function (r) { return r.json(); })
+  if (sub) sub.textContent = (ctx.date === 'adhoc' ? zt('搜索结果', 'Search results') : ctx.date) + (ctx.scope ? zt('，筛选后', ', filtered') : '') + zt('，', ', ') + _dgAiN(ctx.items.length);
+  // 总结过的当天秒开,没有才在后台生成
+  if (mode === 'auto' && bd) bd.innerHTML = _dgAiNote(zt('正在找这一天的总结', 'Looking for this day’s summary'));
+  else if (mode !== 'auto') _dgAiRenderRunning(0, mode, ctx.items.length);
+  var mine = _dgAiCtx;
+  _dgGet('/api/digest/ai_summary', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: ctx.items, date: ctx.date, scope: ctx.scope, mode: mode }) })
     .then(function (d) {
-      if (d.status === 'empty') { if (sub) sub.textContent = ''; bd.innerHTML = '<div style="color:#8b949e;padding:24px;text-align:center">当前列表没有可总结的新闻<br><span style="font-size:11px">(试试关掉「只看清单」，或换个日期/筛选)</span></div>'; return; }
+      if (mine !== _dgAiCtx) return;      // 关掉又换了一份列表打开
+      if (d.status === 'empty') {
+        if (sub) sub.textContent = '';
+        bd.innerHTML = _dgAiNote(zt('列表里没有能总结的新闻', 'There is nothing in the list to summarize'), zt('关掉「只看清单」，或者换一天再试。', 'Turn off “Watchlist only” or pick another day.'));
+        return;
+      }
       _dgAiPoll();
     })
-    .catch(function (e) { bd.innerHTML = '<div style="color:#f85149;padding:20px">请求失败：' + _dgAiEsc('' + e) + '</div>'; });
+    .catch(function (e) { if (mine !== _dgAiCtx) return; bd.innerHTML = _dgAiNote(zt('没有总结成功', 'The summary did not work'), e.message) + _dgAiFoot(0); _dgAiWireFoot(); });
 }
 function _dgAiRun(mode) { _dgAiKick(mode); }
-function _dgAiPoll() {
-  var ov = document.getElementById('dgAiOverlay');
+function _dgAiPoll(misses) {
+  var mine = _dgAiCtx, ov = document.getElementById('dgAiOverlay');
   if (!ov || ov.style.display === 'none') return;   // 窗口关了就停轮询(后台任务照跑)
   var q = '?date=' + encodeURIComponent(_dgAiCtx.date) + '&scope=' + encodeURIComponent(_dgAiCtx.scope);
-  fetch('/api/digest/ai_summary/status' + q)
-    .then(function (r) { return r.json(); })
+  _dgGet('/api/digest/ai_summary/status' + q)
     .then(function (d) {
+      if (mine !== _dgAiCtx) return;
+      var bd = document.getElementById('dgAiBody');
       if (d.status === 'running') {
         _dgAiRenderRunning(d.elapsed || 0, d.mode, d.n_items || 0);
         if (_dgAiPollTimer) clearTimeout(_dgAiPollTimer);
         _dgAiPollTimer = setTimeout(_dgAiPoll, 1500);
       } else if (d.status === 'done') {
         _dgAiRenderDone(d);
+        _digestHomeSig = ''; _digestPaintHome();      // 阅读区的概览也放着这份总结
       } else if (d.status === 'error') {
-        var bd = document.getElementById('dgAiBody');
         var em = String(d.error || '');
-        // Claude 订阅登录失效 → 显眼提示 + 教怎么修(narratives/claude_login.py 也弹 macOS 通知)
+        // Claude 订阅登录失效 → 教怎么修(narratives/claude_login.py 也弹 macOS 通知)
         var isLogin = /订阅登录|not logged in|please run \\/login|failed to authenticate|could not be refreshed|invalid_grant|not authenticated|oauth/i.test(em);
-        var extra = isLogin
-          ? '<div style="margin-top:10px;padding:10px;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;font-size:12px;line-height:1.6">🔑 修法: 打开 Terminal 敲 <code style="background:#161b22;padding:2px 6px;border-radius:4px;color:#a5d6ff">claude</code>, 里面再敲 <code style="background:#161b22;padding:2px 6px;border-radius:4px;color:#a5d6ff">/login</code> 走一遍订阅登录。<br><span style="color:#8b949e;font-size:11px">重登后, 这里点「♻️ 重新总结」就能跑。</span></div>'
-          : '';
-        bd.innerHTML = '<div style="color:#f85149;padding:20px">总结失败：' + _dgAiEsc(em) + extra + '</div>' + _dgAiFoot(0);
+        bd.innerHTML = _dgAiNote(zt('没有总结成功', 'The summary did not work'), _dgReason(em))
+          + (isLogin ? '<p>' + zt('打开终端运行 <code>claude</code>，在里面输入 <code>/login</code> 重新登录，再回来点「重新总结」。', 'Open a terminal, run <code>claude</code>, type <code>/login</code> to sign in again, then come back and press “Summarize again”.') + '</p>' : '')
+          + _dgAiFoot(0);
         _dgAiWireFoot();
       } else {
-        var bd2 = document.getElementById('dgAiBody');
-        bd2.innerHTML = '<div style="color:#8b949e;padding:24px;text-align:center">还没有总结</div>' + _dgAiFoot(0);
+        bd.innerHTML = _dgAiNote(zt('还没有总结', 'No summary yet')) + _dgAiFoot(0);
         _dgAiWireFoot();
       }
     })
-    .catch(function () { if (_dgAiPollTimer) clearTimeout(_dgAiPollTimer); _dgAiPollTimer = setTimeout(_dgAiPoll, 2500); });
+    .catch(function (e) {
+      if (mine !== _dgAiCtx) return;
+      var n = (misses > 0 ? misses : 0) + 1;            // 连着几次问不到就说出来,不让进度条一直转
+      if (n >= 4) { document.getElementById('dgAiBody').innerHTML = _dgAiNote(zt('问不到进度', 'Lost track of the summary'), e.message) + _dgAiFoot(0); _dgAiWireFoot(); return; }
+      if (_dgAiPollTimer) clearTimeout(_dgAiPollTimer); _dgAiPollTimer = setTimeout(function () { _dgAiPoll(n); }, 2500);
+    });
 }
 function _dgAiRenderRunning(elapsed, mode, nItems) {
   var sub = document.getElementById('dgAiSub');
   var bd = document.getElementById('dgAiBody');
-  var pct = Math.min(96, Math.round(100 * (1 - Math.exp(-(elapsed || 0) / 20))));
-  if (pct < 6) pct = 6;
-  var label = (mode === 'incremental') ? '增量并入新新闻' : '正在用 Haiku 总结';
-  var detail = nItems ? (' ' + nItems + ' 条') : '';
-  if (sub) sub.textContent = label + detail + ' · ' + Math.round(elapsed || 0) + 's';
-  bd.innerHTML =
-    '<div style="padding:26px 8px;text-align:center">'
-    + '<div style="color:#8b949e;font-size:13px;margin-bottom:12px">⏳ ' + label + detail + '…</div>'
-    + '<div style="height:8px;border-radius:5px;background:#21262d;overflow:hidden">'
-    + '<div style="height:100%;width:' + pct + '%;background:linear-gradient(90deg,#6e40c9,#a371f7);border-radius:5px;transition:width .6s ease"></div>'
-    + '</div>'
-    + '<div style="color:#6e7681;font-size:11px;margin-top:10px">一次性 API 调用(非逐票)，通常 30-60s · 可关窗口，后台继续</div>'
-    + '</div>';
+  var pct = Math.max(6, Math.min(96, Math.round(100 * (1 - Math.exp(-(elapsed || 0) / 20)))));
+  var label = (mode === 'incremental') ? zt('正在并入新来的新闻', 'Adding the new stories') : zt('正在总结', 'Summarizing');
+  if (sub) sub.textContent = (nItems ? _dgAiN(nItems) + zt('，', ', ') : '') + Math.round(elapsed || 0) + 's';
+  bd.innerHTML = '<div class="zempty" style="min-height:140px"><b>' + label + '</b><div class="dg-bar" style="width:min(320px,80%)"><i style="width:' + pct + '%"></i></div>'
+    + '<span>' + zt('一般要 30 到 60 秒。关掉这个窗口也会继续。', 'Usually 30 to 60 seconds. It keeps going if you close this window.') + '</span></div>';
 }
 function _dgAiFoot(newN) {
-  var foot = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px;padding-top:10px;border-top:1px solid #21262d">';
-  if (newN > 0 && !_dgAiCtx.scope) foot += '<button id="dgAiIncr" style="background:#238636;color:#fff;border:none;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600">🔄 更新 (+' + newN + ' 条新)</button>';
-  foot += '<button id="dgAiFull" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px">♻️ 重新总结</button>';
-  foot += '<span style="color:#6e7681;font-size:11px">' + (newN > 0 ? ('有 ' + newN + ' 条新新闻未并入') : '') + '</span></div>';
-  return foot;
+  return '<div class="dg-card-f">'
+    + (newN > 0 && !_dgAiCtx.scope ? '<button id="dgAiIncr" class="zb">' + zt('并入 ' + newN + ' 条新的', 'Add ' + newN + ' new') + '</button>' : '')
+    + '<button id="dgAiFull" class="zb">' + zt('重新总结', 'Summarize again') + '</button></div>';
 }
 function _dgAiWireFoot() {
   var bi = document.getElementById('dgAiIncr'); if (bi) bi.onclick = function () { _dgAiRun('incremental'); };
@@ -5420,25 +6543,21 @@ function _dgAiRenderDone(d) {
   var cachedIds = {}; (d.ids || []).forEach(function (x) { cachedIds[x] = 1; });
   var cur = _dgAiCollect();
   var newN = 0; for (var i = 0; i < cur.length; i++) { if (cur[i].id && !cachedIds[cur[i].id]) newN++; }
-  var when = (d.ts || '').replace('T', ' ').slice(5, 16);
-  if (sub) sub.textContent = (d.n || 0) + ' 条 · ' + _dgAiEsc(d.model || '') + (when ? (' · ' + when) : '');
-  bd.innerHTML = _dgAiMd(d.summary || '(空)') + _dgAiFoot(newN);
+  var when = d.at ? _dgStamp(d.at) : '';
+  if (sub) sub.textContent = [_dgAiN(d.n || 0), when, d.model || ''].filter(Boolean).join('  ');
+  bd.innerHTML = '<div class="dg-ai" data-no-i18n>' + _dgAiMd(d.summary || '') + '</div>' + _dgAiFoot(newN);
   _dgAiWireFoot();
 }
+// 热力图的异动总结也用这个窗口(heatmap.py),id 和这几个函数名别改
 function _dgAiModal() {
   var ov = document.getElementById('dgAiOverlay');
   if (ov) return ov;
   ov = document.createElement('div');
-  ov.id = 'dgAiOverlay';
-  ov.style.cssText = 'display:none;position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,0.75);align-items:flex-start;justify-content:center';
+  ov.id = 'dgAiOverlay'; ov.className = 'dg-win';
   ov.onclick = function (e) { if (e.target === ov) _dgAiClose(); };
-  ov.innerHTML = '<div style="background:#161b22;border:1px solid #30363d;border-radius:12px;max-width:760px;width:92%;max-height:84vh;margin-top:6vh;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(0,0,0,.6)">'
-    + '<div style="display:flex;align-items:center;gap:10px;padding:13px 18px;border-bottom:1px solid #21262d">'
-    + '<span style="font-size:16px;font-weight:700;color:#e6edf3">🤖 AI 新闻总结</span>'
-    + '<span id="dgAiSub" style="font-size:11px;color:#8b949e"></span>'
-    + '<button onclick="_dgAiClose()" style="margin-left:auto;background:none;border:none;color:#8b949e;font-size:24px;cursor:pointer;line-height:1;padding:0 4px">&times;</button>'
-    + '</div>'
-    + '<div id="dgAiBody" style="padding:16px 20px;overflow-y:auto;font-size:13px"></div>';
+  ov.innerHTML = '<div class="dg-card" role="dialog" aria-modal="true"><div class="dg-card-h"><span>' + zt('AI 总结', 'AI summary') + '</span><span id="dgAiSub" class="note"></span>'
+    + '<button class="zb icon quiet" onclick="_dgAiClose()" title="' + ztt('关闭（Esc）', 'Close (Esc)') + '"><i class="zi zi-close"></i></button></div>'
+    + '<div id="dgAiBody" class="dg-card-b"></div></div>';
   document.body.appendChild(ov);
   return ov;
 }
@@ -5449,175 +6568,229 @@ function _dgAiMd(md) {
   var html = '', inList = false;
   function closeList() { if (inList) { html += '</ul>'; inList = false; } }
   function inline(t) {
-    t = _dgAiEsc(t);
-    t = t.replace(/\\*\\*(.+?)\\*\\*/g, '<b style="color:#e6edf3">$1</b>');
-    t = t.replace(/(\\$[A-Za-z]{1,6})\\b/g, '<span style="color:#58a6ff;font-weight:600">$1</span>');
-    t = t.replace(/利好/g, '<span style="color:#3fb950">利好</span>');
-    t = t.replace(/利空/g, '<span style="color:#f85149">利空</span>');
+    t = _dgAiEsc(t).replace(/[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF\\uFE0F]/gu, '').trim();   // 模型爱加 emoji
+    t = t.replace(/\\*\\*(.+?)\\*\\*/g, '<b>$1</b>');
+    t = t.replace(/(\\$[A-Za-z]{1,6})\\b/g, '<span class="tk">$1</span>');
+    t = t.replace(/利好/g, '<span class="zpos">利好</span>');
+    t = t.replace(/利空/g, '<span class="zneg">利空</span>');
     return t;
   }
   for (var i = 0; i < lines.length; i++) {
     var raw = lines[i].trim();
     if (!raw) { closeList(); continue; }
     var m;
-    if (m = raw.match(/^>\\s?(.*)$/)) { closeList(); html += '<div style="border-left:3px solid #58a6ff;padding:7px 11px;margin:0 0 12px;background:#0d1117;border-radius:5px;color:#9cc3ff;font-size:13px;line-height:1.5">' + inline(m[1]) + '</div>'; continue; }
-    if (m = raw.match(/^#{1,6}\\s+(.*)$/)) { closeList(); html += '<div style="font-weight:700;color:#e6edf3;margin:14px 0 5px;font-size:14px">' + inline(m[1]) + '</div>'; continue; }
-    if (m = raw.match(/^[-*]\\s+(.*)$/)) { if (!inList) { html += '<ul style="margin:2px 0 9px;padding-left:18px">'; inList = true; } html += '<li style="margin:3px 0;color:#c9d1d9;line-height:1.55">' + inline(m[1]) + '</li>'; continue; }
-    if (/^\\*\\*.+\\*\\*$/.test(raw)) { closeList(); html += '<div style="font-weight:700;color:#e6edf3;margin:14px 0 5px;font-size:14px">' + inline(raw.replace(/^\\*\\*|\\*\\*$/g, '')) + '</div>'; continue; }
-    closeList(); html += '<div style="margin:4px 0;color:#c9d1d9;line-height:1.6">' + inline(raw) + '</div>';
+    if (m = raw.match(/^>\\s?(.*)$/)) { closeList(); html += '<p class="q">' + inline(m[1]) + '</p>'; continue; }
+    if (m = raw.match(/^#{1,6}\\s+(.*)$/)) { closeList(); html += '<div class="h">' + inline(m[1]) + '</div>'; continue; }
+    if (m = raw.match(/^[-*]\\s+(.*)$/)) { if (!inList) { html += '<ul>'; inList = true; } html += '<li>' + inline(m[1]) + '</li>'; continue; }
+    if (/^\\*\\*.+\\*\\*$/.test(raw)) { closeList(); html += '<div class="h">' + inline(raw.replace(/^\\*\\*|\\*\\*$/g, '')) + '</div>'; continue; }
+    closeList(); html += '<p>' + inline(raw) + '</p>';
   }
   closeList();
   return html;
 }
 
-// 本日筛选：对当前显示的列表(今天/某天/搜索结果)客户端过滤，可清除
+// ── 筛选:对当前列表(今天 / 某天 / 搜索结果)在页面里过滤 ──
+function _digestHasTk(it, tk) { return (it.tickers || []).some(function(t) { return _dgSym(t) === tk; }); }
+// 输入框里的字 → 一个判断函数。列表里有这只股票就按股票筛(大写写在标题里的也算,免费源没有代码字段);
+// 不是股票就当词,在标题里从词头开始找。
+function _digestQuery(q, pool) {
+  q = String(q || '').trim();
+  if (!q) return null;
+  if (/[^\\x00-\\x7f]/.test(q)) return function(it) { return String(it.title_cn || '').indexOf(q) >= 0 || String(it.title || '').indexOf(q) >= 0; };
+  const esc = function(s) { return s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'); };
+  const tk = _dgSym(q);
+  if (/^[A-Z][A-Z.-]{0,5}$/.test(tk) && (q.charAt(0) === '$' || pool.some(function(it) { return _digestHasTk(it, tk); }))) {
+    const up = new RegExp('(^|[^A-Za-z])' + esc(tk) + '($|[^A-Za-z])');
+    return function(it) { return _digestHasTk(it, tk) || up.test(it.title || ''); };
+  }
+  const re = new RegExp('(^|[^a-z0-9])' + esc(q), 'i');
+  return function(it) { return re.test(it.title || ''); };
+}
+function _digestFilterCount() {
+  const f = _digestInFilter;
+  return [_digestSourceFilter && !f.fvai, f.mustread, f.fvai, f.channel, f.sentiment, f.ticker].filter(Boolean).length;
+}
+function _digestPaintCount() {
+  const el = document.getElementById('digestInDayInfo'), A = _digestActive; if (!el) return;
+  if (A.wait || A.err || (_digestInFilter.fvai && (!_digestFvaiItems || _digestFvaiErr))) { el.textContent = ''; return; }
+  const shown = (window._digestLastRendered || []).length, all = _digestDedup(_digestInFilter.fvai ? (_digestFvaiItems || []) : (_digestActive.items || [])).length;
+  const n = shown === all ? zt(all + ' 条', all + (all === 1 ? ' story' : ' stories')) : zt(shown + ' / ' + all + ' 条', shown + ' of ' + all);
+  el.textContent = (_digestTitlesPending.size ? zt('正在翻译标题  ', 'Translating headlines  ') : '') + n;
+  el.title = shown === all ? '' : ztt('筛选后 ' + shown + ' 条，一共 ' + all + ' 条', shown + ' of ' + all + ' stories pass the filters');
+}
+function _digestPaintFilters() {
+  const f = _digestInFilter, n = _digestFilterCount();
+  _dgOn(document.querySelector('#digestInDayBar .dg-mustread'), f.mustread);
+  _dgOn(document.querySelector('#digestInDayBar .dg-fvai'), f.fvai);
+  [['dgChanSel', f.channel], ['dgSentSel', f.sentiment]].forEach(function(p) {
+    const s = document.getElementById(p[0]); if (s) { s.value = p[1] || ''; s.classList.toggle('on', !!p[1]); }
+  });
+  _digestRenderSourceChips();
+  const down = _digestFeedsDown().map(function(s) { return s.name; });
+  document.querySelectorAll('#digestSourceChips .dg-srcf').forEach(function(b) { b.classList.toggle('bad', down.indexOf(b.getAttribute('data-src')) >= 0); });
+  document.getElementById('dgClearBtn').style.display = n ? '' : 'none';
+  // 按钮上的数只算收在它里面的。必读和关键词在手机以外一直看得见
+  const b = document.getElementById('dgFiltBtn'), n2 = _dgPhone.matches ? n : n - (f.mustread ? 1 : 0) - (f.ticker ? 1 : 0);
+  _dgOn(b, n2 > 0);
+  b.lastElementChild.textContent = zt('筛选', 'Filters') + (n2 ? ' ' + n2 : '');
+}
 function digestRenderActive(resetScroll) {
-  const host = document.getElementById(_digestActive.host); if (!host) return;
-  // ✦finviz AI 开 → 用库里 active 日期的 AI 条目当数据源(惰性载入对应日期, _digestFvaiLoading 防重入)
-  if (_digestInFilter.fvai) {
-    const wantDate = _digestActive.date || '';
-    if (_digestFvaiDate !== wantDate) {
-      if (!_digestFvaiLoading) {
-        _digestFvaiLoading = true;
-        fetch('/api/digest/finviz_ai?_t=' + Date.now() + (wantDate ? ('&date=' + encodeURIComponent(wantDate)) : ''))
-          .then(function(r) { return r.json(); }).then(function(d) {
-            _digestFvaiItems = d.items || []; _digestFvaiDate = wantDate; _digestFvaiLoading = false;
-            digestRenderActive(resetScroll);
-          }).catch(function() { _digestFvaiItems = []; _digestFvaiDate = wantDate; _digestFvaiLoading = false; digestRenderActive(resetScroll); });
-      }
-      _digestSetFvaiChip();
-      host.innerHTML = '<div style="color:#8b949e;padding:30px;text-align:center">加载 finviz AI…</div>';
-      return;
-    }
+  const A = _digestActive, f = _digestInFilter;
+  // 后台请求回来时可能已经切到别的视图,只重画正在看的那个
+  if (A.host !== _DG_HOST[_digestMode] || (_digestMode !== 'today' && _digestMode !== 'cal')) return;
+  const host = document.getElementById(A.host); if (!host) return;
+  _digestPaintFilters();
+  const blank = function(el) { _digestShow([], { host: A.host, empty: el }); _digestPaintCount(); _digestPaintReadBtn(0); _digestPaintStatus(); };
+  if (A.wait) { blank(_dgLoading()); return; }
+  if (A.err) { blank(_dgFail(A.err, digestRefresh)); return; }
+  const fvaiDay = _digestMode === 'cal' ? A.date || '' : '';
+  if (f.fvai && !_digestFvaiReady(fvaiDay, resetScroll)) { blank(_dgLoading()); return; }
+  if (f.fvai && _digestFvaiErr) { blank(_dgFail(_digestFvaiErr, function() { _digestFvaiDate = null; digestRenderActive(true); })); return; }
+  const src = f.fvai ? (_digestFvaiItems || []) : (A.items || []), all = _digestDedup(src);
+  const ch = (f.channel || '').toLowerCase();
+  const sv = f.sentiment || '';
+  // 同一篇的几份都过一遍筛选,最后才合并:先合并的话,留下的那份不在清单里,整篇就没了
+  let items = f.fvai ? src : _digestApplySourceFilter(src);
+  // 必读:Benzinga 按频道、标题和股票判,免费源只按标题判(mustread.py)
+  if (f.mustread) items = items.filter(function(it) { return it.mr === 1; });
+  // 只看清单:免费源豁免(没有股票代码, 卡不进清单)。必读级的宏观新闻(B 类,利率、关税这些)也留着:它们多半没有代码,影响的却是整张清单
+  if (_digestWatchlistOn && !f.fvai && _digestWatchlist && _digestWatchlist.size) {
+    items = items.filter(function(it) { return it._bilingual || (it.mr === 1 && it.mr_b === 'B') || (it.tickers || []).some(function(t) { return _digestWatchlist.has(_dgSym(t)); }); });
   }
-  const all = _digestInFilter.fvai ? (_digestFvaiItems || []) : (_digestActive.items || []);
-  const ch = (_digestInFilter.channel || '').toLowerCase();
-  const tk = (_digestInFilter.ticker || '').toUpperCase().replace(/^\\$/, '');
-  const sv = _digestInFilter.sentiment || '';
-  const mrOn = !!_digestInFilter.mustread;
-  let items = _digestApplySourceFilter(all);   // 4 家来源 chip:Benzinga/WSJ/Barron's/MarketWatch
-  // 必读筛选:双语条目豁免(双语本身就是策展精选, 无 mr 属性)
-  if (mrOn) items = items.filter(function(it) { return it._bilingual || it.mr === 1; });
-  // 默认只看清单内 ticker 的新闻:双语条目豁免(双语无 ticker 语义, 卡不进清单)
-  if (_digestWatchlistOn && !_digestInFilter.fvai && _digestWatchlist && _digestWatchlist.size) {
-    items = items.filter(function(it) { return it._bilingual || (it.tickers || []).some(function(t) { return _digestWatchlist.has(String(t).toUpperCase().replace(/^\\$/, '')); }); });
-  }
-  // ✨ 去噪: 默认过滤掉 mustread.is_noise 判命中的模板噪音 (双语豁免, 因双语已策展)
+  // 去噪: 默认过滤掉 mustread.is_noise 判命中的模板噪音 (免费源豁免)
   if (_digestDenoiseOn) items = items.filter(function(it) { return it._bilingual || !it.noise; });
-  // 「✓ 标已读」隐藏态:把已 mark 的条目过滤掉(仅今天 tab; 跨天会在 _digestUpdateReadBtns 里自动重置)
-  if (_digestHideRead && _digestActive.host === 'digestTodayList' && _digestReadIds && _digestReadIds.size) {
-    items = items.filter(function(it) { return !(it && it.id != null && _digestReadIds.has(String(it.id))); });
-  }
   if (ch) items = items.filter(function(it) { return (it.channels || []).some(function(c) { return String(c).toLowerCase().indexOf(ch) >= 0; }); });
-  if (tk) items = items.filter(function(it) { return (it.tickers || []).some(function(t) { return String(t).toUpperCase().replace(/^\\$/, '') === tk; }); });
+  const q = _digestQuery(f.ticker, src);
+  if (q) items = items.filter(q);
   if (sv) items = items.filter(function(it) {
     const s = parseInt(it.sentiment, 10);
     if (isNaN(s)) return false;
     return sv === 'pos' ? s > 0 : sv === 'neg' ? s < 0 : sv === 'neu' ? s === 0 : s !== 0;  // any=非中性
   });
-  // 高亮激活的情绪 + 分类 + 来源按钮
-  document.querySelectorAll('#digestInDayBar .dg-sentf').forEach(function(b) { b.classList.toggle('active', b.getAttribute('data-sv') === sv); });
-  var _mrBtn = document.querySelector('#digestInDayBar .dg-mustread'); if (_mrBtn) _mrBtn.classList.toggle('active', mrOn);
-  // 分类下拉同步选中态 (chip 版已删)
-  var _dgCS = document.getElementById('dgChanSel'); if (_dgCS) _dgCS.value = _digestInFilter.channel || '';
-  _digestSetFvaiChip();
-  _digestUpdateReadBtns();
-  window._digestLastRendered = items;   // 给「🤖 AI总结」+「✓ 标已读」用当前过滤后的可见列表
-  renderDigestList(items, host, _digestActive.showDate, _digestActive.date);
-  // 今天视图的 status 栏跟着筛选动态更新: 按 _date 分组重算今/昨条数, 格式
-  // "date · X/T今 + Y/S昨未读 · 更新于 ..." (总数放斜杠后, 一眼看到过滤强度)
-  if (_digestActive.host === 'digestTodayList') {
-    var _st = document.getElementById('digestTodayStatus');
-    if (_st && _digestActive.totalToday != null) {
-      var _todayDate = _digestActive.date || '';
-      var _yStr = _digestActive.yestDate || '';
-      var _nT = 0, _nY = 0;
-      for (var _i = 0; _i < items.length; _i++) {
-        var _dt = items[_i]._date;
-        if (_dt === _todayDate) _nT++;
-        else if (_dt === _yStr) _nY++;
-      }
-      var _tT = _digestActive.totalToday, _tY = _digestActive.totalYest;
-      _st.textContent = _todayDate + ' · '
-        + _nT + (_nT !== _tT ? ('/' + _tT) : '') + ' 今'
-        + (_tY ? (' + ' + _nY + (_nY !== _tY ? ('/' + _tY) : '') + ' 昨未读') : '')
-        + ' · 更新于 ' + (_digestActive.generatedAt || '?');
-    }
+  items = _digestDedup(items);
+  // 读过的最后才拿掉(仅今天):按钮上的数就是点了会多出来几条
+  let read = 0;
+  if (_digestMode === 'today') {
+    const left = items.filter(function(it) { return !_digestIsRead(it); });
+    read = items.length - left.length;
+    if (_digestHideRead) items = left;
   }
-  _digestUpdateOpenBtn();   // 按钮 label 反映当前 selection
-  const info = document.getElementById('digestInDayInfo');
-  const svlbl = {pos: '看多', neg: '看空', neu: '中性', any: '有情绪'}[sv] || '';
-  if (info) info.textContent = (_digestInFilter.fvai || ch || tk || sv || mrOn)
-    ? ((_digestInFilter.fvai ? '✦finviz AI ' : '') + (mrOn ? '⭐必读 ' : '') + (_digestInFilter.channel ? ('分类「' + _digestInFilter.channel + '」') : '') + (tk ? (' ' + tk) : '') + (svlbl ? (' ' + svlbl) : '') + ' — ' + items.length + '/' + all.length)
-    : '';
-  // User-initiated filter → jump to the TOP of the results. (Without this the
-  // shorter filtered list lets the browser clamp scrollTop, leaving you parked
-  // at the bottom — looked like "jumping to some news".) Background/SSE
-  // refresh calls this without resetScroll so it keeps your reading position.
-  if (resetScroll) { const sc = document.getElementById('tab-digest'); if (sc) sc.scrollTop = 0; }
+  _digestPaintReadBtn(read);
+  _digestShow(items, { host: A.host, showDate: A.showDate, date: f.fvai ? fvaiDay || _digestToday() : A.date, top: resetScroll,
+                       empty: items.length ? null : _digestNothing(all.length, read) });
+  _digestPaintCount();
+  _digestPaintStatus();
+}
+// 列表空了:说清楚是没有新闻、都读完了,还是被筛掉了,并给出下一步
+function _digestNothing(total, read) {
+  const today = _digestMode === 'today';
+  const settings = _dgBtn('', 'sliders', zt('去设置里连接', 'Connect in Settings'), '', function() { if (window.zeusOpenSettings) zeusOpenSettings('news'); });
+  if (!total) {
+    if (_digestInFilter.fvai) return _dgEmpty('news', today ? zt('还没有 AI 解读', 'No AI notes yet') : zt('这一天没有 AI 解读', 'No AI notes for this day'), zt('Finviz 的解读每天收盘前后更新。', 'Finviz adds its notes around the market close.'), [_dgBtn('', '', zt('回到全部新闻', 'Back to all news'), '', digestFvai)]);
+    if (_digestActive.query) return _dgEmpty('search', zt('没有搜到', 'Nothing found'), zt('换个词，或者把日期范围放宽。', 'Try another word or a wider range of dates.'));
+    return _dgEmpty('news', today ? zt('还没有新闻', 'No news yet') : zt('这一天没有新闻', 'No news on this day'),
+      today ? zt('免费来源每 5 分钟更新一次。', 'The free sources update every 5 minutes.') + (_digestBzMissing ? zt('连上 Benzinga 还有实时新闻。', ' Connect Benzinga for live news.') : '') : '',
+      today && _digestBzMissing ? [settings] : []);
+  }
+  if (today && _digestHideRead && read) return _dgEmpty('check', _digestFilterCount() ? zt('符合筛选的都读过了', 'Everything that passes the filters is read') : zt('都读完了', 'All read'), zt('新来的会自动出现在这里。', 'New stories appear here by themselves.'),
+    [_dgBtn('', '', zt('显示已读', 'Show read stories'), '', digestShowAllRead)].concat(_digestFilterCount() ? [_dgBtn('', 'close', zt('清除筛选', 'Clear filters'), '', digestInClear)] : []));
+  const btns = [];
+  if (_digestFilterCount()) btns.push(_dgBtn('', 'close', zt('清除筛选', 'Clear filters'), '', digestInClear));
+  if (_digestWatchlistOn) btns.push(_dgBtn('', '', zt('不限清单', 'Include every ticker'), '', digestToggleWatchlist));
+  return _dgEmpty('filter', zt('没有符合筛选的新闻', 'No stories pass these filters'), zt('一共 ' + total + ' 条，都被筛掉了。', 'All ' + total + ' stories are filtered out.'), btns);
 }
 // ⚠️ 与 digestFvai 的互斥必须是**双向**的。finviz AI 的条目 channels 恒为
-//    ['✦AI'] 且根本没有 mr 字段(实测 69/69 都没有), 所以它和「分类 chip」「⭐必读」
+//    ['✦AI'] 且根本没有 mr 字段(实测 69/69 都没有), 所以它和「分类」「必读」
 //    任一同时打开, 列表都会被过滤成 0 条、显示「无内容」。digestFvai 原本只在
 //    **开 finviz AI 时**清掉这俩 —— 反过来先开 finviz AI 再点必读/分类就漏掉了,
 //    实测就是 0/70 的空列表。
 function digestChan(name) {
-  // select 版本: 直接 set (空值=清空); 之前 chip 版本是 toggle, 保留传相同 name
-  // 二次点击也能清 (等同 select 选空 option)。
-  const cur = _digestInFilter.channel || '';
-  _digestInFilter.channel = (arguments.length && name === cur) ? '' : (name || '');
+  _digestInFilter.channel = name || '';
   if (_digestInFilter.channel) _digestInFilter.fvai = false;
   digestRenderActive(true);
 }
-function digestInTicker() { const el = document.getElementById('digestInTk'); _digestInFilter.ticker = el ? el.value.trim() : ''; digestRenderActive(true); }
-function digestSent(v) { _digestInFilter.sentiment = (_digestInFilter.sentiment === v) ? '' : v; digestRenderActive(true); }
+function digestSent(v) { _digestInFilter.sentiment = v || ''; digestRenderActive(true); }
+function digestInTicker() {
+  clearTimeout(_digestTypeTimer);
+  const el = document.getElementById('digestInTk');
+  _digestInFilter.ticker = el ? el.value.trim() : '';
+  digestRenderActive(true);
+}
+let _digestTypeTimer = null;
+function digestInTyped() { clearTimeout(_digestTypeTimer); _digestTypeTimer = setTimeout(digestInTicker, 250); }   // 停手再筛
+function _digestSetQuery(q) { const el = document.getElementById('digestInTk'); if (el) el.value = q; digestInTicker(); }
 function digestMustRead() {
   _digestInFilter.mustread = !_digestInFilter.mustread;
   if (_digestInFilter.mustread) _digestInFilter.fvai = false;   // 见 digestChan 上方注释
   digestRenderActive(true);
 }
 function digestInClear() {
-  _digestInFilter = { channel: '', ticker: '', sentiment: '', mustread: false, fvai: false };
-  const el = document.getElementById('digestInTk'); if (el) el.value = '';
+  _digestResetFilters();
+  _digestSourceFilter = null; _digestSaveSourceFilter(); _digestRenderSourceChips();
   digestRenderActive(true);
+  if (_digestCalMonth) renderDigestCalendar();
 }
+
+// ── 日历:按天看,或者跨天搜索 ──
 function _dfVal(id) { const el = document.getElementById(id); return el ? el.value.trim() : ''; }
+function digestCalFold() { document.getElementById('dgCalSide').classList.toggle('open'); }
+let _digestCalSeq = 0;             // 日历里的请求编号:先问的后到,就不理它
+let _digestCalDate = '';           // 正在看的那天(点了就算,不等数据到)
+// 日历这边的列表换了一份。取的时候切去了别的视图就先存着,不动正在看的
+function _digestCalPut(a) {
+  _digestCalActive = a;
+  if (_digestMode === 'cal') { _digestActive = a; digestRenderActive(true); }
+}
 function digestPreset(days) {
-  const end = (_digestDates && _digestDates.length) ? _digestDates[0]
-            : new Date().toISOString().slice(0, 10);
-  const e = new Date(end + 'T00:00:00');
-  const s = new Date(e); s.setDate(s.getDate() - (days - 1));
-  const fmt = function(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
-                                 + '-' + String(d.getDate()).padStart(2, '0'); };
-  const se = document.getElementById('dfStart'); if (se) se.value = fmt(s);
-  const ee = document.getElementById('dfEnd'); if (ee) ee.value = end;
+  const end = _digestAllDates()[0] || _digestToday();
+  document.getElementById('dfStart').value = _dgDayShift(end, 1 - days);
+  document.getElementById('dfEnd').value = end;
   digestSearch();
 }
+// 免费源存在页面手里,在这里找;条件的意思和服务器找 Benzinga 时一样
+function _digestSearchFree(p, byDay) {
+  const has = function(text, q) { return !q || String(text || '').toLowerCase().indexOf(q.toLowerCase()) >= 0; };
+  const tk = p.ticker ? _digestQuery('$' + _dgSym(p.ticker), []) : null, out = [];
+  Object.keys(byDay || {}).forEach(function(d) {
+    if ((p.start && d < p.start) || (p.end && d > p.end)) return;
+    byDay[d].forEach(function(it) {
+      if ((!tk || tk(it)) && has(it.title + ' ' + it.title_cn, p.title) && has(it.body + ' ' + it.body_cn, p.body) && has(it.source + ' ' + it.section, p.channel)) out.push(it);
+    });
+  });
+  return out;
+}
 function digestSearch() {
-  const content = document.getElementById('digestContent');
-  if (!content) return;
-  const start = _dfVal('dfStart'), end = _dfVal('dfEnd'), ticker = _dfVal('dfTicker'),
-        title = _dfVal('dfTitle'), body = _dfVal('dfBody'), channel = _dfVal('dfChannel');
-  if (!start && !end && !ticker && !title && !body && !channel) { digestClearFilter(); return; }
-  content.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">搜索中…</div>';
-  const q = [];
-  if (start) q.push('start=' + encodeURIComponent(start));
-  if (end) q.push('end=' + encodeURIComponent(end));
-  if (ticker) q.push('ticker=' + encodeURIComponent(ticker));
-  if (title) q.push('title=' + encodeURIComponent(title));
-  if (body) q.push('body=' + encodeURIComponent(body));
-  if (channel) q.push('channel=' + encodeURIComponent(channel));
-  fetch('/api/digest/search?' + q.join('&')).then(function(r) { return r.json(); }).then(function(d) {
-    if (d.error) { content.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">📭 ' + d.error + '</div>'; return; }
-    _digestActive = { items: d.items || [], host: 'digestContent', date: '', showDate: true };
-    _digestCalActive = _digestActive;                                    // 存搜索结果快照(切回日历恢复)
-    _digestInFilter = { channel: '', ticker: '', sentiment: '', mustread: false, fvai: false };
-    const itk1 = document.getElementById('digestInTk'); if (itk1) itk1.value = '';
-    digestRenderActive();
-    const meta = document.getElementById('digestMeta');
-    if (meta) meta.textContent = (d.count != null ? (d.count + ' 条匹配') : '')
-      + (d.truncated ? '（已截断，缩小区间）' : '') + '  ·  扫描 ' + (d.scanned_days || 0) + ' 天';
-  }).catch(function(e) { content.innerHTML = '<div style="color:#f85149;padding:40px">搜索失败：' + e + '</div>'; });
+  const meta = document.getElementById('digestMeta'), p = {};
+  [['start', 'dfStart'], ['end', 'dfEnd'], ['ticker', 'dfTicker'], ['title', 'dfTitle'], ['body', 'dfBody'], ['channel', 'dfChannel']].forEach(function(x) { const v = _dfVal(x[1]); if (v) p[x[0]] = v; });
+  if (p.start && p.end && p.start > p.end) {             // 起止填反了:换过来,框里也换
+    const s = p.start; p.start = p.end; p.end = s;
+    document.getElementById('dfStart').value = p.start; document.getElementById('dfEnd').value = p.end;
+  }
+  const q = Object.keys(p).map(function(k) { return k + '=' + encodeURIComponent(p[k]); }).join('&');
+  if (!q) { digestClearFilter(); return; }
+  const seq = ++_digestCalSeq, again = _digestActive.query === q && !_digestActive.err && !_digestActive.wait;      // 同样的条件再搜 = 刷新,列表先留着
+  _digestCloseStory(true);
+  if (!again) { _digestResetFilters(); _digestCalPut({ items: [], host: 'digestContent', date: '', showDate: true, query: q, wait: true }); }
+  if (meta) meta.textContent = '';
+  Promise.all([_dgGet('/api/digest/search?' + q), _digestBuildBlCounts(again)]).then(function(got) {
+    if (seq !== _digestCalSeq) return;
+    const d = got[0], bz = d.items || [];               // 没连 Benzinga 时它是空的,免费源照样能搜
+    let free = _digestSearchFree(p, got[1]);
+    // Benzinga 太多,只拿到最近的一段:更早的免费源也不列,免得看着像那些天没有 Benzinga
+    if (d.truncated && bz.length) { const from = Math.min.apply(null, bz.map(function(it) { return _digestTsMs(it.ts); })); free = free.filter(function(it) { return _digestTsMs(it.ts) >= from; }); }
+    const items = _digestGroup(bz.concat(free).sort(function(a, b) { return _digestTsMs(b.ts) - _digestTsMs(a.ts); }));
+    document.getElementById('dgCalSide').classList.remove('open');       // 手机上收起来看结果
+    _digestCalPut({ items: items, host: 'digestContent', date: '', showDate: true, query: q });
+    if (meta) {
+      const n = _digestDedup(items).length, days = _digestAllDates().filter(function(x) { return (!p.start || x >= p.start) && (!p.end || x <= p.end); }).length;
+      meta.textContent = zt('搜到 ' + n + ' 条', n + ' found') + (d.truncated ? zt('，只列出最近的', ', newest ones only') : '');
+      meta.title = ztt('找了 ' + days + ' 天' + (d.truncated ? '，结果太多，缩小日期范围能看到更早的' : ''), days + (days === 1 ? ' day searched' : ' days searched') + (d.truncated ? '; too many results, narrow the dates to see older ones' : ''));
+    }
+  }).catch(function(e) {
+    if (seq !== _digestCalSeq) return;
+    if (again) _dgSay(zt('没有刷新成功：', 'Could not refresh: ') + e.message);
+    else _digestCalPut({ items: [], host: 'digestContent', date: '', showDate: true, query: q, err: e });
+  });
 }
 function digestClearFilter() {
   ['dfStart', 'dfEnd', 'dfTicker', 'dfTitle', 'dfBody', 'dfChannel'].forEach(function(id) {
@@ -5633,131 +6806,119 @@ function digestDatePick(v) {
   if (_digestDateTimer) clearTimeout(_digestDateTimer);
   _digestDateTimer = setTimeout(function() { _digestDateTimer = null; digestLoad(v); }, 350);
 }
+// date 空着 = 有新闻的最近一天(Benzinga 和免费源合起来)
 function digestLoad(date, force) {
   if (_digestDateTimer) { clearTimeout(_digestDateTimer); _digestDateTimer = null; }
-  const content = document.getElementById('digestContent');
-  const meta = document.getElementById('digestMeta');
-  if (!content) return;
-  content.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">加载中…</div>';
-  let url = '/api/digest/day';
-  const q = [];
-  if (date) q.push('date=' + encodeURIComponent(date));
-  if (force) q.push('_t=' + Date.now());
-  if (q.length) url += '?' + q.join('&');
-  fetch(url).then(function(r) { return r.json(); }).then(function(d) {
-    // benzinga 该日无数据也不 early return —— 双语可能有,继续拉。
-    // 只有真错误 (非 "no digest" 类) 才提示。目前 d.error 里主要就是「无 digest」,一律降级到「只显双语」。
-    const noBnz = !!d.error;
-    _digestDates = d.dates || [];
-    const dp = document.getElementById('digestDate');
-    // 作者正在框里手打日期时, 绝不碰这个 input —— value / min / max 都不要动。
-    // 回写 value 会清掉正在输入的段(月/日只剩"1"+跳段);
-    // 重设 min/max 会打断原生 date input 的「年份4位累积」(敲 2025 中途被冲成 0002)。
-    // 只在焦点不在框上(按钮翻页 / 日历点选 / 初次加载)时才同步 input 状态。
-    if (dp && _digestDates.length && document.activeElement !== dp) {
-      dp.min = _digestDates[_digestDates.length - 1];
-      dp.max = _digestDates[0];
-      dp.value = d.date;
+  const meta = document.getElementById('digestMeta'), dp = document.getElementById('digestDate');
+  if (!document.getElementById('digestContent')) return;
+  const seq = ++_digestCalSeq, same = !!date && _digestActive.host === 'digestContent' && _digestActive.date === date && !_digestActive.err && !_digestActive.wait;
+  // 作者正在框里手打日期时, 绝不碰这个 input —— value / min / max 都不要动。
+  // 回写 value 会清掉正在输入的段(月/日只剩"1"+跳段);
+  // 重设 min/max 会打断原生 date input 的「年份4位累积」(敲 2025 中途被冲成 0002)。
+  // 只在焦点不在框上(按钮翻页 / 日历点选 / 初次加载)时才同步 input 状态。
+  const show = function(day) {
+    if (day !== _digestCalDate || !_digestCalMonth) _digestCalMonth = day.slice(0, 7);
+    _digestCalDate = day;
+    if (dp && document.activeElement !== dp) {
+      const all = _digestAllDates();
+      if (all.length) { dp.min = all[all.length - 1] < day ? all[all.length - 1] : day; dp.max = all[0] > day ? all[0] : day; }
+      dp.value = day;
     }
-    const bnzItems = d.items || [];
-    // benzinga 无数据时 d.date 可能空,fallback 到作者请求日期
-    const dateKey = d.date || date || new Date().toISOString().slice(0, 10);
-    // 并入双语条目(按 published date 匹配)
-    _digestBlForDate(dateKey, !!force).then(function(blItems) {
-      const merged = bnzItems.concat(blItems).sort(function(a, b) { return _digestTsMs(b.ts) - _digestTsMs(a.ts); });
-      if (!merged.length) {
-        content.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">📭 该日无 benzinga 也无双语</div>';
-        if (meta) meta.textContent = dateKey; return;
-      }
-      if (meta) meta.textContent = zt(merged.length + ' 条 · ' + dateKey
-        + (blItems.length ? (' (含 ' + blItems.length + ' 双语' + (noBnz ? ',benzinga 无' : '') + ')') : '')
-        + (_digestDates.length > 1 ? ('  ·  共 ' + _digestDates.length + ' 天') : ''),
-        merged.length + ' stories · ' + dateKey
-        + (blItems.length ? (' (' + blItems.length + ' bilingual' + (noBnz ? ', none from Benzinga' : '') + ')') : '')
-        + (_digestDates.length > 1 ? ('  ·  ' + _digestDates.length + ' days in all') : ''));
-      _digestDayItems = merged;
-      _digestDayDate = dateKey;
-      _digestActive = { items: _digestDayItems, host: 'digestContent', date: dateKey, showDate: false };
-      _digestCalActive = _digestActive;                                    // 存日历快照(切回日历恢复)
-      _digestInFilter = { channel: '', ticker: '', sentiment: '', mustread: false, fvai: false };        // 新的一天，清掉本日筛选
-      const itk0 = document.getElementById('digestInTk'); if (itk0) itk0.value = '';
-      digestRenderActive();
-      if (!noBnz) digestTranslateTitles(dateKey, 'digestContent');   // 标题自动谷歌翻译(仅 benzinga 走这条路)
-      if (dateKey) _digestCalMonth = dateKey.slice(0, 7);
-      if (Object.keys(_digestCounts).length) renderDigestCalendar();
-    });
-  }).catch(function(e) { content.innerHTML = '<div style="color:#f85149;padding:40px">加载失败：' + e + '</div>'; });
+    renderDigestCalendar();
+  };
+  if (!same) {                    // 同一天只是刷新:列表、筛选和正在读的都留着
+    _digestCloseStory(true);
+    _digestResetFilters();        // 新的一天，清掉本日筛选
+    if (date) show(date);
+    _digestCalPut({ items: [], host: 'digestContent', date: date || '', showDate: true, wait: true });
+    if (meta) meta.textContent = date ? _dgDayLabel(date) : '';
+  }
+  Promise.all([_dgGet('/api/digest/day' + (date ? '?date=' + encodeURIComponent(date) + '&' : '?') + '_t=' + Date.now()), _digestBuildBlCounts(!!force)]).then(function(got) {
+    if (seq !== _digestCalSeq) return;
+    const d = got[0];
+    _digestSrvToday = d.today || _digestSrvToday;
+    _digestDates = d.dates || [];
+    const day = date || _digestAllDates()[0] || _digestToday();
+    const bz = d.date === day ? (d.items || []) : [], bl = got[1][day] || [];
+    bz.forEach(function(it) { it._date = day; });
+    const items = _digestGroup(bz.concat(bl).sort(function(a, b) { return _digestTsMs(b.ts) - _digestTsMs(a.ts); }));
+    if (meta) {
+      meta.textContent = _dgDayLabel(day);
+      meta.title = ztt(day + '：Benzinga ' + bz.length + ' 条，免费来源 ' + bl.length + ' 条', day + ': ' + bz.length + ' from Benzinga, ' + bl.length + ' from the free sources');
+    }
+    const a = { items: items, host: 'digestContent', date: day, showDate: true, bzDates: bz.length ? [day] : [] };
+    if (same) { _digestCalActive = a; if (_digestMode === 'cal') { _digestActive = a; digestRenderActive(); } } else _digestCalPut(a);
+    show(day);                                     // 放在列表之后:打开的这天,格子里的数就是列表的条数
+    a.bzDates.forEach(digestTranslateTitles);      // 标题自动谷歌翻译(仅 benzinga 走这条路)
+  }).catch(function(e) {
+    if (seq !== _digestCalSeq) return;
+    if (same) _dgSay(zt('没有刷新成功：', 'Could not refresh: ') + e.message);
+    else _digestCalPut({ items: [], host: 'digestContent', date: date || '', showDate: true, err: e });
+  });
+}
+// 有新闻的日子(Benzinga 的文件和免费源合起来),新的在前
+function _digestAllDates() {
+  return Array.from(new Set((_digestDates || []).concat(Object.keys(_digestBlCountsByDate || {})))).sort().reverse();
 }
 function digestStep(delta) {
-  // _digestDates is newest-first. delta=+1 → newer, -1 → older.
-  if (!_digestDates.length) return;
-  const cur = (document.getElementById('digestDate') || {}).value || _digestDates[0];
-  let i = _digestDates.indexOf(cur);
-  if (i < 0) i = 0;
+  // newest-first. delta=+1 → newer, -1 → older. 从正在看的那天算,不从日期框算:连点几下就走几天
+  const all = _digestAllDates(); if (!all.length) return;
+  const cur = _digestCalDate || all[0];
+  let i = all.indexOf(cur);
+  if (i < 0) { i = all.findIndex(function(d) { return d < cur; }); i = i < 0 ? all.length : i - (delta < 0 ? 1 : 0); }
   const ni = i - delta;
-  if (ni < 0 || ni >= _digestDates.length) return;
-  digestLoad(_digestDates[ni]);
+  if (ni < 0 || ni >= all.length) return;
+  digestLoad(all[ni]);
 }
-function digestLoadCalendar() {
-  fetch('/api/digest/calendar').then(r => r.json()).then(d => {
-    _digestCounts = d.counts || {};
-    if (!_digestCalMonth) {
-      const days = Object.keys(_digestCounts).sort();
-      _digestCalMonth = days.length ? days[days.length - 1].slice(0, 7)
-                                    : new Date().toISOString().slice(0, 7);
-    }
-    // 只有 benzinga counts(四家双语源已删); 直接渲染。
-    // ⚠️ 曾漏删一行 _digestBuildBlCounts() 调用 → 函数已删, 一进日历 tab 就
-    //    ReferenceError 崩掉整个日历。已移除。
+function digestLoadCalendar(force) {
+  Promise.all([_dgGet('/api/digest/calendar'), _digestBuildBlCounts(!!force)]).then(function(got) {
+    _digestCounts = got[0].counts || {};
+    if (!_digestCalMonth) _digestCalMonth = (Object.keys(_digestCounts).concat(Object.keys(_digestBlCountsByDate || {})).sort().pop() || _digestToday()).slice(0, 7);
     renderDigestCalendar();
-  }).catch(() => {});
+  }).catch(function(e) {
+    const host = document.getElementById('digestCal');
+    if (!host.querySelector('.dg-days')) host.replaceChildren(_dgFail(e, function() { digestLoadCalendar(true); }));
+  });
 }
 function digestCalNav(delta) {
   if (!_digestCalMonth) return;
-  const y = +_digestCalMonth.slice(0, 4), m = +_digestCalMonth.slice(5, 7);
-  const d = new Date(y, m - 1 + delta, 1);
-  _digestCalMonth = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+  const d = new Date(+_digestCalMonth.slice(0, 4), +_digestCalMonth.slice(5, 7) - 1 + delta, 1);
+  _digestCalMonth = _digestLocalDateOf(d.getTime()).slice(0, 7);
   renderDigestCalendar();
+}
+// 一个月的格子,日历和盘前往日共用。count(日期) = 那天有几条(0 = 点不了)
+function _dgMonthGrid(ym, sel, count, pick, showN) {
+  const y = +ym.slice(0, 4), m = +ym.slice(5, 7), f = document.createDocumentFragment(), now = _digestToday();
+  const days = new Date(y, m, 0).getDate(), ds = [];
+  for (let d = 1; d <= days; d++) ds.push(ym + '-' + String(d).padStart(2, '0'));
+  const max = Math.max.apply(null, ds.map(count).concat(1));
+  zt('日一二三四五六', 'SMTWTFS').split('').forEach(function(w) { f.appendChild(_dgEl('span', 'wd', w)); });
+  for (let i = 0; i < new Date(y, m - 1, 1).getDay(); i++) f.appendChild(_dgEl('span'));
+  ds.forEach(function(d, i) {
+    const c = count(d), b = _dgEl('button', 'dg-day' + (c ? ' has' : '') + (d === sel ? ' sel' : '') + (d === now ? ' now' : ''));
+    b.appendChild(_dgEl('span', '', String(i + 1)));
+    if (c && showN) { b.appendChild(_dgEl('span', 'n', String(c))); b.style.setProperty('--n', Math.round(3 + 15 * Math.sqrt(c / max)) + '%'); }   // 越多越亮
+    if (c) { b.setAttribute('data-d', d); b.title = showN ? ztt(d + '，' + c + ' 条', d + ', ' + c + (c === 1 ? ' story' : ' stories')) : d; b.addEventListener('click', function() { pick(d); }); }
+    else b.disabled = true;
+    f.appendChild(b);
+  });
+  return f;
 }
 function renderDigestCalendar() {
   const host = document.getElementById('digestCal');
   if (!host || !_digestCalMonth) return;
-  const y = +_digestCalMonth.slice(0, 4), m = +_digestCalMonth.slice(5, 7);
-  const startDow = new Date(y, m - 1, 1).getDay();
-  const dim = new Date(y, m, 0).getDate();
-  const cur = (document.getElementById('digestDate') || {}).value || '';
-  // 综合 counts 用来定 badge 强度(每次 render 按当前 filter 重算)
-  const _allDates = new Set([...Object.keys(_digestCounts || {}), ...Object.keys(_digestBlCountsByDate || {})]);
-  const _mergedCounts = {}; for (const dt of _allDates) _mergedCounts[dt] = _digestDayCount(dt);
-  const maxC = Math.max(1, ...Object.values(_mergedCounts));
-  let h = '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">'
-    + '<button class="back-btn" onclick="digestCalNav(-12)" title="上一年">&#171;</button>'
-    + '<button class="back-btn" onclick="digestCalNav(-1)" title="上月">&#8249;</button>'
-    + '<span style="font-weight:600;color:#e6edf3;min-width:72px;text-align:center">' + y + '-' + String(m).padStart(2, '0') + '</span>'
-    + '<button class="back-btn" onclick="digestCalNav(1)" title="下月">&#8250;</button>'
-    + '<button class="back-btn" onclick="digestCalNav(12)" title="下一年">&#187;</button>'
-    + '<span style="font-size:11px;color:#8b949e;margin-left:4px">点某天看 · «»跳年 ‹›翻月</span></div>';
-  h += '<div style="display:grid;grid-template-columns:repeat(7,1fr);gap:3px;max-width:380px">';
-  ['日', '一', '二', '三', '四', '五', '六'].forEach(w =>
-    h += '<div style="text-align:center;font-size:10px;color:#6e7681;padding-bottom:2px">' + w + '</div>');
-  for (let i = 0; i < startDow; i++) h += '<div></div>';
-  for (let day = 1; day <= dim; day++) {
-    const ds = y + '-' + String(m).padStart(2, '0') + '-' + String(day).padStart(2, '0');
-    const c = _mergedCounts[ds] || 0;
-    const has = c > 0, sel = ds === cur;
-    const inten = has ? (0.16 + 0.5 * Math.sqrt(c / maxC)) : 0;
-    const bg = has ? ('rgba(88,166,255,' + inten.toFixed(2) + ')') : 'transparent';
-    const bd = sel ? '2px solid #58a6ff' : '1px solid #21262d';
-    h += '<div ' + (has ? ('data-d="' + ds + '" class="digcal-day" ') : '')
-      + 'title="' + (has ? (c + ' 条') : '无') + '" '
-      + 'style="aspect-ratio:1;border:' + bd + ';border-radius:6px;background:' + bg
-      + ';display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:12px;'
-      + (has ? 'cursor:pointer;color:#e6edf3' : 'color:#484f58') + '">'
-      + '<div>' + day + '</div>' + (has ? ('<div style="font-size:9px;color:#c9d1d9">' + c + '</div>') : '') + '</div>';
-  }
-  h += '</div>';
-  host.innerHTML = h;
-  host.querySelectorAll('.digcal-day').forEach(function(el){ el.onclick = function(){ digestLoad(el.getAttribute('data-d')); }; });
+  const nav = _dgEl('div', 'dg-line'); nav.style.marginTop = '10px';
+  nav.appendChild(_dgBtn('icon quiet', 'left', '', ztt('上个月', 'Previous month'), function() { digestCalNav(-1); }));
+  const mo = _dgEl('span', 'dg-month', _dgMonthLabel(_digestCalMonth)); nav.appendChild(mo);
+  nav.appendChild(_dgBtn('icon quiet', 'right', '', ztt('下个月', 'Next month'), function() { digestCalNav(1); }));
+  const grid = _dgEl('div', 'dg-days');
+  grid.appendChild(_dgMonthGrid(_digestCalMonth, _digestActive.query ? '' : _digestCalDate, _digestDayCount, digestLoad, true));
+  host.replaceChildren(nav, grid);
+}
+function _dgMonthLabel(ym) {
+  const d = new Date(+ym.slice(0, 4), +ym.slice(5, 7) - 1, 1);
+  const en = d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  return zt(d.getFullYear() + ' 年 ' + (d.getMonth() + 1) + ' 月', en);
 }
 
 /* ==================== Benzinga tab ==================== */
@@ -5781,7 +6942,7 @@ function reorgTabs() {
   // left behind in the hidden tab, the button the empty state points to could not be clicked.
   const mbHost = document.getElementById('hmSubMbriefHost');
   if (mbHost) {
-    ['mbHeader', 'mbSubNav', 'mbBody', 'mbRotPane', 'mbOptPane'].forEach(id => {
+    ['mbHeader', 'mbBody', 'mbRotPane', 'mbOptPane', 'mbFlowPane'].forEach(id => {
       const e = document.getElementById(id);
       if (e && e.parentNode !== mbHost) mbHost.appendChild(e);
     });
@@ -5793,23 +6954,17 @@ function pmInit() {
   reorgTabs();
   if (!__pmInited) { __pmInited = true; if (typeof bzSubTab === 'function') bzSubTab('today'); }
 }
-// Events 子导航统一入口: cal/sec 委托 SEC 模块的 evSubTab; me_* 显示 Market Events 并切到对应类
+// Events 子导航统一入口: cal/sec 委托 SEC 模块的 evSubTab; me_corp 显示企业事件
 function evNav(name) {
   reorgTabs();
   const nav = document.getElementById('evSubNav');
-  if (nav) nav.querySelectorAll('button[data-ev]').forEach(function(b) {
-    const a = (b.dataset.ev === name);
-    b.style.background = a ? '#1f6feb' : 'transparent';
-    b.style.color = a ? '#fff' : '#8b949e';
-  });
+  if (nav) nav.querySelectorAll('button[data-ev]').forEach(function(b) { b.classList.toggle('active', b.dataset.ev === name); });
   const me = document.getElementById('evMarketEvents');
   if (name === 'me_corp') {
     const cal = document.getElementById('evCalPane'); if (cal) cal.style.display = 'none';
     const sec = document.getElementById('evSecPane'); if (sec) sec.style.display = 'none';
-    if (me) me.style.display = 'block';
-    if (!window.__meStarted && typeof meCorpStart === 'function') { window.__meStarted = true; meCorpStart(); }
-    else if (typeof meCorpStart === 'function') meCorpStart();
-    document.querySelectorAll('#evMarketEvents .me-pill').forEach(function(b) { b.style.display = 'none'; });
+    if (me) me.style.display = '';
+    if (typeof meCorpStart === 'function') meCorpStart();
   } else {
     if (me) me.style.display = 'none';
     if (name === 'cal' && typeof eventsLoad === 'function') eventsLoad();
@@ -5820,16 +6975,17 @@ function evNav(name) {
 
 function bzSubTab(name) {
   _bzSub = name;
-  document.querySelectorAll('.bz-sub-pill').forEach(b => {
-    const active = b.dataset.bz === name;
-    b.classList.toggle('active', active);
-    b.style.background = active ? '#1f6feb' : '#21262d';
-    b.style.color = active ? '#fff' : '#8b949e';
-    b.style.border = active ? 'none' : '1px solid #30363d';
-  });
-  // Pre-market 只剩 Today / History 两个视图(Market Events/Signals/News 已迁出)
-  document.getElementById('bzHistoryControls').style.display = (name === 'history') ? 'flex' : 'none';
+  document.querySelectorAll('.bz-sub-pill').forEach(function(b) { b.classList.toggle('active', b.dataset.bz === name); });
+  // Pre-market 只剩 最新 / 往日 两个视图(Market Events/Signals/News 已迁出)
+  document.getElementById('bzHistoryControls').hidden = name !== 'history';
   if (name === 'today') { bzLoad(); } else { bzLoadHistoryIndex(); }
+}
+function _bzSay(el) { document.getElementById('bzContent').replaceChildren(el); }
+function _bzStatus(t) { document.getElementById('bzStatus').textContent = t || ''; }
+function _bzNone() {
+  return _dgEmpty('sunrise', zt('还没有盘前评论', 'No pre-market notes yet'),
+    zt('这里放 Benzinga Pro 频道里的盘前评论，周一到周五早上抓取。没连 Benzinga 就是空的。', 'Pre-market notes from the Benzinga Pro channels, fetched on weekday mornings. Empty without a Benzinga account.'),
+    [_dgBtn('', 'sliders', zt('去设置里连接', 'Connect in Settings'), '', function() { if (window.zeusOpenSettings) zeusOpenSettings('news'); })]);
 }
 
 function bzLoad() {
@@ -5837,33 +6993,18 @@ function bzLoad() {
   // posts weekly on Mondays — so a single-date lookup loses one channel on
   // most days. We ask the server for each channel's freshest row instead,
   // and render them side-by-side with their actual dates labeled.
-  const content = document.getElementById('bzContent');
-  const status = document.getElementById('bzStatus');
-  const today = new Date();
-  const todayIso = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
-  status.textContent = 'Loading latest…';
-  content.innerHTML = '<div style="color:#8b949e">Loading…</div>';
-  fetch('/api/benzinga/latest-per-channel').then(r => r.json()).then(d => {
+  _bzStatus('');
+  _bzSay(_dgLoading());
+  _dgGet('/api/benzinga/latest-per-channel').then(d => {
+    if (_bzSub !== 'today') return;
     const channels = d.channels || {};
-    if (d.error || !Object.keys(channels).length) {
-      content.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">📭 No Benzinga data yet.<br><br>Click 🔄 Refresh to trigger the fetcher (or wait for the next cron run: Mon–Fri 8:30 / 9:00 AM CT).</div>';
-      status.textContent = '';
-      return;
-    }
-    // Render freshest channel first, summarize each channel's date in the status bar
-    const entries = Object.entries(channels).sort((a, b) => (b[1].date || '').localeCompare(a[1].date || ''));
+    if (d.error && d.error !== 'no data') throw new Error(d.error);
+    if (!Object.keys(channels).length) { _bzSay(_bzNone()); return; }
     const ordered = {};
-    entries.forEach(([k, v]) => { ordered[k] = v; });
-    status.textContent = entries.map(([k, v]) => {
-      const label = v.label || k;
-      const tag = v.date === todayIso ? ' (today)' : '';
-      return `${label}: ${v.date || '?'}${tag}`;
-    }).join(' · ');
+    Object.entries(channels).sort((a, b) => (b[1].date || '').localeCompare(a[1].date || '')).forEach(([k, v]) => { ordered[k] = v; });
     _bzData = d;
     bzRender(ordered);
-  }).catch(e => {
-    content.innerHTML = `<div style="color:#f85149">Error: ${e}</div>`;
-  });
+  }).catch(e => { if (_bzSub === 'today') _bzSay(_dgFail(e, bzLoad)); });
 }
 
 // Calendar state
@@ -5872,104 +7013,43 @@ let _bzCalView = null;   // {year, month} (month is 0-indexed)
 let _bzSelectedDate = null;
 
 async function bzLoadHistoryIndex() {
-  const content = document.getElementById('bzContent');
   const info = document.getElementById('bzHistInfo');
-  content.innerHTML = '<div style="color:#8b949e">Loading history index…</div>';
+  _bzStatus('');
+  _bzSay(_dgLoading());
   try {
-    const r = await fetch('/api/benzinga/dates');
-    const d = await r.json();
+    const d = await _dgGet('/api/benzinga/dates');
+    if (_bzSub !== 'history') return;
+    if (d.error) throw new Error(d.error);
     const dates = (d.dates || []);
     if (!dates.length) {
-      content.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">No history files yet. Run a fetch first.</div>';
+      _bzSay(_bzNone());
       info.textContent = '';
-      document.getElementById('bzCalendar').innerHTML = '';
+      document.getElementById('bzHistoryControls').hidden = true;
       return;
     }
     _bzAvailableDates = new Set(dates);
-    info.textContent = `${dates.length} day(s) on file`;
+    info.textContent = zt('存了 ' + dates.length + ' 天', dates.length + (dates.length === 1 ? ' day on file' : ' days on file'));
     // open calendar on the month of the newest date
     const newest = dates[dates.length - 1];
     const parts = newest.split('-').map(Number);
     _bzCalView = { year: parts[0], month: parts[1] - 1 };
-    _bzSelectedDate = newest;
-    bzRenderCalendar();
-    bzLoadByDate(newest);
-  } catch (e) {
-    content.innerHTML = `<div style="color:#f85149">Error loading history: ${e}</div>`;
-  }
+    bzPickDate(newest);
+  } catch (e) { if (_bzSub === 'history') _bzSay(_dgFail(e, bzLoadHistoryIndex)); }
 }
 
 function bzCalNav(delta) {
   if (!_bzCalView) return;
-  if (delta === 0) {
-    // "Today" — jump to current month
-    const now = new Date();
-    _bzCalView = { year: now.getFullYear(), month: now.getMonth() };
-  } else {
-    let m = _bzCalView.month + delta;
-    let y = _bzCalView.year;
-    if (m < 0) { m = 11; y--; }
-    if (m > 11) { m = 0; y++; }
-    _bzCalView = { year: y, month: m };
-  }
+  const now = new Date();
+  const d = delta === 0 ? now : new Date(_bzCalView.year, _bzCalView.month + delta, 1);   // 0 = 回到本月
+  _bzCalView = { year: d.getFullYear(), month: d.getMonth() };
   bzRenderCalendar();
 }
 
 function bzRenderCalendar() {
   if (!_bzCalView) return;
-  const { year, month } = _bzCalView;
-  const monthName = new Date(year, month, 1).toLocaleString('default', { month: 'long', year: 'numeric' });
-  document.getElementById('bzCalMonthLabel').textContent = monthName;
-
-  const dow = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  const cal = document.getElementById('bzCalendar');
-  const cells = [];
-  // header row
-  dow.forEach(d => cells.push(`<div style="text-align:center;color:#8b949e;font-size:10px;font-weight:600;padding:4px 0">${d}</div>`));
-
-  const first = new Date(year, month, 1);
-  const lead = first.getDay();
-  // blanks before day 1
-  for (let i = 0; i < lead; i++) cells.push('<div></div>');
-
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const todayISO = (() => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,'0')}-${String(t.getDate()).padStart(2,'0')}`; })();
-
-  for (let d = 1; d <= daysInMonth; d++) {
-    const iso = `${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-    const hasContent = _bzAvailableDates.has(iso);
-    const isToday = iso === todayISO;
-    const isSelected = iso === _bzSelectedDate;
-    const wDay = new Date(year, month, d).getDay();
-    const isWeekend = wDay === 0 || wDay === 6;
-
-    let bg = '#0d1117';
-    let color = '#484f58';
-    let border = '1px solid transparent';
-    let cursor = 'default';
-    let title = '';
-    if (hasContent) {
-      bg = isSelected ? '#1f6feb' : '#21262d';
-      color = isSelected ? '#fff' : '#e6edf3';
-      cursor = 'pointer';
-      title = `Open ${iso}`;
-    } else if (!isWeekend) {
-      color = '#6e7681';
-    }
-    if (isToday) border = '1px solid #58a6ff';
-
-    const onclick = hasContent ? `onclick="bzPickDate('${iso}')"` : '';
-    cells.push(`
-      <div ${onclick} title="${title}" style="
-        text-align:center;padding:8px 2px;border-radius:4px;
-        background:${bg};color:${color};border:${border};
-        cursor:${cursor};font-size:12px;font-weight:${isToday?'700':'500'};
-        transition:background 0.15s;
-      "${hasContent ? ' onmouseover="this.style.background=\\''+(isSelected?'#388bfd':'#30363d')+'\\'" onmouseout="this.style.background=\\''+(isSelected?'#1f6feb':'#21262d')+'\\'"' : ''}>${d}</div>
-    `);
-  }
-
-  cal.innerHTML = cells.join('');
+  const ym = _bzCalView.year + '-' + String(_bzCalView.month + 1).padStart(2, '0');
+  document.getElementById('bzCalMonthLabel').textContent = _dgMonthLabel(ym);
+  document.getElementById('bzCalendar').replaceChildren(_dgMonthGrid(ym, _bzSelectedDate, d => _bzAvailableDates.has(d) ? 1 : 0, bzPickDate, false));
 }
 
 function bzPickDate(iso) {
@@ -5980,24 +7060,14 @@ function bzPickDate(iso) {
 
 async function bzLoadByDate(date) {
   if (!date) return;
-  const content = document.getElementById('bzContent');
-  const status = document.getElementById('bzStatus');
-  content.innerHTML = '<div style="color:#8b949e">Loading ' + date + '…</div>';
-  status.textContent = '';
+  _bzSay(_dgLoading());
+  _bzStatus(_dgDayLabel(date));
   try {
-    const r = await fetch('/api/benzinga/by-date/' + encodeURIComponent(date));
-    const d = await r.json();
-    if (d.error) {
-      content.innerHTML = `<div style="color:#f85149">Error: ${d.error}</div>`;
-      return;
-    }
-    const parts = date.split('-').map(Number);
-    const dow = new Date(parts[0], parts[1]-1, parts[2]).toLocaleString('default', {weekday: 'long'});
-    status.textContent = `History: ${date} (${dow})`;
+    const d = await _dgGet('/api/benzinga/by-date/' + encodeURIComponent(date));
+    if (date !== _bzSelectedDate || _bzSub !== 'history') return;
+    if (d.error) throw new Error(d.error);
     bzRender(d.channels);
-  } catch (e) {
-    content.innerHTML = `<div style="color:#f85149">Error: ${e}</div>`;
-  }
+  } catch (e) { if (date === _bzSelectedDate && _bzSub === 'history') _bzSay(_dgFail(e, () => bzLoadByDate(date))); }
 }
 
 /**
@@ -6057,8 +7127,7 @@ function bzParseMessages(text) {
 /** Render one message body to HTML with light formatting:
  *   - escape HTML
  *   - linkify URLs
- *   - $TICKER → muted-color chip
- *   - lines starting with key labels (SPY IM:, RES =, SUPP =) → highlight color
+ *   - $TICKER and key labels at the start of a line (SPY IM:, RES =, SUPP =) → bold
  */
 function bzFormatBody(body) {
   const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -6073,98 +7142,61 @@ function bzFormatBody(body) {
   const RE_SINGLE_NL  = new RegExp('\\n', 'g');
 
   let out = esc(body).replace(RE_MANY_NL, '\\n\\n');
-  out = out.replace(RE_URL,
-    '<a href="$1" target="_blank" rel="noopener" style="color:#58a6ff;text-decoration:none">$1</a>');
-  out = out.replace(RE_TICKER, (_, pre, t) =>
-    `${pre}<span style="color:#79c0ff;font-weight:600">${t}</span>`);
-  out = out.replace(RE_KEY_LINE,
-    '<span style="color:#d2a8ff;font-weight:600">$1:</span> <span style="color:#ffa657">$2</span>');
-  out = out.replace(RE_RES_SUPP,
-    '<span style="color:#d2a8ff;font-weight:600">$1 =</span> <span style="color:#ffa657">$2</span>');
+  out = out.replace(RE_URL, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  out = out.replace(RE_TICKER, '$1<b>$2</b>');
+  out = out.replace(RE_KEY_LINE, '<b>$1:</b> $2');
+  out = out.replace(RE_RES_SUPP, '<b>$1 =</b> $2');
   return out.split(RE_PARA_SPLIT)
-    .map(p => `<p style="margin:0 0 8px">${p.replace(RE_SINGLE_NL, '<br>')}</p>`)
+    .map(p => `<p>${p.replace(RE_SINGLE_NL, '<br>')}</p>`)
     .join('');
 }
 
+// 每个频道一栏,附件(PDF)自己一栏,各滚各的
 function bzRender(channels) {
   const content = document.getElementById('bzContent');
-  const esc = s => (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  const sections = [];
+  const esc = s => String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const cols = [];
+  const col = (title, note, html) => cols.push(`<section class="bz-col"><div class="bz-col-h"><span>${title}</span><span class="note">${note}</span></div>${html}</section>`);
+  const say = t => `<div class="zempty" style="min-height:160px">${t}</div>`;
   for (const [key, ch] of Object.entries(channels || {})) {
-    if (ch.error) {
-      sections.push(`<div style="margin-bottom:24px;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px"><h3>${esc(ch.label || key)}</h3><div style="color:#f85149">Error: ${esc(ch.error)}</div></div>`);
-      continue;
-    }
-
-    // Parse the raw text into message cards
+    const name = esc(ch.label || key), day = ch.date ? esc(_dgDayLabel(ch.date)) : '';
+    if (ch.error) { col(name, day, say(esc(ch.error))); continue; }
     const messages = bzParseMessages(ch.text || '');
-    let bodyHtml;
-    if (messages.length === 0) {
-      bodyHtml = `<div style="color:#8b949e;padding:14px;text-align:center">No messages parsed.</div>`;
-    } else {
-      bodyHtml = messages.map(m => `
-        <div class="bz-msg" style="margin-bottom:14px;background:#0d1117;border:1px solid #21262d;border-radius:8px;padding:10px 12px;border-left:3px solid #1f6feb">
-          <div style="display:flex;align-items:baseline;gap:8px;margin-bottom:6px">
-            <span style="font-weight:700;color:#e6edf3;font-size:13px">${esc(m.author)}</span>
-            <span style="color:#8b949e;font-size:11px">${esc(m.time)}</span>
-          </div>
-          <div class="bz-translate" style="color:#c9d1d9;font-size:13px;line-height:1.6">${bzFormatBody(m.body)}</div>
-        </div>
-      `).join('');
-    }
-
-    // PDF section (if any) — keep collapsible, render as HTML paragraphs
-    let pdfBlock = '';
-    if (ch.latest_pdf && ch.latest_pdf.text) {
-      pdfBlock = `
-        <details style="margin-top:10px;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px" open>
-          <summary style="cursor:pointer;color:#58a6ff;font-weight:600">📎 ${esc(ch.latest_pdf.name || 'PDF')} <span style="color:#8b949e;font-weight:400;font-size:11px">(${ch.latest_pdf.text_chars.toLocaleString()} chars)</span></summary>
-          <div class="bz-translate" style="margin-top:10px;color:#e6edf3;font-size:12.5px;line-height:1.7;max-height:600px;overflow-y:auto;padding:8px 4px">
-            ${bzFormatBody(ch.latest_pdf.text)}
-          </div>
-        </details>`;
-    }
-
-    sections.push(`
-      <div style="margin-bottom:24px;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px">
-        <h3 style="margin:0 0 12px;color:#e6edf3;font-size:14px;display:flex;align-items:center;gap:6px">
-          <span>#</span>
-          <span>${esc(ch.label || key)}</span>
-          ${ch.date ? `<span style="color:#58a6ff;font-weight:600;font-size:11px;background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:1px 8px">${esc(ch.date)}</span>` : ''}
-          <span style="color:#8b949e;font-weight:400;font-size:11px">${messages.length} message${messages.length === 1 ? '' : 's'}</span>
-        </h3>
-        ${bodyHtml}
-        ${pdfBlock}
-      </div>
-    `);
+    col(name, [day, zt(messages.length + ' 条', messages.length + (messages.length === 1 ? ' message' : ' messages'))].filter(Boolean).join('  '),
+      messages.length ? messages.map(m => `<div class="bz-msg"><div class="who">${esc(m.author)}<span>${esc(m.time)}</span></div><div class="bz-translate">${bzFormatBody(m.body)}</div></div>`).join('')
+                      : say(zt('这天没有消息', 'No messages on this day')));
+    if (ch.latest_pdf && ch.latest_pdf.text) col(esc(ch.latest_pdf.name || 'PDF'), zt('附件', 'Attachment'), `<div class="bz-msg"><div class="bz-translate">${bzFormatBody(ch.latest_pdf.text)}</div></div>`);
   }
-  if (!sections.length) {
-    content.innerHTML = '<div style="color:#8b949e;padding:40px;text-align:center">No content for this day.</div>';
-    return;
-  }
-  content.innerHTML = sections.join('');
-
-  // 自动翻译 pre-market message body (中文段插到英文 <p> 后面)
+  if (!cols.length) { _bzSay(_dgEmpty('sunrise', zt('这一天没有内容', 'Nothing on this day'))); return; }
+  // 最后一栏能拖宽、隐藏、换边,第一次和别的栏一样宽
+  if (cols.length > 1) cols[cols.length - 1] = cols[cols.length - 1].replace('<section class="bz-col"',
+    `<section class="bz-col" data-zside="digest-flow" data-zside-name="右栏|Right column" data-zside-w="${Math.round((content.clientWidth || innerWidth) / cols.length)}" data-zside-min="220" data-zside-max="1200"`);
+  content.innerHTML = cols.join('');
+  if (window.zeusSide) zeusSide.scan();
+  // 中文段插到英文 <p> 后面
   bzAutoTranslate().catch(function(e) { console.warn('[bz autotr] fail:', e); });
-
-  // mount Google Translate widget once
-  if (!window._bzTransLoaded) {
-    window.googleTranslateElementInit = function() {
-      try {
-        new google.translate.TranslateElement({
-          pageLanguage: 'en',
-          includedLanguages: 'zh-CN,zh-TW,en',
-          layout: google.translate.TranslateElement.InlineLayout.SIMPLE,
-          autoDisplay: false,
-        }, 'google_translate_element');
-      } catch(e) { console.warn('Translate init:', e); }
-    };
-    const s = document.createElement('script');
-    s.src = 'https://translate.google.com/translate_a/element.js?cb=googleTranslateElementInit';
-    s.async = true;
-    document.body.appendChild(s);
-    window._bzTransLoaded = true;
-  }
+}
+// Google 的网页翻译组件要从 translate.google.com 加载脚本,点了才去取
+function bzTranslateToggle() {
+  const bar = document.getElementById('bzTranslateBar'), on = bar.style.display === 'none';
+  bar.style.display = on ? '' : 'none';
+  _dgOn(document.getElementById('bzTransBtn'), on);
+  if (!on || window._bzTransLoaded) return;
+  window._bzTransLoaded = true;
+  window.googleTranslateElementInit = function() {
+    try {
+      new google.translate.TranslateElement({
+        pageLanguage: 'en',
+        includedLanguages: 'zh-CN,zh-TW,en',
+        layout: google.translate.TranslateElement.InlineLayout.SIMPLE,
+        autoDisplay: false,
+      }, 'google_translate_element');
+    } catch(e) { console.warn('Translate init:', e); }
+  };
+  const s = document.createElement('script');
+  s.src = 'https://translate.google.com/translate_a/element.js?cb=googleTranslateElementInit';
+  s.async = true;
+  document.body.appendChild(s);
 }
 
 // 自动翻译 pre-market message body — 收集每个 .bz-translate 里的 <p> 段落,
@@ -6180,13 +7212,10 @@ function _bzInsertCn(pEl, cn) {
   // 已插过就跳过(重复渲染保护)
   const nx = pEl.nextElementSibling;
   if (nx && nx.classList && nx.classList.contains('bz-cn')) return;
-  const div = document.createElement('div');
-  div.className = 'bz-cn';
-  div.textContent = cn;
-  div.style.cssText = 'color:#8b949e;font-size:12.5px;margin:2px 0 10px;padding:3px 0 3px 10px;border-left:2px solid #21262d;line-height:1.55';
-  pEl.insertAdjacentElement('afterend', div);
+  pEl.insertAdjacentElement('afterend', _dgEl('div', 'bz-cn dg-zh', cn));
 }
 async function bzAutoTranslate() {
+  if (!_dgShowCn()) return;
   const cells = document.querySelectorAll('#bzContent .bz-translate:not([data-tr-done])');
   if (!cells.length) return;
   const jobs = [];
@@ -6229,34 +7258,27 @@ async function bzAutoTranslate() {
 
 async function bzRefresh() {
   const btn = document.getElementById('bzRefreshBtn');
-  const status = document.getElementById('bzStatus');
   btn.disabled = true;
-  status.textContent = 'Refreshing — opens a headless browser, takes ~60s…';
+  const done = text => { btn.disabled = false; _bzStatus(text); };
   try {
-    await fetch('/api/benzinga/refresh', {method:'POST'});
-    // poll latest every 5s for up to 2 minutes
-    let tries = 0;
-    const prevAt = _bzData?.fetched_at;
-    const poll = setInterval(async () => {
-      tries++;
-      try {
-        const r = await fetch('/api/benzinga/latest');
-        const d = await r.json();
-        if (d && !d.empty && d.fetched_at !== prevAt) {
-          clearInterval(poll);
-          btn.disabled = false;
-          _bzData = d;
-          if (_bzSub === 'today') bzLoad(); else bzLoadHistoryIndex();
-        }
-      } catch(e) {}
-      if (tries > 24) { clearInterval(poll); btn.disabled = false; status.textContent = 'Refresh timed out — check server logs.'; }
-    }, 5000);
-  } catch (e) {
-    btn.disabled = false;
-    status.textContent = 'Refresh failed: ' + e;
-  }
+    const s = await _dgGet('/api/benzinga/session');
+    if (!s.found) { done(zt('没有连接 Benzinga，抓不了。在设置的新闻一栏粘贴 cookie。', 'Benzinga is not connected. Paste the cookie under News in Settings.')); return; }
+    if (s.expired) { done(zt('Benzinga 的登录过期了。在设置的新闻一栏重新粘贴 cookie。', 'The Benzinga login has expired. Paste a new cookie under News in Settings.')); return; }
+    _bzStatus(zt('正在抓取，大约一分钟', 'Fetching, about a minute'));
+    // 按频道取的那份没有抓取时间,得先看一眼现在这份是什么时候的,才认得出新的
+    const before = (await _dgGet('/api/benzinga/latest')).fetched_at || '';
+    await _dgGet('/api/benzinga/refresh', { method: 'POST' });
+    for (let i = 0; i < 24; i++) {                         // 每 5 秒看一次,最多两分钟
+      await new Promise(r => setTimeout(r, 5000));
+      const d = await _dgGet('/api/benzinga/latest').catch(() => ({}));
+      if (!d.fetched_at || d.fetched_at === before) continue;
+      btn.disabled = false;
+      if (_bzSub === 'today') bzLoad(); else bzLoadHistoryIndex();
+      return;
+    }
+    done(zt('两分钟还没抓到，看看服务器日志', 'Nothing after two minutes; check the server log'));
+  } catch (e) { done(zt('没有抓到：', 'Fetch failed: ') + e.message); }
 }
-
 // Sub-tab nav inside the Trade Journal. First 4 buttons drive the iframe's
 // internal switchTab(); last 2 hide the iframe and reveal the Decision Log
 // content (which used to live in a separate top-tab).
@@ -6269,197 +7291,197 @@ function tjSubTab(name) {
   if (name === 'stats') name = 'analysis';
   if (!_TJ_IFRAME_TABS.includes(name) && !_TJ_DL_TABS.includes(name)) return;
   _tjSub = name;
-  document.querySelectorAll('.tj-sub-pill').forEach(p =>
-    p.classList.toggle('active', p.dataset.tj === name));
-  const jf = document.getElementById('journalFrame');
-  const tb = document.getElementById('dl-toolbar');
-  const list = document.getElementById('dl-list');
-  const stats = document.getElementById('dl-stats-view');
-  const filters = document.getElementById('dl-decisions-only-filters');
-  const aiv = document.getElementById('tj-ai-view');
-  list.style.display = 'none';
-  stats.style.display = 'none';
-  if (aiv) aiv.style.display = 'none';
-  if (_TJ_IFRAME_TABS.includes(name)) {
-    jf.style.display = 'block';
-    tb.style.display = 'none';
-    const parent = jf.parentElement;
-    if (name === 'analysis') {
-      // Single clean scroll: the iframe fills the pane and owns the only
-      // scroll (like every other iframe tab). The old layout stacked a
-      // server-rendered stats block (dl-stats-view) BELOW a fixed-height
-      // iframe, which created a nested scroll that pinned the Monthly Goal
-      // Tracker in place. That block is now hidden here; the Monthly Goal
-      // Tracker + decision insights are rendered INSIDE the iframe's Analysis
-      // tab (top panel) where they scroll normally.
-      jf.style.flex = '1';
-      jf.style.height = '';
-      stats.style.display = 'none';
-      parent.style.overflowY = '';
-    } else {
-      jf.style.flex = '1';
-      jf.style.height = '';
-      stats.style.flex = '1';
-      parent.style.overflowY = '';
-    }
-    if (!journalLoaded) loadJournal();
-    const callSwitch = () => {
-      try {
-        if (jf.contentWindow && typeof jf.contentWindow.switchTab === 'function') {
-          jf.contentWindow.switchTab(name);
-        }
-      } catch (e) {}
-    };
-    if (jf.contentDocument && jf.contentDocument.readyState === 'complete') callSwitch();
-    else jf.addEventListener('load', callSwitch, {once: true});
+  document.querySelectorAll('.tj-sub-pill').forEach(p => {
+    p.classList.toggle('active', p.dataset.tj === name);
+    // on a phone the tabs are wider than the screen
+    if (p.dataset.tj === name) { const bar = p.parentElement; bar.scrollLeft = Math.max(0, p.offsetLeft + p.offsetWidth - bar.clientWidth + 24); }
+  });
+  const show = (id, how) => { const el = document.getElementById(id); if (el) el.style.display = how || 'none'; };
+  const framed = _TJ_IFRAME_TABS.includes(name);
+  show('journalFrame', framed && 'block');
+  show('dl-toolbar', name === 'decisions' && 'flex');
+  show('dl-list', name === 'decisions' && 'block');
+  show('tj-ai-view', name === 'ai' && 'flex');
+  show('dl-stats-view');
+  // Docked beside the list the trade leaves with it, edits and all; as an overlay it would cover the
+  // other sub-tab.
+  show('dl-overlay');
+  _dlDock();
+  if (framed) {
+    const jf = document.getElementById('journalFrame');
+    if (!journalLoaded) loadJournal();   // switches to _tjSub when it has loaded
+    try { if (typeof jf.contentWindow.switchTab === 'function') jf.contentWindow.switchTab(name); } catch (e) {}
   } else if (name === 'ai') {
-    // ✦ AI 复盘(非 iframe 面板)
-    jf.style.display = 'none';
-    tb.style.display = 'none';
-    if (aiv) aiv.style.display = 'block';
     aiReviewLoad();   // 先读本地缓存(不调模型), 有就秒显
   } else {
-    // decisions
-    jf.style.display = 'none';
-    tb.style.display = 'flex';
-    list.style.display = 'block';
-    filters.style.display = 'flex';
+    _dlUpdateFilterPills();
     dlLoad();
   }
 }
 
 // ✦ AI 交易复盘: 打开 tab 先读本地缓存(GET, 不调模型); 点按钮才重新生成(POST, ~15s)。
+function _aiReviewMeta(d) {
+  return zt(`根据 ${d.n_closed || 0} 笔平仓的交易，${(d.asof || '').replace('T', ' ').slice(0, 16)}`, `From ${nClosed(d.n_closed || 0)}, ${(d.asof || '').replace('T', ' ').slice(0, 16)}`)
+    + (d.stale ? zt('。之后又有新的平仓，可以重新复盘', '. More trades have closed since; run it again to include them') : '');
+}
+function nClosed(n) { return n + (n === 1 ? ' closed trade' : ' closed trades'); }
+function _aiReviewBtn(busy) {
+  const btn = document.getElementById('aiReviewBtn'), has = document.getElementById('aiReviewOut').dataset.loaded === '1';
+  btn.disabled = !!busy;
+  btn.textContent = busy ? zt('正在分析…', 'Reviewing…') : has ? zt('重新复盘', 'Review again') : zt('让 AI 复盘', 'Review my trades');
+  btn.classList.toggle('primary', !has);
+}
+function _aiReviewEmpty(head, line) {
+  document.getElementById('aiReviewOut').innerHTML = '<div class="zempty"><i class="zi l zi-flask"></i><b>' + head + '</b><span>' + line + '</span></div>';
+}
+const _AI_REVIEW_WHAT = () => zt('它读你平掉的交易和写下的理由，说出开仓和平仓的习惯、最常见的错误，再给改进建议。大约 15 秒，用你订阅里的 Haiku。',
+  'It reads your closed trades and the reasons you wrote, then describes how you enter and exit, the mistakes you repeat, and what to change. About 15 seconds, with Haiku from your subscription.');
+// Under the review, the trades it is based on, with what was written about each: the answer to "where
+// does it get that from", and to "what is missing".
+async function _aiReadTable() {
+  const box = document.getElementById('aiRead');
+  try {
+    const r = await _tjApi('/api/journal_entries/list?status=all');
+    _dlEntries = r.entries || [];
+  } catch (e) { box.innerHTML = _tjFailed(zt('它读的交易列不出来', 'Could not list the trades it reads'), e.message, '_aiReadTable()'); return; }
+  const list = _dlTrades().filter(t => t.close).sort((a, b) => _dlClosedAt(b.close).localeCompare(_dlClosedAt(a.close)));
+  if (!list.length) { box.innerHTML = ''; return; }
+  const words = v => (Array.isArray(v) ? v : v ? [v] : []).map(_dlWord).join(zt('、', ', '));
+  const blank = list.filter(t => t.open?.status === 'pending' && t.closes.every(c => c.status === 'pending')).length;
+  const cell = (v, cls = '') => `<td class="${cls}" title="${v.replace(/"/g, '&quot;')}">${v || '—'}</td>`;
+  box.innerHTML = `<div class="zpanel"><div class="zpanel-h">${zt('它读的交易', 'The trades it reads')}<span class="note">${list.length} ${zt('笔平仓', 'closed')}${blank ? zt(`，${blank} 笔还没写理由，写了它才有东西可说`, `, ${blank} without a written reason; the more you write, the more it can say`) : ''}</span></div>
+    <table class="dl-t"><colgroup><col class="c"><col class="mid" style="width:96px"><col style="width:84px"><col><col class="wide" style="width:90px"><col class="mid" style="width:18%"><col class="wide" style="width:16%"><col class="wide"></colgroup>
+    <thead><tr><th>${zt('合约', 'Contract')}</th><th class="mid">${zt('平仓', 'Closed')}</th><th class="num">${zt('盈亏', 'P/L')}</th><th>${zt('为什么开', 'Why opened')}</th><th class="wide">${zt('把握', 'Confidence')}</th>
+      <th class="mid">${zt('为什么平', 'Why closed')}</th><th class="wide">${zt('犯的错', 'Mistakes')}</th><th class="wide">${zt('学到什么', 'Lesson')}</th></tr></thead>
+    <tbody>${list.map(t => {
+      const o = t.open || {}, c = t.close, e = t.open || t.close, pnl = t.pnl;
+      const all = k => [...new Set(t.closes.flatMap(c => c[k] || []))];   // closed in parts: what was written about any of them
+      return `<tr onclick="dlOpenTrade('${e.id}')"><td><span class="sym">${_aiEsc(e.ticker)}</span>${_aiEsc(e.spread_label || '')}</td><td class="mid">${t.done ? c.close_date || '' : zt('平了一部分', 'In part')}</td>
+        <td class="num ${_dlCls(pnl)}">${_dlMoney(pnl)}</td>${cell(o.one_line_thesis ? _aiEsc(o.one_line_thesis) : words(o.logic_type))}${cell(words(o.confidence), 'wide')}${cell(words(all('close_logic')), 'mid')}${cell(words(all('mistakes_made')), 'wide')}${cell(_aiEsc(all('lesson_learned').join(' ')), 'wide')}</tr>`;
+    }).join('')}</tbody></table></div>`;
+}
 function aiReviewLoad() {
+  _aiReadTable();
+  _aiReviewBtn();
   const out = document.getElementById('aiReviewOut');
   const st = document.getElementById('aiReviewStatus');
-  const btn = document.getElementById('aiReviewBtn');
-  if (!out || out.getAttribute('data-loaded') === '1') return;   // 已显示过就别重复拉
-  fetch('/api/journal/ai_review').then(r => r.json()).then(d => {
+  if (!out || out.dataset.loaded === '1') return;   // 已显示过就别重复拉
+  if (!out.innerHTML) out.innerHTML = '<div class="zempty"><span>' + zt('正在读取…', 'Loading…') + '</span></div>';
+  _tjApi('/api/journal/ai_review').then(d => {
+    if (d.error) throw new Error(d.error);
     if (d && d.cached && d.text) {
-      out.setAttribute('data-loaded', '1');
+      out.dataset.loaded = '1';
       out.innerHTML = _aiFmt(d.text);
-      st.textContent = '基于 ' + (d.n_closed || 0) + ' 笔 · ' + ((d.asof || '').replace('T', ' ').slice(0, 16)) + (d.stale ? ' · ⚠️有新平仓，点重新复盘' : ' · 已存本地');
-      if (btn) btn.textContent = '🔄 重新复盘';
-    } else if (d && !d.error) {
-      st.textContent = '还没生成过 — 点按钮让 AI 复盘';
+      st.textContent = _aiReviewMeta(d);
+    } else {
+      _aiReviewEmpty(zt('还没生成过，点按钮让 AI 复盘', 'No review yet. Click the button to have one written'), _AI_REVIEW_WHAT());
     }
-  }).catch(() => {});
+    _aiReviewBtn();
+  }).catch(e => { _aiReviewEmpty(zt('读不到上次的复盘', 'Could not read the last review'), _aiEsc(e.message)); });
 }
 function aiReview() {
-  const btn = document.getElementById('aiReviewBtn');
   const out = document.getElementById('aiReviewOut');
   const st = document.getElementById('aiReviewStatus');
-  if (!btn) return;
-  btn.disabled = true; btn.textContent = '分析中…';
-  st.textContent = 'Haiku 正在复盘你的交易(约 15 秒)…';
-  out.innerHTML = '';
-  fetch('/api/journal/ai_review', { method: 'POST' })
-    .then(r => r.json())
+  if (!out) return;
+  _aiReviewBtn(true);
+  st.textContent = zt('大约 15 秒', 'About 15 seconds');
+  // the last review stays on screen until the new one is there
+  const fail = why => { st.textContent = zt('没有成功：', 'It did not work: ') + why; };
+  _tjApi('/api/journal/ai_review', { method: 'POST' })
     .then(d => {
-      if (d.error) { st.textContent = '失败: ' + d.error; }
-      else {
-        st.textContent = '基于 ' + (d.n_closed || 0) + ' 笔已平仓 · ' + ((d.asof || '').replace('T', ' ').slice(0, 16)) + ' · 已存本地';
-        out.setAttribute('data-loaded', '1');
-        out.innerHTML = _aiFmt(d.text || '');
-      }
+      if (d.error) { fail(d.error); return; }
+      st.textContent = _aiReviewMeta(d);
+      out.dataset.loaded = '1';
+      out.innerHTML = _aiFmt(d.text || '');
     })
-    .catch(() => { st.textContent = '失败(网络)'; })
-    .finally(() => { btn.disabled = false; btn.textContent = '🔄 重新复盘'; });
+    .catch(e => fail(e.message))
+    .finally(() => _aiReviewBtn());
 }
 function _aiEsc(s) { return (s == null ? '' : String(s)).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+// The text comes as Markdown with a "##" line before each part: one panel a part.
 function _aiFmt(t) {
-  return _aiEsc(t)
-    .replace(/^#### (.*)$/gm, '<div style="color:#e6edf3;font-weight:700;margin:10px 0 4px">$1</div>')
-    .replace(/^### (.*)$/gm, '<h4 style="color:#e6edf3;margin:12px 0 6px">$1</h4>')
-    .replace(/^## (.*)$/gm, '<h3 style="color:#a371f7;margin:18px 0 8px;border-bottom:1px solid #21262d;padding-bottom:4px">$1</h3>')
-    .replace(/\\*\\*(.+?)\\*\\*/g, '<b style="color:#e6edf3">$1</b>')
-    .replace(/^\\s*[-•] (.*)$/gm, '<div style="margin:4px 0 4px 16px;text-indent:-12px">• $1</div>')
-    .replace(/\\n{2,}/g, '<br><br>').replace(/\\n/g, '<br>');
+  const body = s => _aiEsc(s.trim())
+    .replace(/^#{3,4} (.*)$/gm, '<h4>$1</h4>')
+    .replace(/\\*\\*(.+?)\\*\\*/g, '<b>$1</b>')
+    .replace(/^\\s*[-•] (.*)$/gm, '<div class="li">$1</div>')
+    .replace(/(<\\/(?:div|h4)>)\\n+/g, '$1').replace(/\\n{2,}/g, '<br><br>').replace(/\\n/g, '<br>');
+  const parts = String(t || '').split(/^## /m), first = parts.shift().trim();
+  return '<div class="ai-grid">' + (first ? '<div class="zpanel"><div class="b">' + body(first) + '</div></div>' : '') + parts.map(p => {
+    const i = p.indexOf('\\n');
+    return '<section class="zpanel"><div class="zpanel-h">' + _aiEsc(i < 0 ? p : p.slice(0, i)) + '</div><div class="b">' + body(i < 0 ? '' : p.slice(i)) + '</div></section>';
+  }).join('') + '</div>';
 }
 
-// ─── 🤖 AI 持仓新闻分析 ─────────────────────────────────────────────────
-let _posAiData = null;
+// ─── AI 持仓新闻分析 ─────────────────────────────────────────────────
+let _posAiData = null, _posAiTimer = null, _posAiMisses = 0;
+function _posAiAgain(ms) { clearTimeout(_posAiTimer); _posAiTimer = setTimeout(posAiPoll, ms); }      // one poll at a time
 function openPositionsAi() {
   let overlay = document.getElementById('posAiOverlay');
   if (!overlay) {
     overlay = document.createElement('div');
     overlay.id = 'posAiOverlay';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:5000;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center';
+    overlay.className = 'pm-back';
+    overlay.onclick = e => { if (e.target === overlay) overlay.style.display = 'none'; };
     overlay.innerHTML = `
-      <div style="background:#0d1117;border:1px solid #30363d;border-radius:12px;width:min(720px,94vw);max-height:85vh;display:flex;flex-direction:column;box-shadow:0 16px 48px rgba(0,0,0,.6)">
-        <div style="display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid #21262d;flex-wrap:wrap;gap:6px">
-          <span style="font-size:15px;font-weight:700;color:#a371f7">&#129302; AI 持仓新闻分析</span>
-          <span id="posAiStatus" style="font-size:12px;color:#8b949e"></span>
-          <span style="margin-left:auto;display:flex;gap:8px">
-            <button id="posAiRunBtn" onclick="posAiRun()" style="background:#6e40c9;color:#fff;border:none;padding:5px 14px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:700">&#9654; 开始分析</button>
-            <button onclick="document.getElementById('posAiOverlay').style.display='none'" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:5px 12px;border-radius:6px;cursor:pointer;font-size:12px">关闭</button>
-          </span>
-        </div>
-        <div id="posAiFilters" style="display:none;padding:8px 18px;border-bottom:1px solid #21262d;gap:6px;flex-wrap:wrap"></div>
-        <div id="posAiBody" style="flex:1;overflow-y:auto;padding:12px 18px;font-size:13px;color:#e6edf3"></div>
+      <div class="pm" style="width:720px">
+        <div class="pm-h"><b>${zt('持仓新闻', 'News on your positions')}</b><span id="posAiStatus" style="color:var(--text3);font-size:12px"></span><span class="sp"></span>
+          <button class="zb" id="posAiRunBtn" onclick="posAiRun()">${zt('开始分析', 'Start')}</button>
+          <button class="zb icon quiet" onclick="document.getElementById('posAiOverlay').style.display='none'" title="${zt('关闭', 'Close')}"><i class="zi zi-close"></i></button></div>
+        <div id="posAiFilters" style="display:none;padding:8px 16px;border-bottom:1px solid var(--line)"></div>
+        <div id="posAiBody" class="pm-b"></div>
       </div>`;
     document.body.appendChild(overlay);
   }
-  overlay.style.display = 'flex';
+  overlay.style.display = 'block';
   posAiLoad();
 }
-function posAiLoad() {
-  const body = document.getElementById('posAiBody');
-  const st = document.getElementById('posAiStatus');
-  if (!body) return;
-  body.innerHTML = '<div style="color:#8b949e;padding:20px;text-align:center">加载中…</div>';
+// What the pop-up says while there is no result to list.
+function _posAiSay(status, text) {
+  const st = document.getElementById('posAiStatus'), body = document.getElementById('posAiBody');
+  if (st) st.textContent = status;
+  if (body) body.innerHTML = '<div class="pm-wait">' + text + '</div>';
   document.getElementById('posAiFilters').style.display = 'none';
+}
+function _posAiBtn(busy) {
+  const btn = document.getElementById('posAiRunBtn');
+  if (btn) { btn.disabled = busy; btn.textContent = busy ? zt('分析中', 'Working') : zt('重新分析', 'Run again'); }
+}
+function posAiLoad() {
+  if (!document.getElementById('posAiBody')) return;
+  _posAiSay('', zt('正在读', 'Loading'));
   fetch('/api/positions/ai_analysis').then(r => r.json()).then(d => {
     if (d.status === 'running') {
-      st.textContent = '分析中…';
-      body.innerHTML = '<div style="color:#d29922;padding:20px;text-align:center">&#9203; AI 正在并行分析每个持仓的新闻面…<br><span style="font-size:11px;color:#8b949e">通常 30-60 秒, 每个 ticker 一个 agent</span></div>';
-      setTimeout(posAiPoll, 3000);
-      return;
-    }
-    if (d.status === 'done' || d.status === 'cached') {
-      _posAiRender(d, d.status === 'cached');
-    } else {
-      st.textContent = '';
-      body.innerHTML = '<div style="color:#8b949e;padding:30px;text-align:center">点「开始分析」, AI 会读取每个持仓的多空新闻,<br>判断是否有重大催化需要行动。<br><br><span style="font-size:11px">Haiku 模型, 走订阅, 不花 API 额度。</span></div>';
-    }
-  }).catch(() => { body.innerHTML = '<div style="color:#f85149">加载失败</div>'; });
+      _posAiBtn(true);
+      _posAiSay('', zt('正在读每个仓位的新闻，通常要 30 到 60 秒', 'Reading the news on each position, usually 30 to 60 seconds'));
+      _posAiAgain(3000);
+    } else if (d.status === 'done' || d.status === 'cached') _posAiRender(d, d.status === 'cached');
+    else if (d.status === 'error') _posAiFailed(d);
+    else _posAiSay('', zt('AI 会读每个仓位的利好和利空新闻，告诉你要不要动。用的是你在设置里选的 AI。', 'AI reads the good and bad news on each position and says whether to act. It uses the AI you picked in Settings.'));
+  }).catch(() => _posAiSay('', zt('没读到，关掉再打开试试', 'Could not load. Close this and open it again')));
+}
+function _posAiFailed(d) {
+  _posAiBtn(false);
+  _posAiSay('', zt('没分析成：', 'The analysis failed: ') + _aiEsc(zt(d.error || '没有结果', d.error_en || d.error || 'no result')));
 }
 function posAiRun() {
-  const btn = document.getElementById('posAiRunBtn');
-  const body = document.getElementById('posAiBody');
-  const st = document.getElementById('posAiStatus');
-  if (btn) { btn.disabled = true; btn.textContent = '分析中…'; }
-  if (st) st.textContent = '启动并行 agents…';
-  if (body) body.innerHTML = '<div style="color:#d29922;padding:20px;text-align:center">&#9203; 启动中…</div>';
-  document.getElementById('posAiFilters').style.display = 'none';
+  _posAiBtn(true);
+  _posAiSay('', zt('正在读每个仓位的新闻，通常要 30 到 60 秒', 'Reading the news on each position, usually 30 to 60 seconds'));
   fetch('/api/positions/ai_analysis', { method: 'POST' }).then(r => r.json()).then(d => {
-    if (d.status === 'running') {
-      if (st) st.textContent = '分析中…(并行 Haiku agents)';
-      if (body) body.innerHTML = '<div style="color:#d29922;padding:20px;text-align:center">&#9203; AI 正在并行分析每个持仓…<br><span style="font-size:11px;color:#8b949e">通常 30-60 秒</span></div>';
-      setTimeout(posAiPoll, 3000);
-    } else if (d.error) {
-      if (st) st.textContent = '失败';
-      if (body) body.innerHTML = '<div style="color:#f85149;padding:20px">' + _aiEsc(d.error) + '</div>';
-      if (btn) { btn.disabled = false; btn.innerHTML = '&#9654; 重新分析'; }
-    }
-  }).catch(() => {
-    if (st) st.textContent = '网络错误';
-    if (btn) { btn.disabled = false; btn.innerHTML = '&#9654; 重新分析'; }
-  });
+    if (d.status === 'running') _posAiAgain(3000);
+    else _posAiFailed(d);
+  }).catch(() => { _posAiSay('', zt('连不上', 'No connection')); _posAiBtn(false); });
 }
 function posAiPoll() {
   fetch('/api/positions/ai_analysis').then(r => r.json()).then(d => {
-    if (d.status === 'running') { setTimeout(posAiPoll, 3000); return; }
-    if (d.status === 'done') { _posAiRender(d, false); }
-    else {
-      const st = document.getElementById('posAiStatus');
-      const body = document.getElementById('posAiBody');
-      if (st) st.textContent = '完成(有错误)';
-      if (body) body.innerHTML = '<div style="color:#f85149;padding:20px">' + _aiEsc(d.error || '未知错误') + '</div>';
-    }
-    const btn = document.getElementById('posAiRunBtn');
-    if (btn) { btn.disabled = false; btn.innerHTML = '&#9654; 重新分析'; }
-  }).catch(() => setTimeout(posAiPoll, 5000));
+    _posAiMisses = 0;
+    if (d.status === 'running') { _posAiAgain(3000); return; }
+    if (d.status === 'done') { _posAiRender(d, false); _posAiBtn(false); }
+    else _posAiFailed(d);
+  }).catch(() => {
+    if (++_posAiMisses < 5) { _posAiAgain(5000); return; }
+    _posAiMisses = 0;
+    _posAiFailed({ error: '连不上后台', error_en: 'the server does not answer' });
+  });
 }
 // 用 positions 里 underlying 现价 + prev_close 算 {price, pct today}。
 // 兜底找 heatmap scrData(如果加载了),两个源都命中不到就返回 null。
@@ -6486,84 +7508,36 @@ function _posAiPriceOf(ticker) {
 }
 function _posAiRender(d, cached) {
   _posAiData = d;
+  const items = (d.items || []).filter(x => !x.error), failed = (d.items || []).length - items.length;
   const st = document.getElementById('posAiStatus');
-  const btn = document.getElementById('posAiRunBtn');
-  const items = (d.items || []).filter(x => !x.error);
-  const errs = (d.items || []).filter(x => x.error);
-  const asof = (d.asof || '').replace('T', ' ').slice(0, 16);
-  if (st) st.textContent = items.length + ' 个持仓' + (errs.length ? ' · ' + errs.length + ' 失败' : '') + ' · ' + asof + (cached ? ' (缓存)' : '');
-  if (btn) { btn.disabled = false; btn.innerHTML = '&#9654; 重新分析'; }
-  // build filter bar
-  const counts = { all: items.length, take_profit: 0, watch_risk: 0, hold: 0 };
-  for (const it of items) counts[it.action] = (counts[it.action] || 0) + 1;
+  if (st) st.textContent = zt('分析于 ', 'run at ') + (d.asof || '').replace('T', ' ').slice(0, 16) + (failed ? zt('，' + failed + ' 个没读到', ', ' + failed + ' failed') : '');
+  _posAiBtn(false);
+  const n = k => items.filter(x => x.action === k).length;
   const fb = document.getElementById('posAiFilters');
-  const chips = [
-    { key: 'all', label: '全部', color: '#8b949e', n: counts.all },
-    { key: 'take_profit', label: '&#128309; 止盈', color: '#58a6ff', n: counts.take_profit },
-    { key: 'watch_risk', label: '&#128993; 风险', color: '#d29922', n: counts.watch_risk },
-    { key: 'hold', label: '&#128994; 持有', color: '#3fb950', n: counts.hold },
-  ];
-  fb.innerHTML = chips.map(c => {
-    const bg = c.key === 'all' ? c.color + '33' : '#161b22';
-    return '<button data-posai-f="' + c.key + '" style="background:' + bg + ';color:' + c.color + ';border:1px solid ' + c.color + '44;padding:3px 12px;border-radius:14px;cursor:pointer;font-size:12px;font-weight:600">' + c.label + ' <span style="opacity:.7">' + c.n + '</span></button>';
-  }).join('');
-  fb.onclick = function(e) { const b = e.target.closest('[data-posai-f]'); if (b) _posAiFilter(b.getAttribute('data-posai-f')); };
-  fb.style.display = 'flex';
+  fb.innerHTML = '<div class="zseg">' + [['all', zt('全部', 'All'), items.length, ''], ['take_profit', zt('考虑止盈', 'Take profit'), n('take_profit'), 'tp'], ['watch_risk', zt('注意风险', 'Watch the risk'), n('watch_risk'), 'near'], ['hold', zt('继续拿', 'Hold'), n('hold'), 'hold']]
+    .map(c => '<button data-posai-f="' + c[0] + '">' + (c[3] ? '<i class="dot dot-' + c[3] + '"></i>' : '') + c[1] + ' ' + c[2] + '</button>').join('') + '</div>';
+  fb.onclick = e => { const b = e.target.closest('[data-posai-f]'); if (b) _posAiFilter(b.getAttribute('data-posai-f')); };
+  fb.style.display = 'block';
   _posAiFilter('all');
 }
 function _posAiFilter(action) {
   if (!_posAiData) return;
-  // update chip active state
-  document.querySelectorAll('[data-posai-f]').forEach(el => {
-    const k = el.getAttribute('data-posai-f');
-    const isActive = (k === action);
-    el.style.background = isActive ? (k === 'all' ? '#8b949e33' : k === 'take_profit' ? '#58a6ff22' : k === 'watch_risk' ? '#d2992222' : '#3fb95022') : '#161b22';
-    el.style.fontWeight = isActive ? '700' : '600';
-  });
-  const items = (_posAiData.items || []).filter(it => {
-    if (it.error) return action === 'all';
-    return action === 'all' || it.action === action;
-  });
+  document.querySelectorAll('[data-posai-f]').forEach(el => el.classList.toggle('on', el.getAttribute('data-posai-f') === action));
+  const items = (_posAiData.items || []).filter(it => action === 'all' || (!it.error && it.action === action));
   const body = document.getElementById('posAiBody');
-  if (!items.length) { body.innerHTML = '<div style="color:#8b949e;padding:20px;text-align:center">该分类下无结果</div>'; return; }
-  const colors = { bullish: '#3fb950', bearish: '#f85149', neutral: '#8b949e' };
-  const impColors = { high: '#f85149', medium: '#d29922', low: '#8b949e' };
-  const actLabels = { hold: '&#128994; 持有', take_profit: '&#128309; 考虑止盈', watch_risk: '&#128993; 注意风险' };
-  let html = '<div style="display:flex;flex-direction:column;gap:10px">';
-  for (const it of items) {
-    if (it.error) {
-      html += '<div style="background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 14px">'
-        + '<span style="font-weight:700;color:#e6edf3">' + _aiEsc(it.ticker) + '</span>'
-        + ' <span style="color:#f85149;font-size:12px">错误: ' + _aiEsc(it.error) + '</span></div>';
-      continue;
-    }
-    const sentC = colors[it.news_sentiment] || '#8b949e';
-    const impC = impColors[it.impact] || '#8b949e';
-    const act = actLabels[it.action] || it.action || '';
+  if (!items.length) { body.innerHTML = '<div class="pm-wait">' + zt('这一类没有仓位', 'No position in this group') + '</div>'; return; }
+  const news = { bullish: [zt('利好', 'good news'), 'zpos'], bearish: [zt('利空', 'bad news'), 'zneg'], neutral: [zt('中性', 'neutral'), ''] };
+  const impact = { high: zt('影响大', 'high impact'), medium: zt('影响中等', 'medium impact'), low: zt('影响小', 'low impact') };
+  const act = { hold: [zt('继续拿', 'Hold'), 'hold'], take_profit: [zt('考虑止盈', 'Take profit'), 'tp'], watch_risk: [zt('注意风险', 'Watch the risk'), 'near'] };
+  body.innerHTML = items.map(it => {
+    if (it.error) return '<div class="pm-row"><div class="m"><b>' + _aiEsc(it.ticker) + '</b><div>' + zt('没读到：', 'failed: ') + _aiEsc(it.error) + '</div></div></div>';
     // Underlying spot + 今日 %(点开 modal 时的快照,重跑分析 = 新快照)
-    var _q = _posAiPriceOf(it.ticker);
-    var _priceChip = '';
-    if (_q) {
-      var _sign = _q.pct == null ? '' : (_q.pct >= 0 ? '+' : '');
-      var _pctTxt = _q.pct == null ? '' : (' ' + _sign + _q.pct.toFixed(2) + '%');
-      var _pctColor = _q.pct == null ? '#8b949e' : (_q.pct >= 0 ? '#3fb950' : '#f85149');
-      _priceChip = '<span style="font-size:12px;color:#c9d1d9">$' + _q.price.toFixed(2) + '</span>'
-                 + '<span style="font-size:12px;font-weight:700;color:' + _pctColor + '">' + _pctTxt + '</span>';
-    }
-    html += '<div style="background:#161b22;border:1px solid ' + (it.impact === 'high' ? '#f8514944' : '#30363d') + ';border-radius:8px;padding:10px 14px' + (it.impact === 'high' ? ';border-left:3px solid #f85149' : '') + '">'
-      + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">'
-      + '<span style="font-weight:700;font-size:14px;color:#e6edf3">' + _aiEsc(it.ticker) + '</span>'
-      + _priceChip
-      + '<span style="background:' + sentC + '22;color:' + sentC + ';padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600">' + _aiEsc(it.news_sentiment || '') + '</span>'
-      + '<span style="background:' + impC + '22;color:' + impC + ';padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600">影响: ' + _aiEsc(it.impact || '') + '</span>'
-      + '<span style="margin-left:auto;font-size:13px;font-weight:600">' + act + '</span>'
-      + '</div>';
-    if (it.catalyst) html += '<div style="font-size:12px;color:#d29922;margin-bottom:4px">&#9889; ' + _aiEsc(it.catalyst) + '</div>';
-    if (it.reason) html += '<div style="font-size:12px;color:#c9d1d9;line-height:1.5">' + _aiEsc(it.reason) + '</div>';
-    html += '</div>';
-  }
-  html += '</div>';
-  body.innerHTML = html;
+    const q = _posAiPriceOf(it.ticker), s = news[it.news_sentiment] || [_aiEsc(it.news_sentiment || ''), ''], a = act[it.action] || [_aiEsc(it.action || ''), ''];
+    return '<div class="pm-row" style="align-items:flex-start"><div class="m"><b>' + _aiEsc(it.ticker) + '</b> '
+      + (q ? fmtUsd(q.price, 2) + ' <span class="' + gainCls(q.pct) + '">' + (q.pct == null ? '' : fmtPct(q.pct, 2, true)) + '</span>' : '')
+      + (it.catalyst ? '<div style="color:var(--text)">' + _aiEsc(it.catalyst) + '</div>' : '') + (it.reason ? '<div class="mine">' + _aiEsc(it.reason) + '</div>' : '') + '</div>'
+      + '<div class="r"><b><i class="dot dot-' + a[1] + '"></i> ' + a[0] + '</b><br><span class="' + s[1] + '">' + s[0] + '</span>' + zt('，', ', ') + (impact[it.impact] || _aiEsc(it.impact || '')) + '</div></div>';
+  }).join('');
 }
 
 // ─── Daily Decision Log reminders ─────────────────────────────────────────
@@ -6581,6 +7555,13 @@ function _posAiFilter(action) {
 // → we find the matching Decision Log entry and open its drawer here.
 window.addEventListener('message', async (e) => {
   const m = e && e.data;
+  if (m && m.type === 'journal-loaded') {
+    // A failed update reloads the journal too, and the time of the trades must not wipe out what went wrong.
+    const at = String(m.fetched_at || ''), keep = _tjFailedAt && (at === _tjFetched || Date.now() - _tjFailedAt < 60e3);
+    _tjFetched = at;
+    if (!keep) { _tjFailedAt = 0; _tjIdle(); }
+    return;
+  }
   if (!m || m.type !== 'open-decision') return;
   // The drawer is a full-screen position:fixed overlay so it works
   // regardless of which sub-tab is active. Stay on the user's current
@@ -6594,28 +7575,20 @@ window.addEventListener('message', async (e) => {
   if (!_dlEntries || !_dlEntries.length) {
     try { await dlLoad(); } catch (err) { /* surface below */ }
   }
-  // Best-match: same ticker + same open_date.
-  let entry = _dlEntries.find(x =>
-    x._kind === 'open' &&
-    x.ticker === m.ticker &&
-    (m.open_date && x.open_date === m.open_date));
-  // Fallback: same ticker, any leg symbol overlap (catches diff TZ shift)
-  if (!entry && m.symbol) {
-    entry = _dlEntries.find(x =>
-      x._kind === 'open' && x.ticker === m.ticker &&
-      ((x.symbol || '').includes((m.symbol || '').trim())));
-  }
-  // Last fallback: ticker match (newest open)
-  if (!entry) {
-    const matches = _dlEntries.filter(x =>
-      x._kind === 'open' && x.ticker === m.ticker);
-    matches.sort((a, b) => (b.open_at || '').localeCompare(a.open_at || ''));
-    entry = matches[0];
-  }
+  // A trade of the page runs from flat to flat and can hold several orders: the first one opened in that
+  // time with one of its contracts. No guessing beyond that: the newest record of the ticker used to
+  // open instead, and then the notes of another trade were read, or overwritten.
+  const legs = new Set((m.options || []).map(x => x.trim()));
+  const inside = x => { const at = Date.parse(x.open_at); return isNaN(at) || !m.to ? x.open_date === m.open_date : at >= m.from && at <= m.to; };
+  const entry = _dlEntries.filter(x => x._kind === 'open' && inside(x) && (x.symbol || '').split(',').some(y => legs.has(y.trim())))
+    .sort((a, b) => (a.open_at || '').localeCompare(b.open_at || ''))[0];
   if (entry) {
     dlOpenTrade(entry.id);
+  } else if (m.why) {
+    alert(m.why);   // fills are missing, so there is no record either
   } else {
-    alert(`No matching Decision Log entry for ${m.ticker} (${m.open_date}).`);
+    alert(!legs.size ? zt(`${m.ticker} 是股票，决策记录只记期权。`, `${m.ticker} is a stock trade. Decisions keeps records of options only.`)
+      : zt(`决策记录里还没有 ${m.ticker} ${m.open_date} 这笔，先同步一次。`, `Decisions has no record of ${m.ticker} opened ${m.open_date} yet. Sync the records first.`));
   }
 });
 
@@ -6645,31 +7618,83 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 
 // ─── Decision Log ─────────────────────────────────────────────────────────
+// The answer of the server, or an Error that says what went wrong. An error comes as JSON too, and read
+// without a look at the status it passed for an empty list: "no records yet" instead of "could not read".
+async function _tjApi(url, opts) {
+  let r;
+  try { r = await fetch(url, opts); } catch (e) { throw new Error(zt('连不上 ZEUS，确认它还在运行', 'ZEUS does not answer. Is it still running?')); }
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d) throw new Error((d && typeof (d.error || d.detail) === 'string' && (d.error || d.detail)) || zt('服务端出错，HTTP ', 'the server failed, HTTP ') + r.status);
+  return d;
+}
+function _tjFailed(title, why, again) {
+  return '<div class="zempty"><b>' + title + '</b><span>' + _aiEsc(why) + '</span><button class="zb" onclick="' + again + '">' + zt('再试一次', 'Try again') + '</button></div>';
+}
+
 let _dlEntries = [];
 let _dlOptions = {};
 let _dlMerges = new Set();   // "TICKER|open_date" 已合并的组
 
+let _dlMerging = false;
 async function dlMergeToggle(ticker, openDate, merge) {
+  if (_dlMerging) return;   // the second click of a double click would act on rows that are changing
+  _dlMerging = true;
   try {
-    const r = await fetch('/api/journal_merge', {
+    const r = await _tjApi('/api/journal_merge', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ticker: ticker, open_date: openDate, merge: merge}),
-    }).then(x => x.json());
-    if (!r || !r.ok) { alert('合并失败: ' + ((r && r.msg) || '未知')); return; }
+    });
+    if (!r || !r.ok) { alert(zt('没有合并成：', 'Not merged: ') + ((r && r.msg) || '?')); return; }
     await dlLoad();   // 重同步后重新拉取 entries + merges 并重渲染
-  } catch (e) { alert('合并失败: ' + e); }
+    const n = r.sync && r.sync.put_aside;
+    if (n) alert(zt(`合成一笔以后只能留一份记录，另外 ${n} 份写过的先收起来了。拆开后会自动回来。`,
+      `One trade keeps one record, so ${n} other with your notes ${n === 1 ? 'was' : 'were'} put aside. Split the trade to get ${n === 1 ? 'it' : 'them'} back.`));
+  } catch (e) { alert(zt('没有合并成：', 'Not merged: ') + e.message); }
+  finally { _dlMerging = false; }
 }
 let _dlFilter = { status: 'pending', kind: 'all' };
+let _dlOpenId = null;      // the trade in the detail pane
+let _dlShown = [];         // ids in the list, in the order shown
 
+// From the width on at which side panels work (data-zside) the trade is beside the list; on a narrower
+// window it covers the page.
+const _dlWide = window.matchMedia('(min-width: 760px)');
+function _dlDocked() { return _tjSub === 'decisions' && _dlWide.matches; }
+function _dlDock() {
+  document.getElementById('tab-journal').classList.toggle('dl-docked', _dlDocked());
+}
+_dlWide.addEventListener('change', () => {
+  if (_tjSub !== 'decisions') return;
+  _dlDock();
+  // an unsaved form stays on screen whatever the width
+  if (!_dlWide.matches && !_dlDrawerDirty) document.getElementById('dl-overlay').style.display = 'none';
+  if (_dlWide.matches) _dlAutoOpen();
+});
+
+// Beside the list there is always a trade open: the one being written, else the one that took its
+// place in the list after it was saved, else the first.
+let _dlLastIdx = 0;
+function _dlAutoOpen() {
+  if (!_dlDocked()) return;
+  const ov = document.getElementById('dl-overlay');
+  document.getElementById('dl-body').classList.toggle('alone', !_dlShown.length && !(_dlDrawerDirty && _dlOpenId));
+  if (_dlDrawerDirty && _dlOpenId) { ov.style.display = 'block'; return; }
+  if (!_dlShown.length) { ov.style.display = 'none'; _dlOpenId = null; return; }
+  if (_dlOpenId && _dlShown.includes(_dlOpenId) && ov.style.display === 'block') return;
+  dlOpenTrade(_dlShown.includes(_dlOpenId) ? _dlOpenId : _dlShown[Math.min(_dlLastIdx, _dlShown.length - 1)]);
+}
+
+let _dlLoadNo = 0;
 async function dlLoad() {
-  const lv = document.getElementById('dl-list');
-  lv.innerHTML = '<div style="text-align:center;padding:40px;color:#8b949e">Loading...</div>';
+  const lv = document.getElementById('dl-list'), mine = ++_dlLoadNo;
+  if (!_dlEntries.length) lv.innerHTML = '<div class="zempty"><span>' + zt('正在读取…', 'Loading…') + '</span></div>';
   try {
     const [optsR, listR, mergeR] = await Promise.all([
-      fetch('/api/journal_entries/options').then(r => r.json()),
-      fetch('/api/journal_entries/list?status=all').then(r => r.json()),
-      fetch('/api/journal_merges').then(r => r.json()).catch(() => ({merges: []})),
+      _tjApi('/api/journal_entries/options'),
+      _tjApi('/api/journal_entries/list?status=all'),
+      _tjApi('/api/journal_merges').catch(() => ({merges: []})),
     ]);
+    if (mine !== _dlLoadNo) return;   // asked again meanwhile: an older answer must not come last
     _dlOptions = optsR;
     _dlEntries = listR.entries || [];
     _dlMerges = new Set((mergeR.merges || []).map(m => (m[0] + '|' + m[1])));
@@ -6677,7 +7702,10 @@ async function dlLoad() {
     _dlUpdateFilterPills();
     dlRender();
   } catch (e) {
-    lv.innerHTML = '<div style="color:#f85149">Error: ' + e.message + '</div>';
+    if (mine !== _dlLoadNo) return;
+    // what was read before stays on screen, with the reason above it
+    if (_dlEntries.length) document.getElementById('dl-status').textContent = zt('列表没有更新：', 'The list is not up to date: ') + e.message;
+    else lv.innerHTML = _tjFailed(zt('记录读不出来', 'Could not read the records'), e.message, 'dlLoad()');
   }
 }
 
@@ -6698,15 +7726,43 @@ function _dlUpdateBadge() {
   }
 }
 
+const _dlClosedAt = c => c.cluster_close_at || c.close_date || '';
+function _dlTrades() {
+  // One row per trade_id, newest first. A position can be closed in several steps, each with a record
+  // of its own: closes has them all in order, close the last, done says whether nothing is left,
+  // and pnl is what all of them brought in.
+  const tradeMap = {};
+  for (const e of _dlEntries) {
+    const slot = tradeMap[e.trade_id] || (tradeMap[e.trade_id] = { open: null, closes: [] });
+    if (e._kind === 'close') slot.closes.push(e); else slot.open = e;
+  }
+  for (const t of Object.values(tradeMap)) {
+    t.closes.sort((a, b) => _dlClosedAt(a).localeCompare(_dlClosedAt(b)));
+    t.close = t.closes[t.closes.length - 1];
+    t.done = !!t.close && t.closes.every(c => c.trade_closed !== false);
+    const known = t.closes.filter(c => typeof c.net_pnl === 'number');
+    t.pnl = known.length ? known.reduce((n, c) => n + c.net_pnl, 0) : null;
+    t.gone = t.closes.reduce((n, c) => n + (c.quantity || 0), 0);   // spreads closed so far
+  }
+  return Object.values(tradeMap).sort((a, b) =>
+    ((b.open || b.close)?.open_at || '').localeCompare((a.open || a.close)?.open_at || ''));
+}
+
 function _dlUpdateFilterPills() {
+  const all = _dlTrades(), n = { all: all.length, pending: all.filter(_dlIsPending).length };
+  n.completed = n.all - n.pending;
   ['pending','completed','all'].forEach(s => {
     const el = document.getElementById('dl-st-' + s);
-    if (el) el.classList.toggle('active', _dlFilter.status === s);
+    if (!el) return;
+    el.classList.toggle('active', _dlFilter.status === s);
+    el.querySelector('.n').textContent = all.length ? n[s] : '';
   });
   ['all','active','closed'].forEach(k => {
     const el = document.getElementById('dl-k-' + k);
     if (el) el.classList.toggle('active', _dlFilter.kind === k);
   });
+  // one Chinese word for both, and the dictionary has it in lower case for another page
+  document.querySelectorAll('#dl-toolbar .w').forEach(el => { el.textContent = zt('全部', 'All'); });
 }
 
 function dlSetFilter(key, val) {
@@ -6715,101 +7771,83 @@ function dlSetFilter(key, val) {
   dlRender();
 }
 
+function _dlMoney(v, d) {
+  if (v == null || isNaN(v)) return '—';
+  const r = Math.abs(v).toLocaleString('en-US', {minimumFractionDigits: d || 0, maximumFractionDigits: d || 0});
+  return (v < 0 && Number(r.replace(/,/g, '')) !== 0 ? '-$' : '$') + r;
+}
+const _dlCls = v => v > 0.004 ? 'zpos' : v < -0.004 ? 'zneg' : '';
+
 function dlRender() {
   const lv = document.getElementById('dl-list');
   const search = (document.getElementById('dl-search')?.value || '').trim().toUpperCase();
-
-  // Collapse OPEN+CLOSE entries into one row per trade_id
-  const tradeMap = {};   // trade_id → {open, close}
-  for (const e of _dlEntries) {
-    const slot = tradeMap[e.trade_id] || (tradeMap[e.trade_id] = {});
-    slot[e._kind] = e;
-  }
-  let trades = Object.values(tradeMap);
-  // Sort by open_at desc
-  trades.sort((a, b) => {
-    const ax = (a.open || a.close)?.open_at || '';
-    const bx = (b.open || b.close)?.open_at || '';
-    return bx.localeCompare(ax);
-  });
-
-  // Filters
-  if (_dlFilter.kind === 'active') trades = trades.filter(t => !t.close);
-  if (_dlFilter.kind === 'closed') trades = trades.filter(t => !!t.close);
-  if (_dlFilter.status === 'pending')   trades = trades.filter(t => _dlIsPending(t));
-  if (_dlFilter.status === 'completed') trades = trades.filter(t => !_dlIsPending(t));
-  if (search) trades = trades.filter(t => ((t.open || t.close)?.ticker || '').toUpperCase().includes(search));
-
-  if (!trades.length) {
-    lv.innerHTML = '<div style="text-align:center;padding:40px;color:#8b949e">No trades match. Click Sync to backfill from TastyTrade.</div>';
-    return;
-  }
-  let h = '<div style="color:#8b949e;font-size:11px;margin-bottom:8px">Showing <b style="color:#e6edf3">' + trades.length + '</b> of ' + Object.keys(tradeMap).length + ' trades</div>';
-
-  // 同票同天可合并:统计每个 (ticker,open_date) 未合并的单数(≥2 才给「合并」)
+  let trades = _dlTrades();
+  // 同票同天可合并:统计每个 (ticker,open_date) 未合并的单数(≥2 才给「合并」)。Merging takes all orders
+  // of the day, so those a filter hides count too.
   const mergeable = {};
   trades.forEach(t => { const e = t.open || t.close; const mk = (e.ticker || '') + '|' + (e.open_date || ''); if (!_dlMerges.has(mk)) mergeable[mk] = (mergeable[mk] || 0) + 1; });
 
-  for (const t of trades) {
-    const e = t.open || t.close;
-    const closed = !!t.close;
-    const openFilled = t.open?.status === 'completed';
-    const closeFilled = !t.close || t.close.status === 'completed';
+  // Filters
+  if (_dlFilter.kind === 'active') trades = trades.filter(t => !t.done);
+  if (_dlFilter.kind === 'closed') trades = trades.filter(t => t.done);
+  if (_dlFilter.status === 'pending')   trades = trades.filter(t => _dlIsPending(t));
+  if (_dlFilter.status === 'completed') trades = trades.filter(t => !_dlIsPending(t));
+  if (search) trades = trades.filter(t => ((t.open || t.close)?.ticker || '').toUpperCase().includes(search));
+  _dlShown = trades.map(t => t.open?.id || t.close?.id);
 
-    const lifecycleBadge = closed
-      ? '<span style="background:#21262d;color:#8b949e;border:1px solid #30363d;font-size:10px;font-weight:700;padding:2px 8px;border-radius:3px">🔒 CLOSED</span>'
-      : '<span style="background:#d2992222;color:#d29922;border:1px solid #d2992266;font-size:10px;font-weight:700;padding:2px 8px;border-radius:3px">🟢 ACTIVE</span>';
-
-    const dirColor = e.direction === 'BULL' ? '#3fb950'
-                   : e.direction === 'BEAR' ? '#f85149'
-                   : e.direction === 'NEUTRAL' ? '#d29922' : '#8b949e';
-    const dirBadge = e.direction
-      ? `<span style="background:${dirColor}22;color:${dirColor};border:1px solid ${dirColor}44;font-size:10px;font-weight:700;padding:1px 6px;border-radius:3px">${e.direction}</span>` : '';
-    const stratBadge = e.strategy
-      ? `<span style="color:#8b949e;font-size:10px;background:#21262d;border:1px solid #30363d;padding:1px 6px;border-radius:3px">${e.strategy}</span>` : '';
-    const qty = e.quantity ? `×${e.quantity}` : '';
-    const label = e.spread_label || (e.symbol || '').split(',')[0];
-    const dateStr = closed ? `${e.open_date} → ${t.close.close_date}` : e.open_date;
-    const pnl = closed && typeof t.close.net_pnl === 'number'
-      ? ` <span style="color:${t.close.net_pnl>=0?'#3fb950':'#f85149'};font-weight:700">${t.close.net_pnl>=0?'+':''}$${t.close.net_pnl.toFixed(0)}</span>`
-      : '';
-
-    // Two-step fill indicator: open ✓/○ + (if closed) close ✓/○
-    const oMark = openFilled ? '✓' : '○';
-    const cMark = !t.close ? '' : (closeFilled ? '✓' : '○');
-    const fillStyle = (mark) => mark === '✓' ? 'color:#3fb950' : 'color:#d29922';
-    const fillHtml = closed
-      ? `<span style="font-size:11px"><span style="${fillStyle(oMark)}">${oMark} open</span> · <span style="${fillStyle(cMark)}">${cMark} close</span></span>`
-      : `<span style="font-size:11px"><span style="${fillStyle(oMark)}">${oMark} open</span></span>`;
-
-    // The clickable id: prefer the open entry id (stable since open exists for every trade)
-    const targetId = t.open?.id || t.close?.id;
-    const rowClass = _dlIsPending(t) ? 'pending' : 'completed';
-    // 同票同天合并/拆开按钮
-    const mk = (e.ticker || '') + '|' + (e.open_date || '');
-    let mergeBtn = '';
-    if (_dlMerges.has(mk)) {
-      mergeBtn = `<button onclick="event.stopPropagation();dlMergeToggle('${e.ticker}','${e.open_date}',false)" title="拆开:恢复成当天分开的多单" style="background:#21262d;border:1px solid #30363d;color:#d29922;font-size:10px;padding:2px 7px;border-radius:3px;cursor:pointer">⛓ 已合并·拆开</button>`;
-    } else if ((mergeable[mk] || 0) >= 2) {
-      mergeBtn = `<button onclick="event.stopPropagation();dlMergeToggle('${e.ticker}','${e.open_date}',true)" title="把 ${e.ticker} ${e.open_date} 当天分开开的 ${mergeable[mk]} 单合并成一单(可拆开)" style="background:#1f6feb22;border:1px solid #1f6feb66;color:#58a6ff;font-size:10px;padding:2px 7px;border-radius:3px;cursor:pointer">🔗 合并${mergeable[mk]}单</button>`;
-    }
-    h += `<div class="dl-row ${rowClass}" onclick="dlOpenTrade('${targetId}')">
-      ${lifecycleBadge}
-      ${dirBadge}
-      <div style="font-weight:700;color:#58a6ff;min-width:55px">${e.ticker}</div>
-      <div style="color:#e6edf3;font-size:12px;font-weight:600">${label} ${qty}</div>
-      ${stratBadge}
-      <div style="color:#8b949e;font-size:11px;flex:1;text-align:right">${dateStr}${pnl}</div>
-      ${mergeBtn}
-      ${fillHtml}
-    </div>`;
+  if (!trades.length) {
+    const none = !_dlEntries.length, done = !none && !search && _dlFilter.status === 'pending';
+    lv.innerHTML = '<div class="zempty"><i class="zi l zi-' + (done ? 'check' : 'list') + '"></i><b>'
+      + (none ? zt('还没有记录', 'No records yet') : done ? zt('都写完了', 'Everything is written') : zt('没有符合筛选的交易', 'No trades match these filters')) + '</b><span>'
+      + (none ? zt('每笔成交会变成一条记录，用来写下为什么开、为什么平。点右上角「同步记录」生成。', 'Every trade becomes a record where you write why you opened and closed it. Click “Sync records” at the top right to create them.')
+        : done ? zt('新成交同步进来以后会排在这里。', 'New trades will line up here after the next sync.') : '') + '</span></div>';
+    _dlAutoOpen();
+    return;
   }
-  lv.innerHTML = h;
+
+  const rows = trades.map((t, i) => {
+    const e = t.open || t.close, id = _dlShown[i];
+    const needOpen = t.open?.status === 'pending', needClose = t.closes.some(c => c.status === 'pending');
+    const todo = needOpen && needClose ? zt('开仓、平仓', 'Both') : needOpen ? zt('开仓', 'Entry') : needClose ? zt('平仓', 'Exit') : '';
+    const part = t.close && !t.done;
+    const label = _aiEsc(e.spread_label || (e.symbol || '').split(',')[0]) + (e.quantity ? ' ×' + e.quantity : '')
+      + (part ? zt(`，平了 ${+t.gone.toFixed(2)}`, `, ${+t.gone.toFixed(2)} closed`) : '');
+    const mk = (e.ticker || '') + '|' + (e.open_date || '');
+    let merge = '';
+    if (_dlMerges.has(mk)) {
+      merge = `<button class="dl-merge" onclick="event.stopPropagation();dlMergeToggle('${e.ticker}','${e.open_date}',false)" title="${zt('恢复成当天分开的几单', 'Back to the separate orders of that day')}">${zt('拆开', 'Split')}</button>`;
+    } else if ((mergeable[mk] || 0) >= 2) {
+      merge = `<button class="dl-merge" onclick="event.stopPropagation();dlMergeToggle('${e.ticker}','${e.open_date}',true)" title="${zt('把当天分开下的单合成一笔，可以再拆开', 'Join the orders of that day into one trade; you can split it again')}">${zt('合并 ' + mergeable[mk] + ' 单', 'Merge ' + mergeable[mk])}</button>`;
+    }
+    const pnl = t.pnl;
+    return `<tr data-id="${id}" class="${id === _dlOpenId ? 'on' : ''}" onclick="dlPick('${id}')">
+      <td title="${_aiEsc(e.ticker)} ${label}"><span class="sym">${_aiEsc(e.ticker)}</span>${merge}${label}</td>
+      <td class="wide">${_aiEsc(e.strategy || '')}</td>
+      <td class="mid">${e.open_date || ''}</td>
+      <td class="wide">${t.done ? (t.close.close_date || '') : '—'}</td>
+      <td class="num ${pnl == null ? '' : _dlCls(pnl)}"${part ? ` title="${zt('已经平掉的部分，其余还在持仓', 'The part closed so far; the rest is still held')}"` : ''}>${pnl == null ? (t.close ? '—' : zt('持仓中', 'Open')) : _dlMoney(pnl)}</td>
+      <td class="st">${todo || '<i class="zi s zi-check"></i>'}</td>
+    </tr>`;
+  }).join('');
+  const top = lv.scrollTop;
+  lv.innerHTML = `<table class="dl-t"><colgroup><col><col class="wide" style="width:110px"><col class="mid" style="width:92px"><col class="wide" style="width:100px"><col style="width:76px"><col style="width:96px"></colgroup>
+    <thead><tr><th>${zt('合约', 'Contract')}</th><th class="wide">${zt('策略', 'Strategy')}</th><th class="mid">${zt('开仓', 'Opened')}</th><th class="wide">${zt('平仓', 'Closed')}</th>
+      <th class="num">${zt('盈亏', 'P/L')}</th><th>${zt('还没写', 'To write')}</th></tr></thead><tbody>${rows}</tbody></table>`;
+  lv.scrollTop = top;
+  _dlAutoOpen();
+}
+
+// A click in the list. With the list still on screen another trade can be picked while the form has
+// edits, so the question of closing it is asked here too.
+async function dlPick(id) {
+  if (id === _dlOpenId && document.getElementById('dl-overlay').style.display === 'block') return;
+  if (!await _dlLeave()) return;
+  dlOpenTrade(id);
 }
 
 function _dlIsPending(t) {
   if (t.open && t.open.status === 'pending') return true;
-  if (t.close && t.close.status === 'pending') return true;
+  if (t.closes.some(c => c.status === 'pending')) return true;
   return false;
 }
 
@@ -6826,181 +7864,429 @@ function dlSubTab(name) {
 }
 
 // ─── Events top-level tab (Earnings + Econ calendar) ────────────────────
-let _eventsLoaded = false;
+let _evData = null;          // the last answer of /api/calendar_events
+let _evBusySince = 0;        // when the running fetch started, 0 = none
+let _evErr = '';             // why the last fetch failed
+let _evAuto = false;         // the last fetch was the page's own try, not the button
+let _evPast = false;         // also show the past weeks of this month
+let _evItems = [];           // what the tooltips read: data-ev-i on a name points here
+
+function _evEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+}
+// The date on this computer's clock. toISOString() is UTC: it marked tomorrow as today every evening in the US.
+function _evIso(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+// The day the calendar stands on. A US day is over when it is over both here and in New York: at 00:30 in
+// Shanghai Wall Street still trades yesterday's date, and its after-close reports are still to come.
+function _evToday() {
+  const now = new Date(), here = _evIso(now);
+  let ny = here;
+  try { ny = now.toLocaleDateString('en-CA', {timeZone: 'America/New_York'}); } catch (e) {}
+  return _evDate(ny < here ? ny : here);
+}
+function _evDate(iso) { const q = String(iso).split('-'); return new Date(+q[0], q[1] - 1, +q[2]); }
+function _evAdd(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+function _evLoc() { return zeusLang() === 'en' ? 'en-US' : 'zh-CN'; }
+function _evDay(iso) { return _evDate(iso).toLocaleDateString(_evLoc(), {month: 'short', day: 'numeric'}); }
+function _evDayDow(iso) { return _evDate(iso).toLocaleDateString(_evLoc(), {weekday: 'short', month: 'short', day: 'numeric'}); }
+
+// The sources split one release into several rows ("Inflation Rate MoM", "Core Inflation Rate YoY", …).
+// One line a release: [what the title starts with or holds, its name, the row whose figures stand for it]
+function _evMacroNames() {
+  return [
+    [/non ?farm|^nfp|unemployment rate/i, zt('非农就业', 'Jobs report'), /payroll/i],
+    [/inflation rate|^cpi/i, zt('CPI 通胀', 'CPI inflation'), /^inflation rate yoy/i],
+    [/fomc day 1/i, zt('FOMC 第一天', 'FOMC day 1')],
+    [/interest rate|fomc day 2/i, zt('美联储利率决议', 'Fed rate decision'), /interest rate/i],
+    [/fomc minutes/i, zt('FOMC 纪要', 'FOMC minutes')],
+    [/powell|fed chair|press conference/i, zt('美联储主席讲话', 'Fed chair speaks')],
+    [/pce|personal income|personal spending/i, zt('PCE 物价', 'PCE prices'), /^core pce/i],
+    [/gdp/i, zt('GDP 增速', 'GDP growth'), /growth/i],
+    [/ppi|producer price/i, zt('PPI 生产者物价', 'PPI producer prices'), /^ppi/i],
+    [/retail sales/i, zt('零售销售', 'Retail sales')],
+    [/ism manufacturing/i, zt('ISM 制造业', 'ISM manufacturing')],
+    [/ism services|ism non/i, zt('ISM 服务业', 'ISM services')],
+    [/jolt/i, zt('JOLTS 职位空缺', 'JOLTS job openings')],
+    [/michigan/i, zt('密歇根消费者信心', 'Michigan sentiment')],
+    [/consumer confidence/i, zt('消费者信心', 'Consumer confidence')],
+    [/existing home/i, zt('成屋销售', 'Existing home sales')],
+    [/new home/i, zt('新屋销售', 'New home sales')],
+    [/housing starts|building permits/i, zt('新屋开工', 'Housing starts'), /housing starts/i],
+    [/durable goods/i, zt('耐用品订单', 'Durable goods orders')],
+    [/jobless claims/i, zt('初请失业金', 'Jobless claims')],
+    [/^adp/i, zt('ADP 就业', 'ADP employment')],
+    [/triple wit/i, zt('三巫日', 'Triple witching')],
+    [/opec/i, zt('OPEC+ 会议', 'OPEC+ meeting')],
+  ];
+}
+// TradingView sends bare numbers; Finviz's already carry their unit
+function _evFig(title, v) {
+  if (v == null || v === '') return '—';
+  if (isNaN(Number(v))) return String(v);
+  const u = /mom|yoy|qoq|rate|spending|income/i.test(title) ? '%' : /payroll/i.test(title) ? 'K' : /jolt|home sales|housing starts|permits/i.test(title) ? 'M' : '';
+  return String(v) + u;
+}
+function _evEps(v) {          // Nasdaq writes a loss as ($0.12)
+  const t = String(v == null ? '' : v).trim(), loss = t.match(/^[(](.+)[)]$/);
+  return loss ? '-' + loss[1] : t;
+}
+function _evSess(s, short) {
+  return s === 'BMO' ? zt('开盘前', 'Before open') : s === 'AMC' ? zt('收盘后', 'After close') : s === 'DMH' ? zt('盘中', 'During the day')
+    : short ? zt('时间未定', 'No time yet') : zt('公司还没公布时间', 'no time published yet');
+}
+
+function _evKey(t) { return String(t || '').toUpperCase().replace(/[./ ]/g, '-'); }   // BRK.B, BRK/B and BRK-B are one stock
+function _evHeld() {          // ticker → its open positions; shares alone give an empty list
+  const out = {}, d = typeof RAW_DATA !== 'undefined' ? RAW_DATA : {};
+  (d.strategies || []).forEach(st => {
+    const k = _evKey(st.underlying);
+    if (k) (out[k] = out[k] || []).push(st);
+  });
+  (d.equities || []).forEach(eq => { const k = _evKey(eq.symbol); if (k && eq.quantity !== 0 && !out[k]) out[k] = []; });
+  return out;
+}
+
+// One object a day: {earn: [...], macro: [...]}, from the calendar's feeds and the positions on this page
+function _evModel(p) {
+  const days = {}, held = _evHeld(), seen = {};
+  const at = d => days[d] || (days[d] = {earn: [], macro: []});
+  const today = _evIso(_evToday());
+  let sessions = false;
+  (p.earnings_past || []).concat(p.earnings || []).forEach(e => {
+    const k = _evKey(e.ticker);
+    if (e.date >= today) seen[k] = true;      // a report earlier this month says nothing about the next one
+    if (e.session && e.session !== '--') sessions = true;
+    at(e.date).earn.push(Object.assign({}, e, {held: held[k] || null}));
+  });
+  // a stock you hold that is not on the watchlist: Positions knows its report date
+  Object.keys(held).forEach(tk => {
+    const st = held[tk].find(x => x.earnings_date);
+    if (!st || seen[tk]) return;
+    const session = {BTO: 'BMO', BMO: 'BMO', AMC: 'AMC'}[st.earnings_time] || '--';   // tastytrade writes BTO, before the open
+    if (session !== '--') sessions = true;
+    at(st.earnings_date).earn.push({ticker: st.underlying, date: st.earnings_date, session: session, held: held[tk]});
+  });
+  const names = _evMacroNames();
+  const rows = (p.econ || []).map(e => {
+    const n = names.find(x => x[0].test(e.title || ''));
+    return {e: e, name: n ? n[1] : e.title, lead: n && n[2]};
+  });
+  rows.forEach(r => {
+    const day = at(r.e.date);
+    let g = day.macro.find(x => x.name === r.name);
+    if (!g) { g = {name: r.name, date: r.e.date, time: r.e.time_local || '', rows: [], est: true}; day.macro.push(g); }
+    if (!r.e.estimated) g.est = false;
+    if (r.e.time_local && r.e.time_local < g.time) g.time = r.e.time_local;
+    if (r.lead && r.lead.test(r.e.title)) g.rows.unshift(r.e); else g.rows.push(r.e);
+  });
+  const order = {BMO: 0, DMH: 1, AMC: 2};
+  const rank = e => (e.session in order ? order[e.session] : 3);
+  Object.keys(days).forEach(d => {
+    days[d].earn.sort((a, b) => rank(a) - rank(b) || (b.held ? 1 : 0) - (a.held ? 1 : 0) || a.ticker.localeCompare(b.ticker));
+    days[d].macro.sort((a, b) => a.time.localeCompare(b.time));
+  });
+  return {days: days, sessions: sessions};
+}
+
+// What a report means for the options you hold on that stock: are they still open when it comes out?
+function _evCross(e) {
+  const after = [], before = [];
+  (e.held || []).forEach(st => (st.expirations || [st.expiration]).forEach(x => {
+    if (!x) return;
+    const open = x > e.date || (x === e.date && e.session !== 'AMC');
+    const list = open ? after : before;
+    if (list.indexOf(x) < 0) list.push(x);
+  }));
+  const say = l => l.sort().map(_evDay).join(zt('、', ', '));
+  if (after.length) return {warn: true, text: zt(`期权 ${say(after)}到期，会经过这次财报`, `Your options expire ${say(after)}, after this report`)};
+  if (before.length) return {warn: false, text: zt(`期权 ${say(before)}到期，在财报之前`, `Your options expire ${say(before)}, before this report`)};
+  return null;
+}
 
 async function eventsLoad() {
-  if (_eventsLoaded) return;
-  const view = document.getElementById('evCalPane');
-  view.innerHTML = '<div style="text-align:center;color:#8b949e;padding:60px">Loading events…</div>';
+  _evDraw();                            // the dates and your positions are on this page already
+  if (_evBusySince) return;
+  let r;
   try {
-    const r = await fetch('/api/calendar_events').then(r => r.json());
-    _eventsLoaded = true;
-    _eventsRender(r);
+    r = await fetch('/api/calendar_events').then(x => { if (!x.ok) throw new Error('HTTP ' + x.status); return x.json(); });
   } catch (e) {
-    view.innerHTML = `<div style="color:#f85149;padding:20px">Failed to load: ${e.message}</div>`;
+    _evErr = e.message; _evAuto = false; _evDraw();
+    return;
+  }
+  if (_evBusySince) return;             // the button was pressed meanwhile
+  _evData = r;
+  _evDraw();
+  // Nothing cached: fetch once by itself, one try a day. After that it waits for the button.
+  if (r.fetched_at && (r.earnings || []).length) return;
+  const today = _evIso(_evToday());
+  let tried = null;
+  try { tried = localStorage.getItem('zeusEvAutoTry'); localStorage.setItem('zeusEvAutoTry', today); } catch (e) {}
+  if (tried !== today) eventsRefresh(true);
+}
+
+async function eventsRefresh(auto) {
+  if (_evBusySince) return;
+  _evBusySince = Date.now(); _evErr = ''; _evAuto = auto === true;
+  _evDraw();
+  const tick = setInterval(() => {
+    const el = document.getElementById('evStatus');
+    if (el) el.textContent = _evStatus().text;
+  }, 1000);
+  try {
+    const res = await fetch('/api/calendar_events/refresh', {method: 'POST'});
+    const r = await res.json().catch(() => ({error: 'HTTP ' + res.status}));      // an error page is not JSON
+    if (!res.ok || r.error) throw new Error(r.error || r.detail || ('HTTP ' + res.status));
+    _evData = r;
+  } catch (e) {
+    _evErr = e.message;
+  } finally {
+    clearInterval(tick);
+    _evBusySince = 0;
+    _evDraw();
   }
 }
 
-async function eventsRefresh() {
-  const btn = document.getElementById('events-refresh-btn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Refreshing… (~5-10s)'; }
-  try {
-    const r = await fetch('/api/calendar_events/refresh', {method: 'POST'}).then(r => r.json());
-    _eventsRender(r);
-  } catch (e) {
-    const view = document.getElementById('evCalPane');
-    view.insertAdjacentHTML('afterbegin',
-      `<div style="background:#3a1f1f;color:#f85149;padding:8px 12px;border-radius:4px;margin-bottom:10px">Refresh failed: ${e.message}</div>`);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '🔄 Refresh'; }
+function _evStatus() {
+  const p = _evData || {}, n = (p.earnings || []).length;
+  if (_evBusySince) {
+    const sec = Math.round((Date.now() - _evBusySince) / 1000);
+    return {text: zt(`正在取三个月的财报和宏观日期，已 ${sec} 秒，一般 5 到 10 秒`, `Fetching three months of earnings and macro dates: ${sec} s so far, usually 5 to 10 s`)};
   }
+  const later = _evAuto ? zt('，今天不会再自动取', '; it will not try again by itself today') : '';
+  if (_evErr) return {warn: true, text: zt(`取数失败：${_evErr}。点「刷新」再试${later}。`, `Could not fetch the calendar: ${_evErr}. Press Refresh to try again${later}.`)};
+  if (!p.fetched_at && !n) return {text: ''};
+  if (p.earnings_universe_size === 0) return {warn: true, text: zt('自选清单是空的，所以只有持仓的财报。在 data/watchlist.txt 里加代码，再点「刷新」。', 'The watchlist is empty, so only your positions have earnings here. Add tickers to data/watchlist.txt and press Refresh.')};
+  if (!n) return {warn: true, text: p.earnings_error
+    ? zt(`没取到财报日期（${p.earnings_error}）。点「刷新」再试${later}。`, `No earnings dates came back (${p.earnings_error}). Press Refresh to try again${later}.`)
+    : zt('这三个月里没有查到自选或持仓股票的财报。', 'No report of your watchlist or positions was found in these three months.')};
+  const gap = _evGap(p), said = gap ? [gap] : [];
+  if (p.econ_error) said.push({warn: true, text: zt(`宏观预测这次没取到（${p.econ_error}），日期来自官方日程和上一次取数。`, `No macro forecasts this time (${p.econ_error}); the dates are from the official schedules and the last good fetch.`)});
+  return said.length ? {warn: said.some(s => s.warn), text: said.map(s => s.text).join(zt('', ' '))} : null;
+}
+
+// Nasdaq's answer is per day. What it did not give this time is named: which days, and from when the dates shown are.
+function _evGap(p) {
+  const g = p.earnings_gap;
+  if (!g) return null;
+  const why = String(p.earnings_error || '').replace(/^Nasdaq: /, '');
+  const at = iso => _evWhen(new Date(iso)), kept = _evDays(g.kept), missing = _evDays(g.missing);
+  if (g.all && !g.kept.length) return g.yahoo_at      // a network Nasdaq always refuses: today's dates from elsewhere are no fault
+    ? {warn: true, text: zt(`Nasdaq 和 Yahoo 都没给财报日期（${why}）。现在是选股页记下的日期，和 Yahoo ${at(g.yahoo_at)}给的。`, `Neither Nasdaq nor Yahoo gave earnings dates (${why}). These are the Picker's, and Yahoo's of ${at(g.yahoo_at)}.`)}
+    : {warn: false, text: zt(`Nasdaq 没给财报日期（${why}），现在用的是选股页和 Yahoo 的日期。`, `Nasdaq gave no earnings dates (${why}); these are the Picker's and Yahoo's.`)};
+  const said = [];          // the line may be cut off at its end, so the reason comes last
+  if (g.all) said.push(zt(`Nasdaq 这次没回应，它的日期是${at(g.kept_at)}取到的。`, `Nasdaq did not answer; its dates are from ${at(g.kept_at)}.`));
+  else if (kept) said.push(zt(`Nasdaq 这次没给${kept}的财报，显示的是${at(g.kept_at)}取到的。`, `Nasdaq gave nothing for ${kept}; those dates are from ${at(g.kept_at)}.`));
+  if (missing) said.push(zt(`${missing}的财报还没取到过，可能有缺。`, `Nothing yet for ${missing}: reports may be missing.`));
+  return {warn: true, text: said.join(zt('', ' ')) + zt(`原因：${why}。`, ` Reason: ${why}.`)};
+}
+
+// "Jan 5, Jan 7 to Jan 12": a weekend does not break a run
+function _evDays(list) {
+  const runs = [];
+  (list || []).forEach(d => {
+    const run = runs[runs.length - 1];
+    const gap = run ? Math.round((_evDate(d) - _evDate(run[1])) / 864e5) : 0;
+    if (run && (gap === 1 || (gap === 3 && _evDate(d).getDay() === 1))) run[1] = d; else runs.push([d, d]);
+  });
+  const few = runs.slice(0, 3).map(([a, b]) => a === b ? _evDay(a) : zt(`${_evDay(a)}到${_evDay(b)}`, `${_evDay(a)} to ${_evDay(b)}`));
+  return few.join(zt('、', ', ')) + (runs.length > 3 ? zt('等几天', ' and other days') : '');
+}
+
+function _evWhen(at) {
+  const hm = at.toLocaleTimeString(_evLoc(), {hour: '2-digit', minute: '2-digit', hour12: false});
+  return _evIso(at) === _evIso(new Date()) ? zt(`今天 ${hm}`, `today ${hm}`) : _evDay(_evIso(at)) + ' ' + hm;
+}
+
+function _evDraw() {
+  const view = document.getElementById('evCalPane');
+  if (!view) return;
+  const keep = ['.ev-cal-months', '.ev-next'].map(q => { const el = view.querySelector(q); return el ? el.scrollTop : 0; });
+  _eventsRender(_evData || {});
+  ['.ev-cal-months', '.ev-next'].forEach((q, i) => { const el = view.querySelector(q); if (el) el.scrollTop = keep[i]; });
 }
 
 function _eventsRender(p) {
   const view = document.getElementById('evCalPane');
-  if (!p || (!p.fetched_at && !(p.earnings || []).length && !(p.econ || []).length)) {
-    view.innerHTML = `<div style="padding:60px;text-align:center;color:#8b949e">
-      <div style="font-size:36px">📭</div>
-      <div style="margin-top:14px">No cached data yet. Click <b>Refresh</b> to fetch this + next 2 months.</div>
-      <button id="events-refresh-btn" onclick="eventsRefresh()"
-        style="margin-top:18px;background:#1f6feb;color:#fff;border:none;padding:8px 18px;border-radius:6px;cursor:pointer;font-weight:700">🔄 Refresh</button>
+  const today = _evToday(), m = _evModel(p), st = _evStatus(), busy = _evBusySince > 0;
+  evHideTip();
+  _evItems = [];
+  _evDrawnFor = _evIso(today);
+  const note = t => `<span class="note">${t}</span>`;
+  const info = [];
+  if (p.fetched_at) {
+    const at = new Date(p.fetched_at), when = _evWhen(at);
+    const age = Math.floor((Date.now() - at) / 864e5);      // it refreshes itself once a day: two days old means that failed
+    info.push(age >= 2 ? `<span class="note ev-old">${zt(`更新于${when}，${age} 天前`, `Updated ${when}, ${age} days ago`)}</span>` : note(zt(`更新于${when}`, `Updated ${when}`)));
+    if (!st || !st.warn) {        // a warning gets their room: which days are missing matters more
+      info.push(note(zt(`自选 ${p.earnings_universe_size || 0} 只`, `${p.earnings_universe_size || 0} watchlist stocks`)));
+      info.push(note(zt(`财报 ${(p.earnings || []).length} 条，宏观 ${(p.econ || []).length} 条`, `${(p.earnings || []).length} earnings, ${(p.econ || []).length} macro rows`)));
+    }
+  }
+  info.push(note(zt('时间为美东', 'Times are US Eastern')));
+  if ((p.earnings || []).some(e => e.estimated)) info.push(`<span class="note"><span class="ev-earn ev-est">${zt('虚线', 'Dotted')}</span>${zt('：日期是预计，公司还没确认', ': estimated, not confirmed by the company')}</span>`);
+  if (!m.sessions && (p.earnings || []).length) info.push(note(zt('来源没有给盘前还是盘后', 'The source does not say before or after the session')));
+  const hasPast = _evIso(_evMonday(new Date(today.getFullYear(), today.getMonth(), 1))) < _evIso(_evMonday(today));
+  // Only the contents are replaced. The side panel itself stays: a redraw while you drag its edge would break that off.
+  const fresh = !view.querySelector('.ev-next');
+  if (fresh) view.innerHTML = `
+    <div class="ztool"></div>
+    <div class="ev-cal-body">
+      <div class="ev-cal-months"></div>
+      <aside class="ev-next" data-zside="events-next" data-zside-name="接下来两周|Next two weeks" data-zside-w="348" data-zside-min="320" data-zside-max="560"></aside>
     </div>`;
-    return;
-  }
-
-  // Group both feeds by date.
-  const byDate = {};   // 'YYYY-MM-DD' → {earnings: [...], econ: [...]}
-  const ensure = (d) => byDate[d] || (byDate[d] = {earnings: [], econ: []});
-  for (const e of (p.earnings || [])) ensure(e.date).earnings.push(e);
-  for (const e of (p.econ || []))     ensure(e.date).econ.push(e);
-
-  const fetchedHuman = p.fetched_at ? new Date(p.fetched_at).toLocaleString() : '—';
-  const econErr = p.econ_error
-    ? `<div style="color:#d29922;font-size:11px;margin-bottom:8px">⚠ econ feed error: ${p.econ_error}</div>` : '';
-
-  // Three-month grid: this month + next 2 months, side-by-side.
-  const today = new Date();
-  const m1 = new Date(today.getFullYear(), today.getMonth(), 1);
-  const m2 = new Date(today.getFullYear(), today.getMonth() + 1, 1);
-  const m3 = new Date(today.getFullYear(), today.getMonth() + 2, 1);
-
-  view.innerHTML = `
-    <div style="display:flex;align-items:center;gap:14px;margin-bottom:14px;padding:10px 14px;background:#161b22;border:1px solid #30363d;border-radius:6px">
-      <button id="events-refresh-btn" onclick="eventsRefresh()"
-        style="background:#1f6feb;color:#fff;border:none;padding:7px 16px;border-radius:4px;cursor:pointer;font-weight:700;font-size:12px">🔄 Refresh</button>
-      <span style="color:#8b949e;font-size:11px">Last refresh: <b style="color:#e6edf3">${fetchedHuman}</b></span>
-      <span style="color:#8b949e;font-size:11px">Earnings universe: <b style="color:#e6edf3">${p.earnings_universe_size || '—'}</b> tickers</span>
-      <span style="color:#8b949e;font-size:11px">📊 ${(p.earnings||[]).length} earnings · 🌐 ${(p.econ||[]).length} high-impact econ</span>
-    </div>
-    ${econErr}
-    <div class="ev-cal-months">
-      ${_renderMonthGrid(m1, byDate, today)}
-      ${_renderMonthGrid(m2, byDate, today)}
-      ${_renderMonthGrid(m3, byDate, today)}
-    </div>
-  `;
+  view.querySelector('.ztool').innerHTML = `
+      <button id="events-refresh-btn" class="zb${busy ? ' ev-busy' : ''}" onclick="eventsRefresh()"${busy ? ' disabled' : ''}><i class="zi zi-refresh"></i>刷新</button>
+      ${hasPast ? `<button class="zb" aria-pressed="${_evPast}" onclick="evTogglePast()"><i class="zi zi-history"></i>本月过去的周</button>` : ''}
+      ${st ? `<span id="evStatus" class="ev-status${st.warn ? ' err' : ''}" title="${_evEsc(st.text)}">${_evEsc(st.text)}</span>` : '<span class="sp"></span>'}
+      ${info.join('')}`;
+  view.querySelector('.ev-cal-months').outerHTML = _evGrid(m, today);
+  view.querySelector('.ev-next').innerHTML = _evNext(m, today);
+  if (fresh && window.zeusSide) zeusSide.scan();
 }
+// A page left open overnight: a new day moves the mark and takes the dates the server fetched meanwhile
+let _evDrawnFor = '';
+setInterval(() => {
+  const pane = document.getElementById('evCalPane');
+  if (!document.hidden && pane && pane.offsetParent !== null && _evDrawnFor && _evDrawnFor !== _evIso(_evToday())) eventsLoad();
+}, 60000);
+function evTogglePast() { _evPast = !_evPast; _evDraw(); }
+function _evMonday(d) { return _evAdd(d, -((d.getDay() + 6) % 7)); }
 
-function _renderMonthGrid(monthDate, byDate, today) {
-  const year = monthDate.getFullYear();
-  const month = monthDate.getMonth();
-  const monthName = monthDate.toLocaleDateString(undefined, {month:'long', year:'numeric'});
-  const dow = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  const firstDay = new Date(year, month, 1).getDay();          // 0=Sun
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const todayKey = today.toISOString().slice(0, 10);
-
-  let cells = '';
-  // Leading blanks
-  for (let i = 0; i < firstDay; i++) cells += `<div class="ev-cal-blank"></div>`;
-  // Real cells
-  for (let d = 1; d <= daysInMonth; d++) {
-    const key = `${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-    const data = byDate[key] || {earnings: [], econ: []};
-    const isToday = key === todayKey;
-    const isPast = key < todayKey;
-    const isWeekend = ((firstDay + d - 1) % 7) === 0 || ((firstDay + d - 1) % 7) === 6;
-    cells += _renderDayCell(d, data, isToday, isPast, isWeekend);
+// Weeks from this one to the end of the month after next, which is as far as the feeds go
+function _evGrid(m, today) {
+  const todayKey = _evIso(today);
+  const end = new Date(today.getFullYear(), today.getMonth() + 3, 0);
+  const first = _evMonday(_evPast ? new Date(today.getFullYear(), today.getMonth(), 1) : today);
+  const last = _evAdd(_evMonday(end), 6);
+  let cells = '', wknd = false;
+  for (let d = first; d <= last; d = _evAdd(d, 1)) {
+    const key = _evIso(d), dow = d.getDay(), weekend = dow === 0 || dow === 6;
+    const data = (d <= end && m.days[key]) || {earn: [], macro: []};
+    if (weekend && (data.earn.length || data.macro.length)) wknd = true;
+    // the month's name stands on its first weekday: a weekend column has no room for it
+    const named = !weekend && (+d === +first || d.getDate() === 1 || (dow === 1 && d.getDate() <= 3));
+    const cls = ['ev-cal-day'];
+    if ((d.getMonth() - today.getMonth() + 12) % 2) cls.push('ev-cal-alt');
+    if (key === todayKey) cls.push('ev-cal-today');
+    if (key < todayKey || d > end) cls.push('ev-cal-past');
+    if (weekend) cls.push('ev-cal-weekend');
+    const month = d.toLocaleDateString(_evLoc(), {month: 'short'});
+    cells += `<div class="${cls.join(' ')}" data-d="${key}">
+      <div class="ev-cal-daynum">${named ? `<b>${month}</b>` : ''}${d.getDate()}${key === todayKey && !weekend ? zt(' 今天', ' Today') : ''}</div>
+      ${_evCell(data, m.sessions)}</div>`;
   }
-
-  return `<div class="ev-cal-month">
-    <div class="ev-cal-month-title">${monthName}</div>
-    <div class="ev-cal-grid">
-      ${dow.map(d => `<div class="ev-cal-dow">${d}</div>`).join('')}
-      ${cells}
-    </div>
+  const dow = [0, 1, 2, 3, 4, 5, 6].map(i => _evAdd(first, i).toLocaleDateString(_evLoc(), {weekday: i < 5 || wknd ? 'short' : 'narrow'}));
+  return `<div class="ev-cal-months${wknd ? ' ev-wknd' : ''}">
+    <div class="ev-cal-dows">${dow.map(x => `<div class="ev-cal-dow">${x}</div>`).join('')}</div>
+    <div class="ev-cal-grid">${cells}</div>
   </div>`;
 }
 
-function _renderDayCell(day, data, isToday, isPast, isWeekend) {
-  const sessClass = (s) => s === 'BMO' ? 'ev-bmo' : s === 'AMC' ? 'ev-amc' : 'ev-other';
-  // Earnings: store full payload as data-* on the chip; sup shows BMO/AMC
-  // or "TBD" so the user knows when Nasdaq just hasn't published the
-  // session — not a render bug, that's the company's filing.
-  const earnHtml = data.earnings.map(e => {
-    const payload = encodeURIComponent(JSON.stringify(e));
-    const supText = (e.session === '--') ? 'TBD' : e.session;
-    return `<div class="ev-earn ${sessClass(e.session)}" data-ev-earn="${payload}"
-      onmouseenter="evShowEarnTip(this, event)" onmousemove="evMoveTip(event)" onmouseleave="evHideTip()"
-      >${e.ticker}<sup style="font-size:7px;margin-left:1px;opacity:.7">${supText}</sup></div>`;
-  }).join('');
-  const econHtml = data.econ.map(e => {
-    const payload = encodeURIComponent(JSON.stringify(e));
-    return `<div class="ev-econ" data-ev-econ="${payload}"
-      onmouseenter="evShowEconTip(this, event)" onmousemove="evMoveTip(event)" onmouseleave="evHideTip()"
-      >⚡ ${_truncEvent(e.title)} <span style="opacity:.6">${e.time_local}</span></div>`;
-  }).join('');
-  const cellClasses = ['ev-cal-day'];
-  if (isToday) cellClasses.push('ev-cal-today');
-  if (isPast) cellClasses.push('ev-cal-past');
-  if (isWeekend) cellClasses.push('ev-cal-weekend');
-  return `<div class="${cellClasses.join(' ')}">
-    <div class="ev-cal-daynum">${day}</div>
-    ${econHtml}
-    ${earnHtml ? `<div class="ev-earn-row">${earnHtml}</div>` : ''}
-  </div>`;
+function _evTipOn(kind, item) {
+  _evItems.push(item);
+  return `data-ev-i="${_evItems.length - 1}" onmouseenter="evShow${kind}Tip(this, event)" onmousemove="evMoveTip(event)" onmouseleave="evHideTip()"`;
+}
+function _evName(e) {
+  // a tap has no hover, so on a touch screen it shows the tooltip instead of leaving the page
+  const link = window.matchMedia && matchMedia('(hover: hover)').matches ? ` data-ta-tk="${_evEsc(e.ticker)}"` : '';
+  return `<span class="ev-earn${e.held ? ' ev-held' : ''}${e.estimated ? ' ev-est' : ''}"${link} ${_evTipOn('Earn', e)}>${_evEsc(e.ticker)}</span>`;
+}
+function _evCell(data, sessions) {
+  let h = data.macro.map(g => `<div class="ev-econ" ${_evTipOn('Econ', g)}>${_evEsc(g.name)} <span class="t">${g.est ? zt('预计', 'estimated') : _evEsc(g.time)}</span></div>`).join('');
+  const groups = [];
+  data.earn.forEach(e => {
+    const label = _evSess(e.session, true), g = groups[groups.length - 1];
+    if (g && g.label === label) g.names.push(_evName(e)); else groups.push({label: label, names: [_evName(e)]});
+  });
+  // words instead of colors: "Before open  JPM  WFC". When no report has a time, the toolbar says it once.
+  groups.forEach(g => { h += `<div class="ev-sess">${sessions ? `<span class="ev-sess-l">${g.label}</span>` : ''}${g.names.join('')}</div>`; });
+  return h;
 }
 
-function _truncEvent(s) {
-  return s.length > 24 ? s.slice(0, 22) + '…' : s;
+// The next two weeks as a list, then the later reports of stocks you hold
+function _evNext(m, today) {
+  const from = _evIso(today), to = _evIso(_evAdd(today, 14));
+  const dates = Object.keys(m.days).sort();
+  const soon = dates.filter(d => d >= from && d <= to);
+  const away = d => {
+    const n = Math.round((_evDate(d) - _evDate(from)) / 864e5);
+    return n === 0 ? zt('今天', 'today') : n === 1 ? zt('明天', 'tomorrow') : zt(`${n} 天后`, `in ${n} days`);
+  };
+  const est = (e, t) => e.estimated ? zt(`${t}（预计）`, `${t} (est.)`) : t;
+  const cross = e => { const c = _evCross(e); return c ? `<span class="w${c.warn ? '' : ' plain'}">${c.text}</span>` : ''; };
+  let nE = 0, nM = 0, h = '';
+  soon.forEach(d => {
+    const x = m.days[d];
+    nE += x.earn.length; nM += x.macro.length;
+    h += `<div class="ev-nd">${_evDayDow(d)}<span>${away(d)}</span></div>`;
+    x.macro.forEach(g => {
+      const r = g.rows[0];
+      const fig = r.forecast != null ? zt(`预测 ${_evFig(r.title, r.forecast)}`, `est. ${_evFig(r.title, r.forecast)}`)
+        : r.previous != null ? zt(`前值 ${_evFig(r.title, r.previous)}`, `prev. ${_evFig(r.title, r.previous)}`) : '';
+      h += `<div class="ev-nr" ${_evTipOn('Econ', g)}><span class="n">${_evEsc(g.name)}</span><span class="s">${_evEsc(fig)}</span><span class="v">${g.est ? zt('预计', 'estimated') : _evEsc(g.time)}</span></div>`;
+    });
+    // names the source says nothing more about share one line, and so does a crowded day in earnings season
+    const others = x.earn.filter(e => !e.held), crowd = others.length > 8;
+    const bare = crowd ? others : others.filter(e => !e.name && !e.eps_forecast && (!m.sessions || e.session === '--'));
+    x.earn.filter(e => bare.indexOf(e) < 0).forEach(e => {
+      h += `<div class="ev-nr"><span class="n">${_evName(e)}<span class="co">${_evEsc(e.name || '')}</span></span>`
+        + `<span class="s">${est(e, m.sessions ? _evSess(e.session, true) : zt('财报', 'Earnings'))}</span><span class="v">${e.eps_forecast ? 'EPS ' + _evEsc(_evEps(e.eps_forecast)) : ''}</span>${cross(e)}</div>`;
+    });
+    const lines = {};
+    bare.forEach(e => { const k = m.sessions && crowd ? _evSess(e.session, true) : zt('财报', 'Earnings'); (lines[k] = lines[k] || []).push(_evName(e)); });
+    Object.keys(lines).forEach(k => { h += `<div class="ev-nb"><span class="ev-sess-l">${k}</span>${lines[k].join('')}</div>`; });
+  });
+  const none = !_evData || (!_evData.fetched_at && !(_evData.earnings || []).length);   // nothing came yet: that is not "no events"
+  if (!soon.length) h = `<div class="zempty">${_evBusySince || (!_evData && !_evErr) ? zt('正在取日历…', 'Fetching the calendar…') : none ? zt('还没有日历数据，点「刷新」取三个月的财报和宏观日期。', 'No calendar data yet; press Refresh to fetch three months of earnings and macro dates.') : zt('接下来两周没有自选和持仓的财报，也没有重要的宏观数据。', 'No earnings for your watchlist or positions in the next two weeks, and no major macro data.')}</div>`;
+  const count = soon.length ? `<span>${zt(`财报 ${nE}，宏观 ${nM}`, `${nE} earnings, ${nM} macro`)}</span>` : '';
+  let later = '';
+  dates.filter(d => d > to).forEach(d => m.days[d].earn.filter(e => e.held).forEach(e => {
+    later += `<div class="ev-nr"><span class="n">${_evName(e)}<span class="co">${_evEsc(e.name || '')}</span></span><span class="s">${est(e, _evDayDow(d))}</span><span class="v">${away(d)}</span>${cross(e)}</div>`;
+  }));
+  return `<h3>${zt('接下来两周', 'Next two weeks')}${count}</h3>${h}`
+    + (later ? `<h3 style="margin-top:12px">${zt('两周以后，持仓的财报', 'Later: reports of stocks you hold')}</h3><div style="padding:6px 0 12px">${later}</div>` : '');
 }
 
 // ─── Tooltip ──────────────────────────────────────────────────────────
 // Floating div that follows the mouse. Earnings tooltip kicks off an
 // async quote fetch (cached per session) and patches the price line in
 // when it arrives.
-const _evQuoteCache = new Map();   // ticker → {price, change, changePct} or 'loading' or 'error'
+const _evQuoteCache = new Map();   // ticker → {price, change, changePct, at} or 'loading' or 'error'
 
 function _evTip() { return document.getElementById('ev-tooltip'); }
 
 function evShowEconTip(el, event) {
-  let e;
-  try { e = JSON.parse(decodeURIComponent(el.dataset.evEcon)); } catch (_) { return; }
-  const tip = _evTip();
+  const g = _evItems[+el.dataset.evI];
+  if (!g) return;
+  const tip = _evTip(), src = [...new Set(g.rows.map(r => r.source === 'hardcoded' ? r.estimated ? zt('按往年规律推算，官方还没公布日期', 'worked out from past years; no official date yet')
+    : /triple wit/i.test(r.title) ? zt('交易所到期规则', 'exchange expiration rules') : zt(`官方日程，${(_evData || {}).macro_checked || ''} 核对`, `official schedule, checked ${(_evData || {}).macro_checked || ''}`) : (r.source || 'TradingView')))];
+  const has = k => g.rows.some(r => r[k] != null), actual = has('actual');
   tip.innerHTML = `
-    <div class="ev-tt-title">⚡ ${e.title}</div>
-    <div class="ev-tt-row">${e.date} · <b>${e.time_local}</b> local</div>
-    <div class="ev-tt-row">forecast <b>${e.forecast || '—'}</b> · prev <b>${e.previous || '—'}</b>${e.actual ? ` · actual <b>${e.actual}</b>` : ''}</div>
-    <div class="ev-tt-row" style="font-size:10px;margin-top:4px;color:#666">High-impact ${e.country || 'USD'} · source: ${e.source || 'TradingView'}</div>
-  `;
+    <div class="ev-tt-title">${_evEsc(g.name)}</div>
+    <div class="ev-tt-row">${_evDayDow(g.date)}${g.est ? zt('（预计）', ' (estimated)') : ''}${g.time ? ` <b>${_evEsc(g.time)}</b> ${zt('美东', 'ET')}` : ''}</div>
+    ${/fomc day 1/i.test(g.rows[0].title) ? `<div class="ev-tt-row">${zt('会议第一天，没有决议。第二天 14:00 公布。', 'First day of the meeting, no decision yet. It comes the next day at 14:00.')}</div>` : ''}
+    ${has('forecast') || has('previous') || actual ? `<table><tr><th></th><th>${zt('预测', 'Forecast')}</th><th>${zt('前值', 'Previous')}</th>${actual ? `<th>${zt('公布', 'Actual')}</th>` : ''}</tr>
+    ${g.rows.map(r => `<tr><td>${_evEsc(r.title)}</td><td>${_evEsc(_evFig(r.title, r.forecast))}</td><td>${_evEsc(_evFig(r.title, r.previous))}</td>${actual ? `<td>${_evEsc(_evFig(r.title, r.actual))}</td>` : ''}</tr>`).join('')}</table>` : ''}
+    <div class="ev-tt-note">${zt('来源', 'Source')}: ${_evEsc(src.join(', '))}</div>`;
   tip.style.display = 'block';
   evMoveTip(event);
 }
 
 function evShowEarnTip(el, event) {
-  let e;
-  try { e = JSON.parse(decodeURIComponent(el.dataset.evEarn)); } catch (_) { return; }
-  const tip = _evTip();
-  const sessLabel = e.session === '--'
-    ? '<span style="color:#8b949e">time TBD (not published)</span>'
-    : `<b>${e.session}</b> ${e.session === 'BMO' ? '(before open)' : e.session === 'AMC' ? '(after close)' : ''}`;
+  const e = _evItems[+el.dataset.evI];
+  if (!e) return;
+  const tip = _evTip(), c = _evCross(e);
   // Build with placeholder for quote — patch in when fetched.
   tip.innerHTML = `
-    <div class="ev-tt-title">${e.ticker}${e.name ? ` <span style="color:#8b949e;font-weight:400">${e.name}</span>` : ''}</div>
-    <div class="ev-tt-row">${e.date} · ${sessLabel}</div>
-    <div class="ev-tt-row">EPS est <b>${e.eps_forecast || '—'}</b>${e.fiscal_quarter ? ` · ${e.fiscal_quarter}` : ''}</div>
-    <div class="ev-tt-row" id="ev-tt-quote" style="margin-top:4px">price <b>loading…</b></div>
-  `;
+    <div class="ev-tt-title" data-tk="${_evEsc(e.ticker)}">${_evEsc(e.ticker)}${e.name ? ` <span>${_evEsc(e.name)}</span>` : ''}</div>
+    <div class="ev-tt-row">${_evDayDow(e.date)}, <b>${_evSess(e.session)}</b></div>
+    ${e.estimated ? `<div class="ev-tt-row">${e.other_date ? zt(`日期没定：另一个来源写的是 ${_evDay(e.other_date)}`, `Not settled: another source says ${_evDay(e.other_date)}`) : zt('日期和时段是预计，公司还没确认', 'Date and session are estimates; the company has not confirmed them')}</div>` : ''}
+    <div class="ev-tt-row">${zt('预期 EPS', 'EPS estimate')} <b>${_evEsc(_evEps(e.eps_forecast) || '—')}</b>${e.fiscal_quarter ? ` (${_evEsc(e.fiscal_quarter)})` : ''}</div>
+    <div class="ev-tt-row" id="ev-tt-quote">${zt('现价', 'Price')} <b>…</b></div>
+    ${c ? `<div class="ev-tt-row${c.warn ? ' ev-warn' : ''}">${c.text}</div>` : e.held ? `<div class="ev-tt-row">${zt('你有这只股票的持仓', 'You hold this stock')}</div>` : ''}
+    ${e.source ? `<div class="ev-tt-note">${zt('日期来源', 'Date from')}: ${_evEsc(e.source)}</div>` : ''}`;
   tip.style.display = 'block';
   evMoveTip(event);
   _evFetchQuote(e.ticker);
@@ -7015,26 +8301,31 @@ function evMoveTip(event) {
   const rect = tip.getBoundingClientRect();
   const maxX = window.innerWidth - rect.width - 10;
   const maxY = window.innerHeight - rect.height - 10;
-  tip.style.left = Math.min(x, maxX) + 'px';
-  tip.style.top  = Math.min(y, maxY) + 'px';
+  tip.style.left = Math.max(10, Math.min(x, maxX)) + 'px';
+  tip.style.top  = Math.max(10, Math.min(y, maxY)) + 'px';
 }
 
 function evHideTip() {
   const tip = _evTip();
-  tip.style.display = 'none';
+  if (tip) tip.style.display = 'none';
 }
+// Clicking a ticker opens its chart page and the mouse never leaves the name, so the tooltip is closed
+// here. On a touch screen the tap itself opens the tooltip; a tap anywhere else closes it.
+document.addEventListener('click', ev => {
+  const t = ev.target && ev.target.closest ? ev.target : null;
+  if (!t || !t.closest('[data-ev-i]') || t.closest('[data-ta-tk]')) evHideTip();
+}, true);
 
 async function _evFetchQuote(ticker) {
   const cached = _evQuoteCache.get(ticker);
-  if (cached && cached !== 'error') {
-    if (cached !== 'loading') _evPaintQuote(ticker, cached);
-    return;
-  }
+  if (cached === 'loading') return;
+  // half a minute, as on the server: a price kept until the page closed could be hours old
+  if (cached && cached !== 'error' && Date.now() - cached.at < 30000) { _evPaintQuote(ticker, cached); return; }
   _evQuoteCache.set(ticker, 'loading');
   try {
-    const r = await fetch('/api/quote_simple?symbol=' + encodeURIComponent(ticker)).then(r => r.json());
+    const r = await fetch('/api/quote_simple?symbol=' + encodeURIComponent(_evKey(ticker))).then(r => r.json());
     if (r.error) throw new Error(r.error);
-    _evQuoteCache.set(ticker, r);
+    _evQuoteCache.set(ticker, Object.assign(r, {at: Date.now()}));
     _evPaintQuote(ticker, r);
   } catch (e) {
     _evQuoteCache.set(ticker, 'error');
@@ -7047,22 +8338,21 @@ function _evPaintQuote(ticker, q) {
   if (tip.style.display === 'none') return;
   // Only paint if the tooltip is currently for this ticker
   const titleEl = tip.querySelector('.ev-tt-title');
-  if (!titleEl || !titleEl.textContent.startsWith(ticker)) return;
+  if (!titleEl || titleEl.dataset.tk !== ticker) return;
   const row = document.getElementById('ev-tt-quote');
   if (!row) return;
   if (!q) {
-    row.innerHTML = '<span style="color:#8b949e">price unavailable</span>';
+    row.textContent = zt('没有报价', 'No quote');
     return;
   }
-  const sign = q.changePct >= 0 ? '+' : '';
-  const cls = q.changePct >= 0 ? 'ev-tt-up' : 'ev-tt-down';
-  row.innerHTML = `price <b>$${q.price.toFixed(2)}</b> <span class="${cls}">${sign}${q.change.toFixed(2)} (${sign}${q.changePct.toFixed(2)}%)</span>`;
+  const up = q.changePct >= 0, sign = up ? '+' : '-';
+  row.innerHTML = `${zt('现价', 'Price')} <b>$${q.price.toFixed(2)}</b> <span class="${up ? 'ev-tt-up' : 'ev-tt-down'}">${sign}$${Math.abs(q.change).toFixed(2)} (${sign}${Math.abs(q.changePct).toFixed(2)}%)</span>`;
 }
 
 async function dlStatsLoad(filters) {
   /* Fetch full stats payload. Optional filters: {from, to, strategy, direction, ticker}. */
   const view = document.getElementById('dl-stats-view');
-  view.innerHTML = '<div style="text-align:center;color:#8b949e;padding:60px">Loading stats…</div>';
+  view.innerHTML = '<div style="text-align:center;color:#a6acc4;padding:60px">Loading stats…</div>';
   // Persist current filter selections so the filter bar can pre-fill after re-render
   _dlCurrentFilters = filters || {};
   const qs = new URLSearchParams();
@@ -7093,7 +8383,7 @@ async function dlStatsLoad(filters) {
 function _dlStatsRender(p) {
   const view = document.getElementById('dl-stats-view');
   if (p.n_trades === 0) {
-    view.innerHTML = `<div style="text-align:center;color:#8b949e;padding:60px">
+    view.innerHTML = `<div style="text-align:center;color:#a6acc4;padding:60px">
       <div style="font-size:36px">📭</div>
       <div style="margin-top:14px">No closed trades yet — close a position to see stats here.</div>
     </div>`;
@@ -7128,62 +8418,56 @@ function _dlStatsRender(p) {
 }
 
 // ─ Screenshot strip + capture flow ───────────────────────────────────────
-function _dlScreenshotsStrip(open, close) {
-  /* Render thumbnails for any saved screenshots on either side. The
-     dataset model: each entry has a `screenshots: [{filename, caption,
-     added_at}]` list — files served at
+function _dlScreenshotsStrip(entries) {
+  /* Thumbnails of the saved screenshots of all its entries: each has
+     `screenshots: [{filename, caption, added_at}]`, served at
      /api/journal_entries/<entry_id>/screenshot/<filename>. */
   const items = [];
-  for (const e of [open, close]) {
-    if (!e || !Array.isArray(e.screenshots)) continue;
-    for (const s of e.screenshots) {
-      items.push({...s, entry_id: e.id});
-    }
+  for (const e of entries) {
+    for (const s of (e && Array.isArray(e.screenshots) ? e.screenshots : [])) items.push({...s, entry_id: e.id});
   }
-  if (!items.length) {
-    return `<div class="dl-readonly" style="margin-bottom:10px;font-size:11px;color:#8b949e">
-      📸 No screenshots yet — click <b>Capture chart</b> at the top to save the
-      TradingView view with your annotations.
-    </div>`;
-  }
-  // Sort newest-first
-  items.sort((a, b) => (b.added_at || '').localeCompare(a.added_at || ''));
-  return `<div class="stats-card" style="margin-bottom:10px">
-    <div class="stats-card-title">📸 Screenshots <span style="font-weight:400;text-transform:none;color:#8b949e">(${items.length})</span></div>
-    <div style="display:flex;gap:6px;overflow-x:auto;padding:2px 0">
-      ${items.map(s => `<div style="position:relative;flex-shrink:0">
+  if (!items.length) return '';
+  items.sort((a, b) => (b.added_at || '').localeCompare(a.added_at || ''));   // newest first
+  return `<div class="dl-more"><h4>${zt('截图', 'Screenshots')}</h4><div class="dl-shots">
+      ${items.map(s => `<div>
         <a href="/api/journal_entries/${s.entry_id}/screenshot/${s.filename}" target="_blank" rel="noopener">
-          <img src="/api/journal_entries/${s.entry_id}/screenshot/${s.filename}"
-               title="${(s.caption || '').replace(/"/g,'&quot;')} · ${s.added_at || ''}"
-               style="height:80px;border:1px solid #30363d;border-radius:4px;display:block">
-        </a>
-        <button onclick="_dlDeleteScreenshot('${s.entry_id}','${s.filename}')"
-                title="Delete screenshot"
-                style="position:absolute;top:2px;right:2px;background:rgba(0,0,0,0.7);color:#f85149;border:none;border-radius:50%;width:18px;height:18px;cursor:pointer;font-size:10px">×</button>
+          <img src="/api/journal_entries/${s.entry_id}/screenshot/${s.filename}" alt="" title="${_aiEsc(s.caption || '').replace(/"/g, '&quot;')} ${s.added_at || ''}"></a>
+        <button class="zb icon" onclick="_dlDeleteScreenshot('${s.entry_id}','${s.filename}')" title="${zt('删掉截图', 'Delete screenshot')}"><i class="zi s zi-trash"></i></button>
       </div>`).join('')}
-    </div>
-  </div>`;
+    </div></div>`;
+}
+
+// A picture was added or deleted: only the strip is drawn again. Opening the whole trade again would
+// throw away what is typed in the form and not saved yet.
+async function _dlShotsRefresh(entryId) {
+  const r = await _tjApi('/api/journal_entries/' + entryId);
+  const mine = _dlEntries.find(x => x.id === entryId), box = document.getElementById('dl-shots');
+  if (!r.entry || !mine) return;
+  mine.screenshots = r.entry.screenshots;
+  const shown = _dlEntries.find(x => x.id === _dlOpenId);
+  if (!box || !shown || shown.trade_id !== mine.trade_id) return;   // another trade was opened meanwhile
+  box.innerHTML = _dlScreenshotsStrip(_dlEntries.filter(x => x.trade_id === mine.trade_id));
 }
 
 async function dlCaptureScreenshot(entryId) {
   /* Capture the user's current tab using getDisplayMedia, crop to the
      TradingView area, upload as PNG to the entry, refresh the drawer. */
   const status = document.getElementById('dl-status');
-  const setS = (msg, color) => { if (status) { status.textContent = msg; status.style.color = color || '#8b949e'; } };
-  if (!entryId) { alert('No entry selected.'); return; }
+  const setS = (msg, color) => { if (status) { status.textContent = msg; status.style.color = color || '#a6acc4'; } };
+  if (!entryId) { alert(zt('先打开一笔交易', 'Open a trade first')); return; }
   if (!navigator.mediaDevices?.getDisplayMedia) {
-    alert('Screen capture not supported in this browser.');
+    alert(zt('这个浏览器不能截屏', 'This browser cannot capture the screen'));
     return;
   }
   let stream;
   try {
-    setS('Selecting screen / tab to capture…');
+    setS(zt('请选择这个标签页', 'Choose this tab'));
     stream = await navigator.mediaDevices.getDisplayMedia({
       video: { displaySurface: 'browser' },
       preferCurrentTab: true,
     });
   } catch (e) {
-    setS('❌ Capture cancelled or denied.', '#f85149');
+    setS(zt('没有截图', 'No screenshot taken'));
     return;
   }
   try {
@@ -7217,8 +8501,8 @@ async function dlCaptureScreenshot(entryId) {
 
     // Convert to blob + upload
     const blob = await new Promise(r => canvas.toBlob(r, 'image/png', 0.92));
-    if (!blob) { setS('❌ Failed to encode PNG.', '#f85149'); return; }
-    setS(`Uploading screenshot (${(blob.size/1024).toFixed(0)} KB)…`);
+    if (!blob) { setS(zt('图片没有生成', 'The picture could not be made')); return; }
+    setS(zt('正在保存…', 'Saving…'));
     const r = await fetch(`/api/journal_entries/${entryId}/screenshot`, {
       method: 'POST',
       headers: {'Content-Type': 'image/png'},
@@ -7226,28 +8510,24 @@ async function dlCaptureScreenshot(entryId) {
     });
     const j = await r.json();
     if (!r.ok || j.error) {
-      setS(`❌ Upload failed: ${j.error || r.status}`, '#f85149');
+      setS(zt('没有保存成功：', 'Not saved: ') + (j.error || r.status));
       return;
     }
-    setS('✓ Screenshot saved.', '#3fb950');
-    // Refresh drawer in place to show the new thumbnail
-    const dr = document.getElementById('dl-drawer');
-    const id = dr.dataset.openEntryId || dr.dataset.closeEntryId;
-    if (id) dlOpenTrade(id);
+    setS(zt('截图已保存', 'Screenshot saved'));
+    await _dlShotsRefresh(entryId);
     setTimeout(() => setS(''), 4000);
   } catch (e) {
     try { stream && stream.getTracks().forEach(t => t.stop()); } catch (_) {}
-    setS(`❌ Capture failed: ${e.message}`, '#f85149');
+    setS(zt('截图失败：', 'Screenshot failed: ') + e.message);
   }
 }
 
 async function _dlDeleteScreenshot(entryId, filename) {
-  if (!confirm('Delete this screenshot?')) return;
-  await fetch(`/api/journal_entries/${entryId}/screenshot/${encodeURIComponent(filename)}`,
-              {method: 'DELETE'});
-  const dr = document.getElementById('dl-drawer');
-  const id = dr.dataset.openEntryId || dr.dataset.closeEntryId;
-  if (id) dlOpenTrade(id);
+  if (!confirm(zt('删掉这张截图？', 'Delete this screenshot?'))) return;
+  try {
+    await _tjApi(`/api/journal_entries/${entryId}/screenshot/${encodeURIComponent(filename)}`, {method: 'DELETE'});
+    await _dlShotsRefresh(entryId);
+  } catch (e) { alert(zt('没有删掉：', 'Not deleted: ') + e.message); }
 }
 
 // ─ Daily-loss / consecutive-loss STOP banner ────────────────────────────
@@ -7271,17 +8551,17 @@ function _dlGuardrailsBanner(g) {
 // ─ 2×2 Quadrant grid ────────────────────────────────────────────────────
 function _dlQuadrantHtml(q) {
   if (!q || !q.total_filled) {
-    return `<div style="color:#8b949e;font-size:11px;line-height:1.6">
+    return `<div style="color:#a6acc4;font-size:11px;line-height:1.6">
       No quadrant ratings yet.<br>
       Fill the <b>Quadrant</b> radio in any closed-trade review to see this populate.
     </div>`;
   }
   const cell = (key, label, color) => {
     const c = q.cells[key];
-    return `<div style="background:#0d1117;border:1px solid ${color}66;border-radius:5px;padding:10px;text-align:center">
+    return `<div style="background:#080a1e;border:1px solid ${color}66;border-radius:5px;padding:10px;text-align:center">
       <div style="font-size:10px;color:${color};font-weight:700;text-transform:uppercase;letter-spacing:0.5px">${label}</div>
-      <div style="font-size:20px;color:#e6edf3;font-weight:700;margin:4px 0">${c.n}</div>
-      <div style="font-size:10px;color:#8b949e">${(c.share*100).toFixed(0)}% · ${c.avg_pnl>=0?'+':''}$${c.avg_pnl.toFixed(0)}/trade</div>
+      <div style="font-size:20px;color:#f2f4fa;font-weight:700;margin:4px 0">${c.n}</div>
+      <div style="font-size:10px;color:#a6acc4">${(c.share*100).toFixed(0)}% · ${c.avg_pnl>=0?'+':''}$${c.avg_pnl.toFixed(0)}/trade</div>
     </div>`;
   };
   const alert = q.outcome_bias_alert
@@ -7298,7 +8578,7 @@ function _dlQuadrantHtml(q) {
 // ─ Confidence calibration plot (bar per bin) ────────────────────────────
 function _dlConfCalibrationHtml(rows) {
   if (!rows || !rows.length) {
-    return `<div style="color:#8b949e;font-size:11px">
+    return `<div style="color:#a6acc4;font-size:11px">
       Fill <b>Confidence</b> on open entries to see whether your stated confidence predicts win rate.
     </div>`;
   }
@@ -7307,36 +8587,36 @@ function _dlConfCalibrationHtml(rows) {
     const wrColor = wr >= 60 ? '#3fb950' : wr >= 40 ? '#d29922' : '#f85149';
     const pnlColor = r.net_pnl >= 0 ? '#3fb950' : '#f85149';
     return `<div style="margin-bottom:6px">
-      <div style="display:flex;font-size:11px;color:#e6edf3;margin-bottom:2px">
+      <div style="display:flex;font-size:11px;color:#f2f4fa;margin-bottom:2px">
         <b style="min-width:90px">${r.confidence}</b>
-        <span style="color:#8b949e">n=${r.n}</span>
+        <span style="color:#a6acc4">n=${r.n}</span>
         <span style="margin-left:auto;color:${wrColor};font-weight:700">${wr.toFixed(0)}% W</span>
         <span style="margin-left:8px;color:${pnlColor};font-weight:700">${r.net_pnl>=0?'+':''}$${r.net_pnl.toFixed(0)}</span>
       </div>
       <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wr}%;background:${wrColor}66"></div></div>
     </div>`;
-  }).join('') + '<div style="font-size:10px;color:#8b949e;margin-top:6px">Calibrated traders show monotonic rise from low → high confidence.</div>';
+  }).join('') + '<div style="font-size:10px;color:#a6acc4;margin-top:6px">Calibrated traders show monotonic rise from low → high confidence.</div>';
 }
 
 // ─ Followed Plan vs Broken Plan ──────────────────────────────────────────
 function _dlFollowedPlanHtml(fp) {
-  if (!fp) return '<div style="color:#8b949e;font-size:11px">No data.</div>';
+  if (!fp) return '<div style="color:#a6acc4;font-size:11px">No data.</div>';
   const total = fp.followed.n + fp.broken.n;
   if (total === 0) {
-    return `<div style="color:#8b949e;font-size:11px">
+    return `<div style="color:#a6acc4;font-size:11px">
       Mark <b>Followed plan SL/TP?</b> on close reviews to see this.
     </div>`;
   }
-  const cohort = (label, c, color) => `<div style="background:#0d1117;border:1px solid ${color}66;border-radius:5px;padding:10px">
+  const cohort = (label, c, color) => `<div style="background:#080a1e;border:1px solid ${color}66;border-radius:5px;padding:10px">
     <div style="font-size:10px;color:${color};font-weight:700;text-transform:uppercase;letter-spacing:0.5px">${label}</div>
     <div style="font-size:18px;color:${c.net_pnl>=0?'#3fb950':'#f85149'};font-weight:700;margin:4px 0">${c.net_pnl>=0?'+':''}$${c.net_pnl.toFixed(0)}</div>
-    <div style="font-size:11px;color:#8b949e">${c.n} trades · ${(c.win_rate*100).toFixed(0)}% W · ${c.avg_r >= 0?'+':''}${c.avg_r.toFixed(2)}R avg</div>
+    <div style="font-size:11px;color:#a6acc4">${c.n} trades · ${(c.win_rate*100).toFixed(0)}% W · ${c.avg_r >= 0?'+':''}${c.avg_r.toFixed(2)}R avg</div>
   </div>`;
   return `<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
     ${cohort('✓ Followed Plan', fp.followed, '#3fb950')}
     ${cohort('✗ Broke Plan', fp.broken, '#f85149')}
   </div>
-  <div style="font-size:11px;color:#8b949e;margin-top:8px">
+  <div style="font-size:11px;color:#a6acc4;margin-top:8px">
     Rule adherence: <b style="color:${fp.rate_adherence>=0.9?'#3fb950':fp.rate_adherence>=0.7?'#d29922':'#f85149'}">${(fp.rate_adherence*100).toFixed(0)}%</b>
     (target ≥90%)
   </div>`;
@@ -7345,15 +8625,15 @@ function _dlFollowedPlanHtml(fp) {
 // ─ Mistake list (top bleeders) ───────────────────────────────────────────
 function _dlMistakesHtml(rows) {
   if (!rows || !rows.length) {
-    return `<div style="color:#8b949e;font-size:11px">
+    return `<div style="color:#a6acc4;font-size:11px">
       Tag <b>Mistakes Made</b> on close reviews — recurring patterns surface here.
     </div>`;
   }
   return rows.slice(0, 8).map(r => {
     const pnlColor = r.net_pnl >= 0 ? '#3fb950' : '#f85149';
-    return `<div style="display:flex;align-items:center;font-size:11px;padding:5px 0;border-bottom:1px solid #21262d">
-      <b style="color:#e6edf3;flex:1">${r.mistake}</b>
-      <span style="color:#8b949e;margin:0 8px">${r.n}×</span>
+    return `<div style="display:flex;align-items:center;font-size:11px;padding:5px 0;border-bottom:1px solid #1b1f40">
+      <b style="color:#f2f4fa;flex:1">${r.mistake}</b>
+      <span style="color:#a6acc4;margin:0 8px">${r.n}×</span>
       <span style="color:${pnlColor};font-weight:700;min-width:60px;text-align:right">${r.net_pnl>=0?'+':''}$${r.net_pnl.toFixed(0)}</span>
     </div>`;
   }).join('');
@@ -7362,13 +8642,13 @@ function _dlMistakesHtml(rows) {
 // ─ Emotion × P/L correlation panel ──────────────────────────────────────
 function _dlEmotionHtml(rows) {
   if (!rows || !rows.length) {
-    return `<div style="color:#8b949e;font-size:11px">
+    return `<div style="color:#a6acc4;font-size:11px">
       Set the emotion sliders on open entries to see correlation between
       your state and realized R-multiples.
     </div>`;
   }
   const fmt = v => v == null ? '—' : (v >= 0 ? '+' : '') + '$' + v.toFixed(0);
-  const corrColor = c => c == null ? '#8b949e' : c < -0.2 ? '#f85149' : c > 0.2 ? '#3fb950' : '#d29922';
+  const corrColor = c => c == null ? '#a6acc4' : c < -0.2 ? '#f85149' : c > 0.2 ? '#3fb950' : '#d29922';
   return `<table class="stats-table">
     <thead><tr><th>Emotion</th><th style="text-align:right">N</th><th style="text-align:right">Pearson r</th><th style="text-align:right">Avg R</th><th style="text-align:right">Low Bucket</th><th style="text-align:right">High Bucket</th></tr></thead>
     <tbody>
@@ -7377,12 +8657,12 @@ function _dlEmotionHtml(rows) {
       <td style="text-align:right">${r.n}</td>
       <td style="text-align:right;color:${corrColor(r.correlation)};font-weight:700">${r.correlation == null ? '—' : r.correlation.toFixed(2)}</td>
       <td style="text-align:right">${r.avg_r >= 0 ? '+' : ''}${r.avg_r.toFixed(2)}R</td>
-      <td style="text-align:right;color:#8b949e">${fmt(r.low_bucket_avg_pnl)} <span style="color:#666">(n=${r.low_bucket_n})</span></td>
-      <td style="text-align:right;color:#8b949e">${fmt(r.high_bucket_avg_pnl)} <span style="color:#666">(n=${r.high_bucket_n})</span></td>
+      <td style="text-align:right;color:#a6acc4">${fmt(r.low_bucket_avg_pnl)} <span style="color:#666">(n=${r.low_bucket_n})</span></td>
+      <td style="text-align:right;color:#a6acc4">${fmt(r.high_bucket_avg_pnl)} <span style="color:#666">(n=${r.high_bucket_n})</span></td>
     </tr>`).join('')}
     </tbody>
   </table>
-  <div style="font-size:10px;color:#8b949e;margin-top:6px">
+  <div style="font-size:10px;color:#a6acc4;margin-top:6px">
     Green r &gt; 0 = emotion helps · Red r &lt; 0 = emotion hurts. "Low Bucket" = trades where this emotion ≤3 (or =0 for slept_7h/stable_today); "High" = ≥7 (or =1).
   </div>`;
 }
@@ -7402,7 +8682,7 @@ function _dlStatsFilterBar(p) {
   const stratOpts = opts(allOpts.strategy, cur.strategy);
   const tickOpts = opts(allOpts.ticker, cur.ticker);
   const activeChip = (label, value) => value
-    ? `<span style="background:#1f6feb22;color:#58a6ff;border:1px solid #1f6feb;font-size:10px;padding:2px 8px;border-radius:3px;font-weight:700">${label}=${value}</span>`
+    ? `<span style="background:#1478be22;color:#4db5f5;border:1px solid #1478be;font-size:10px;padding:2px 8px;border-radius:3px;font-weight:700">${label}=${value}</span>`
     : '';
   const activeStrip = [
     activeChip('from', cur.from), activeChip('to', cur.to),
@@ -7410,15 +8690,15 @@ function _dlStatsFilterBar(p) {
     activeChip('ticker', cur.ticker),
   ].filter(Boolean).join(' ');
   return `<div class="stats-card" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px">
-    <span style="color:#8b949e;font-size:11px;font-weight:700">FILTERS</span>
-    <label style="font-size:11px;color:#8b949e">From <input type="date" id="dl-stats-from" value="${cur.from || ''}" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:3px 6px;border-radius:3px;font-size:11px"></label>
-    <label style="font-size:11px;color:#8b949e">To <input type="date" id="dl-stats-to" value="${cur.to || ''}" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:3px 6px;border-radius:3px;font-size:11px"></label>
-    <label style="font-size:11px;color:#8b949e">Direction <select id="dl-stats-dir" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:3px 6px;border-radius:3px;font-size:11px">${dirOpts}</select></label>
-    <label style="font-size:11px;color:#8b949e">Strategy <select id="dl-stats-strat" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:3px 6px;border-radius:3px;font-size:11px">${stratOpts}</select></label>
-    <label style="font-size:11px;color:#8b949e">Ticker <select id="dl-stats-tick" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:3px 6px;border-radius:3px;font-size:11px">${tickOpts}</select></label>
-    <button onclick="_dlStatsApplyFilters()" style="background:#1f6feb;color:#fff;border:none;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:700">Apply</button>
-    <button onclick="_dlStatsResetFilters()" style="background:#21262d;color:#8b949e;border:1px solid #30363d;padding:5px 10px;border-radius:4px;cursor:pointer;font-size:11px">Reset</button>
-    <span style="color:#8b949e;font-size:11px;margin-left:auto">Showing <b style="color:#e6edf3">${p.n_trades}</b> closed trades ${activeStrip}</span>
+    <span style="color:#a6acc4;font-size:11px;font-weight:700">FILTERS</span>
+    <label style="font-size:11px;color:#a6acc4">From <input type="date" id="dl-stats-from" value="${cur.from || ''}" style="background:#080a1e;border:1px solid #343a63;color:#f2f4fa;padding:3px 6px;border-radius:3px;font-size:11px"></label>
+    <label style="font-size:11px;color:#a6acc4">To <input type="date" id="dl-stats-to" value="${cur.to || ''}" style="background:#080a1e;border:1px solid #343a63;color:#f2f4fa;padding:3px 6px;border-radius:3px;font-size:11px"></label>
+    <label style="font-size:11px;color:#a6acc4">Direction <select id="dl-stats-dir" style="background:#080a1e;border:1px solid #343a63;color:#f2f4fa;padding:3px 6px;border-radius:3px;font-size:11px">${dirOpts}</select></label>
+    <label style="font-size:11px;color:#a6acc4">Strategy <select id="dl-stats-strat" style="background:#080a1e;border:1px solid #343a63;color:#f2f4fa;padding:3px 6px;border-radius:3px;font-size:11px">${stratOpts}</select></label>
+    <label style="font-size:11px;color:#a6acc4">Ticker <select id="dl-stats-tick" style="background:#080a1e;border:1px solid #343a63;color:#f2f4fa;padding:3px 6px;border-radius:3px;font-size:11px">${tickOpts}</select></label>
+    <button onclick="_dlStatsApplyFilters()" style="background:#1478be;color:#fff;border:none;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:700">Apply</button>
+    <button onclick="_dlStatsResetFilters()" style="background:#1b1f40;color:#a6acc4;border:1px solid #343a63;padding:5px 10px;border-radius:4px;cursor:pointer;font-size:11px">Reset</button>
+    <span style="color:#a6acc4;font-size:11px;margin-left:auto">Showing <b style="color:#f2f4fa">${p.n_trades}</b> closed trades ${activeStrip}</span>
   </div>`;
 }
 
@@ -7455,7 +8735,7 @@ function _dlKpiHero(kpi) {
   const streakLabel = kpi.current_streak.type === 'none' ? '—'
                     : (kpi.current_streak.type === 'win' ? `🔥 ${kpi.current_streak.len}W` : `⛓ ${kpi.current_streak.len}L`);
   const streakColor = kpi.current_streak.type === 'win' ? '#3fb950'
-                    : kpi.current_streak.type === 'loss' ? '#f85149' : '#8b949e';
+                    : kpi.current_streak.type === 'loss' ? '#f85149' : '#a6acc4';
   const dollar = (v) => `${v >= 0 ? '+' : ''}$${v.toFixed(0)}`;
   const tiles = [
     {label: 'TRADES',         value: kpi.total_trades,                                  sub: ''},
@@ -7479,7 +8759,7 @@ function _dlKpiHero(kpi) {
 
 // ─ Bucket-bar list (used for hold-time, DTE, direction, strategy, etc.) ─
 function _dlBucketBars(rows, keyName) {
-  if (!rows || !rows.length) return '<div style="color:#8b949e;font-size:11px">No data.</div>';
+  if (!rows || !rows.length) return '<div style="color:#a6acc4;font-size:11px">No data.</div>';
   const maxN = Math.max(...rows.map(r => r.n));
   const rowsHtml = rows.map(r => {
     const pct = maxN ? (r.n / maxN * 100) : 0;
@@ -7487,8 +8767,8 @@ function _dlBucketBars(rows, keyName) {
     const wrColor = wr >= 50 ? '#3fb950' : wr >= 35 ? '#d29922' : '#f85149';
     const pnlColor = r.net_pnl >= 0 ? '#3fb950' : '#f85149';
     return `<div style="margin-bottom:6px">
-      <div style="display:flex;font-size:10px;color:#8b949e;margin-bottom:2px">
-        <b style="color:#e6edf3;min-width:70px">${r[keyName]}</b>
+      <div style="display:flex;font-size:10px;color:#a6acc4;margin-bottom:2px">
+        <b style="color:#f2f4fa;min-width:70px">${r[keyName]}</b>
         <span>n=${r.n}</span>
         <span style="margin-left:auto;color:${wrColor};font-weight:700">${wr.toFixed(0)}%</span>
         <span style="margin-left:8px;color:${pnlColor};font-weight:700">${r.net_pnl >= 0 ? '+' : ''}$${r.net_pnl.toFixed(0)}</span>
@@ -7503,7 +8783,7 @@ function _dlBucketBars(rows, keyName) {
 
 // ─ Ticker table (top 15 by net P/L) ─────────────────────────────────────
 function _dlTickerTableHtml(rows) {
-  if (!rows || !rows.length) return '<div style="color:#8b949e;font-size:11px">No data.</div>';
+  if (!rows || !rows.length) return '<div style="color:#a6acc4;font-size:11px">No data.</div>';
   const top = rows.slice(0, 15);
   const winners = top.filter(r => r.net_pnl > 0);
   const losers = rows.filter(r => r.net_pnl < 0).sort((a,b) => a.net_pnl - b.net_pnl).slice(0, 5);
@@ -7518,7 +8798,7 @@ function _dlTickerTableHtml(rows) {
   const concTickers = byAbs.slice(0, 3).map(r => r.ticker).join(', ');
   const concentrationFlag = concentration > 50 ? `<div style="color:#d29922;font-size:10px;margin-top:4px">⚠ Top-3 (${concTickers}) = ${concentration}% of P/L magnitude (concentration risk)</div>` : '';
   const renderRow = r => `<tr>
-    <td style="font-weight:700;color:#58a6ff">${r.ticker}</td>
+    <td style="font-weight:700;color:#4db5f5">${r.ticker}</td>
     <td style="text-align:right">${r.n}</td>
     <td style="text-align:right;color:${r.win_rate>=0.5?'#3fb950':'#f85149'}">${(r.win_rate*100).toFixed(0)}%</td>
     <td style="text-align:right;color:${r.net_pnl>=0?'#3fb950':'#f85149'};font-weight:700">${r.net_pnl>=0?'+':''}$${r.net_pnl.toFixed(0)}</td>
@@ -7535,10 +8815,10 @@ function _dlTickerTableHtml(rows) {
 
 // ─ Equity curve canvas + drawdown shading ───────────────────────────────
 function _dlEquityCurveHtml(curve) {
-  if (!curve || !curve.length) return '<div style="color:#8b949e">No equity data.</div>';
-  return `<canvas id="dl-equity-canvas" width="800" height="240" style="width:100%;max-width:100%;height:240px;background:#0d1117;border-radius:4px"></canvas>
-    <div style="display:flex;gap:14px;font-size:10px;color:#8b949e;margin-top:6px">
-      <span><span style="display:inline-block;width:10px;height:2px;background:#58a6ff;vertical-align:middle"></span> cumulative P/L</span>
+  if (!curve || !curve.length) return '<div style="color:#a6acc4">No equity data.</div>';
+  return `<canvas id="dl-equity-canvas" width="800" height="240" style="width:100%;max-width:100%;height:240px;background:#080a1e;border-radius:4px"></canvas>
+    <div style="display:flex;gap:14px;font-size:10px;color:#a6acc4;margin-top:6px">
+      <span><span style="display:inline-block;width:10px;height:2px;background:#4db5f5;vertical-align:middle"></span> cumulative P/L</span>
       <span><span style="display:inline-block;width:10px;height:2px;background:rgba(248,81,73,0.5)"></span> underwater drawdown</span>
     </div>`;
 }
@@ -7548,7 +8828,7 @@ function _dlDrawEquityCurve(curve) {
   if (!c || !curve || !curve.length) return;
   const ctx = c.getContext('2d');
   const W = c.width, H = c.height, pad = 40;
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#080a1e'; ctx.fillRect(0, 0, W, H);
   const cumValues = curve.map(p => p.cumulative);
   const ddValues = curve.map(p => p.drawdown); // already negative
   const vmax = Math.max(0, ...cumValues);
@@ -7557,7 +8837,7 @@ function _dlDrawEquityCurve(curve) {
   const sx = i => pad + (i / Math.max(1, curve.length - 1)) * (W - 2*pad);
   const sy = v => H - pad - (v - vmin) / span * (H - 2*pad);
   // Zero line
-  ctx.strokeStyle = '#30363d'; ctx.lineWidth = 1;
+  ctx.strokeStyle = '#343a63'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(pad, sy(0)); ctx.lineTo(W-pad, sy(0)); ctx.stroke();
   // Drawdown shading (under zero line)
   ctx.fillStyle = 'rgba(248,81,73,0.18)';
@@ -7572,12 +8852,12 @@ function _dlDrawEquityCurve(curve) {
   ddValues.forEach((v, i) => { const x=sx(i), y=sy(v); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
   ctx.stroke();
   // Cumulative P/L line (blue)
-  ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 2;
+  ctx.strokeStyle = '#4db5f5'; ctx.lineWidth = 2;
   ctx.beginPath();
   cumValues.forEach((v, i) => { const x=sx(i), y=sy(v); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
   ctx.stroke();
   // Y-axis labels
-  ctx.fillStyle = '#8b949e'; ctx.font = '10px system-ui';
+  ctx.fillStyle = '#a6acc4'; ctx.font = '10px system-ui';
   ctx.fillText('$' + vmax.toFixed(0), 4, 14);
   ctx.fillText('$0', 4, sy(0) + 3);
   if (vmin < 0) ctx.fillText('$' + vmin.toFixed(0), 4, H - 6);
@@ -7597,18 +8877,18 @@ function _dlRDistHtml(dist) {
     const isWin = d.lo != null && d.lo >= 0;
     const color = isWin ? '#3fb950' : '#f85149';
     return `<div style="display:flex;align-items:center;gap:8px;font-size:11px;margin-bottom:3px">
-      <span style="min-width:90px;color:#e6edf3">${d.bucket}</span>
+      <span style="min-width:90px;color:#f2f4fa">${d.bucket}</span>
       <div class="stats-bar-track" style="flex:1;height:14px">
         <div class="stats-bar-fill" style="width:${pct}%;background:${color}66"></div>
       </div>
-      <span style="min-width:30px;text-align:right;color:#8b949e">${d.count}</span>
+      <span style="min-width:30px;text-align:right;color:#a6acc4">${d.count}</span>
     </div>`;
   }).join('');
 }
 
 // ─ Calendar heatmap (last 90 days) ──────────────────────────────────────
 function _dlCalendarHtml(cal) {
-  if (!cal || !Object.keys(cal).length) return '<div style="color:#8b949e">No data.</div>';
+  if (!cal || !Object.keys(cal).length) return '<div style="color:#a6acc4">No data.</div>';
   // Render last 12 weeks worth of cells, anchored to today
   const today = new Date();
   const days = 84; // 12 weeks
@@ -7624,7 +8904,7 @@ function _dlCalendarHtml(cal) {
     const d = new Date(start.getTime() + i * 86400000);
     const k = fmt(d);
     const v = cal[k];
-    let bg = '#161b22';
+    let bg = '#0f1230';
     if (v) {
       const intensity = Math.min(1, Math.abs(v.pnl) / maxAbs);
       const hex = v.pnl >= 0 ? '63,185,80' : '248,81,73';
@@ -7636,11 +8916,11 @@ function _dlCalendarHtml(cal) {
   return `<div style="display:grid;grid-template-columns:repeat(13, 14px);grid-auto-flow:column;grid-template-rows:repeat(7, 14px);gap:3px">
     ${cells.join('')}
   </div>
-  <div style="margin-top:10px;display:flex;gap:6px;font-size:10px;color:#8b949e;align-items:center">
+  <div style="margin-top:10px;display:flex;gap:6px;font-size:10px;color:#a6acc4;align-items:center">
     Less
     <div style="width:10px;height:10px;background:rgba(248,81,73,0.9);border-radius:2px"></div>
     <div style="width:10px;height:10px;background:rgba(248,81,73,0.4);border-radius:2px"></div>
-    <div style="width:10px;height:10px;background:#161b22;border-radius:2px"></div>
+    <div style="width:10px;height:10px;background:#0f1230;border-radius:2px"></div>
     <div style="width:10px;height:10px;background:rgba(63,185,80,0.4);border-radius:2px"></div>
     <div style="width:10px;height:10px;background:rgba(63,185,80,0.9);border-radius:2px"></div>
     More · 12-week view (loss → no-trade → win)
@@ -7650,16 +8930,16 @@ function _dlCalendarHtml(cal) {
 // ─ Recommendations panel (auto-generated, priority-ordered) ──────────────
 function _dlRecommendationsHtml(recs) {
   if (!recs || !recs.length) return '';
-  const colorByPri = {critical:'#f85149', high:'#d29922', medium:'#58a6ff', low:'#8b949e'};
+  const colorByPri = {critical:'#f85149', high:'#d29922', medium:'#4db5f5', low:'#a6acc4'};
   const items = recs.map(r => {
-    const c = colorByPri[r.priority] || '#8b949e';
-    return `<div style="background:#0d1117;border:1px solid ${c}66;border-left:4px solid ${c};border-radius:5px;padding:9px 12px;margin-bottom:6px">
-      <div style="font-size:12px;color:#e6edf3;font-weight:600">${r.message}</div>
-      <div style="font-size:10px;color:#8b949e;margin-top:3px">↳ ${r.evidence}</div>
+    const c = colorByPri[r.priority] || '#a6acc4';
+    return `<div style="background:#080a1e;border:1px solid ${c}66;border-left:4px solid ${c};border-radius:5px;padding:9px 12px;margin-bottom:6px">
+      <div style="font-size:12px;color:#f2f4fa;font-weight:600">${r.message}</div>
+      <div style="font-size:10px;color:#a6acc4;margin-top:3px">↳ ${r.evidence}</div>
     </div>`;
   }).join('');
   return `<div class="stats-card" style="margin-bottom:12px">
-    <div class="stats-card-title">🎯 Auto-Recommendations <span style="font-weight:400;text-transform:none;color:#8b949e">(${recs.length} actionable items based on your data)</span></div>
+    <div class="stats-card-title">🎯 Auto-Recommendations <span style="font-weight:400;text-transform:none;color:#a6acc4">(${recs.length} actionable items based on your data)</span></div>
     ${items}
   </div>`;
 }
@@ -7683,17 +8963,17 @@ function _dlMonthlyProgressHtml(m) {
   // Pace "if I keep going at this rate" projection
   const paceColor = m.pace_pnl_eom >= g.target_pnl ? '#3fb950'
                    : m.pace_pnl_eom >= 0 ? '#d29922' : '#f85149';
-  const cell = (label, value, sub, color) => `<div style="background:#0d1117;border:1px solid #30363d;border-radius:5px;padding:8px 10px">
-    <div style="font-size:10px;color:#8b949e;text-transform:uppercase;letter-spacing:0.4px">${label}</div>
-    <div style="font-size:16px;font-weight:700;color:${color || '#e6edf3'};margin-top:2px">${value}</div>
-    <div style="font-size:10px;color:#8b949e">${sub || '&nbsp;'}</div>
+  const cell = (label, value, sub, color) => `<div style="background:#080a1e;border:1px solid #343a63;border-radius:5px;padding:8px 10px">
+    <div style="font-size:10px;color:#a6acc4;text-transform:uppercase;letter-spacing:0.4px">${label}</div>
+    <div style="font-size:16px;font-weight:700;color:${color || '#f2f4fa'};margin-top:2px">${value}</div>
+    <div style="font-size:10px;color:#a6acc4">${sub || '&nbsp;'}</div>
   </div>`;
   return `<div class="stats-card" style="margin-bottom:12px">
     <div class="stats-card-title" style="display:flex;align-items:center">
       🎯 Monthly Goal Tracker — ${m.month}
-      <span style="margin-left:auto;font-weight:400;text-transform:none;color:#8b949e">
+      <span style="margin-left:auto;font-weight:400;text-transform:none;color:#a6acc4">
         Day ${m.days_elapsed} / ${m.days_in_month} ·
-        <button onclick="_dlEditGoals()" style="background:none;border:none;color:#58a6ff;cursor:pointer;font-size:11px;font-weight:600">⚙ targets</button>
+        <button onclick="_dlEditGoals()" style="background:none;border:none;color:#4db5f5;cursor:pointer;font-size:11px;font-weight:600">⚙ targets</button>
       </span>
     </div>
     <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">
@@ -7704,11 +8984,11 @@ function _dlMonthlyProgressHtml(m) {
     </div>
     <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px">
       <div>
-        <div style="font-size:10px;color:#8b949e">P/L PROGRESS</div>
+        <div style="font-size:10px;color:#a6acc4">P/L PROGRESS</div>
         <div class="stats-bar-track" style="height:10px;margin-top:2px"><div class="stats-bar-fill" style="width:${pnlPct}%;background:${pnlColor}99"></div></div>
       </div>
       <div>
-        <div style="font-size:10px;color:#8b949e">TRADE COUNT</div>
+        <div style="font-size:10px;color:#a6acc4">TRADE COUNT</div>
         <div class="stats-bar-track" style="height:10px;margin-top:2px"><div class="stats-bar-fill" style="width:${tcPct}%;background:${tcColor}99"></div></div>
       </div>
     </div>
@@ -7756,16 +9036,16 @@ function _dlWeeklyHtml(w) {
   const cohort = (label, c, color) => `<div style="flex:1">
     <div style="font-size:10px;color:${color};font-weight:700;text-transform:uppercase">${label}</div>
     <div style="font-size:18px;font-weight:700;color:${c.net_pnl>=0?'#3fb950':'#f85149'};margin:2px 0">${c.net_pnl>=0?'+':''}$${c.net_pnl.toFixed(0)}</div>
-    <div style="font-size:11px;color:#8b949e">${c.n} trades · ${(c.win_rate*100).toFixed(0)}% W</div>
+    <div style="font-size:11px;color:#a6acc4">${c.n} trades · ${(c.win_rate*100).toFixed(0)}% W</div>
   </div>`;
   return `<div class="stats-card" style="margin-bottom:12px">
     <div class="stats-card-title">📅 7-Day Rolling — Last Week vs Prior Week</div>
     <div style="display:flex;gap:14px;align-items:center">
-      ${cohort('Last 7 days', w.last_7d, '#58a6ff')}
+      ${cohort('Last 7 days', w.last_7d, '#4db5f5')}
       <div style="font-size:24px">${arrow}</div>
-      ${cohort('Prior 7 days', w.prior_7d, '#8b949e')}
+      ${cohort('Prior 7 days', w.prior_7d, '#a6acc4')}
       <div style="text-align:right">
-        <div style="font-size:10px;color:#8b949e;text-transform:uppercase">DELTA</div>
+        <div style="font-size:10px;color:#a6acc4;text-transform:uppercase">DELTA</div>
         <div style="font-size:18px;font-weight:700;color:${dColor}">${delta>=0?'+':''}$${delta.toFixed(0)}</div>
       </div>
     </div>
@@ -7777,7 +9057,7 @@ function _dlLessonsHtml(lessons) {
   if (!lessons || !lessons.tokens || !lessons.tokens.length) {
     return `<div class="stats-card" style="margin-top:12px">
       <div class="stats-card-title">📝 Lessons Aggregation</div>
-      <div style="color:#8b949e;font-size:11px">
+      <div style="color:#a6acc4;font-size:11px">
         Fill <b>Lesson Learned</b> on close reviews — recurring words/phrases
         from your reflections will surface here so you can spot patterns.
       </div>
@@ -7788,13 +9068,13 @@ function _dlLessonsHtml(lessons) {
     const intensity = t.count / maxN;
     const fontSize = 11 + Math.round(intensity * 8); // 11..19px
     const opacity = 0.5 + intensity * 0.5;
-    return `<span style="display:inline-block;font-size:${fontSize}px;padding:3px 8px;margin:3px;background:#21262d;border:1px solid #30363d;border-radius:14px;color:#e6edf3;opacity:${opacity}">
-      ${t.token} <span style="color:#8b949e;font-size:0.85em">×${t.count}</span>
+    return `<span style="display:inline-block;font-size:${fontSize}px;padding:3px 8px;margin:3px;background:#1b1f40;border:1px solid #343a63;border-radius:14px;color:#f2f4fa;opacity:${opacity}">
+      ${t.token} <span style="color:#a6acc4;font-size:0.85em">×${t.count}</span>
     </span>`;
   }).join('');
   return `<div class="stats-card" style="margin-top:12px">
     <div class="stats-card-title">📝 Lessons Aggregation
-      <span style="font-weight:400;text-transform:none;color:#8b949e">(${lessons.n_sources} entries with reflection text)</span>
+      <span style="font-weight:400;text-transform:none;color:#a6acc4">(${lessons.n_sources} entries with reflection text)</span>
     </div>
     <div style="line-height:2">${tags}</div>
   </div>`;
@@ -7803,7 +9083,7 @@ function _dlLessonsHtml(lessons) {
 // ─ Edge Finder list (top or bottom) ──────────────────────────────────────
 function _dlEdgeHtml(rows, sign) {
   if (!rows || !rows.length) {
-    return `<div style="color:#8b949e;font-size:11px">
+    return `<div style="color:#a6acc4;font-size:11px">
       Need at least 5 trades per combination to surface a statistically
       meaningful edge. Keep trading and tagging — patterns appear here.
     </div>`;
@@ -7814,10 +9094,10 @@ function _dlEdgeHtml(rows, sign) {
   return head + rows.map(r => {
     const expColor = r.expectancy >= 0 ? '#3fb950' : '#f85149';
     const wrColor = r.win_rate >= 0.5 ? '#3fb950' : r.win_rate >= 0.35 ? '#d29922' : '#f85149';
-    return `<div style="background:#0d1117;border:1px solid #30363d;border-radius:5px;padding:8px 10px;margin-bottom:6px">
-      <div style="font-size:11px;color:#e6edf3;font-weight:600">${r.label}</div>
-      <div style="display:flex;font-size:10px;color:#8b949e;margin-top:4px;gap:12px">
-        <span>n=<b style="color:#e6edf3">${r.n}</b></span>
+    return `<div style="background:#080a1e;border:1px solid #343a63;border-radius:5px;padding:8px 10px;margin-bottom:6px">
+      <div style="font-size:11px;color:#f2f4fa;font-weight:600">${r.label}</div>
+      <div style="display:flex;font-size:10px;color:#a6acc4;margin-top:4px;gap:12px">
+        <span>n=<b style="color:#f2f4fa">${r.n}</b></span>
         <span>W%=<b style="color:${wrColor}">${(r.win_rate*100).toFixed(0)}%</b></span>
         <span style="margin-left:auto">expect <b style="color:${expColor}">${r.expectancy>=0?'+':''}$${r.expectancy.toFixed(0)}</b>/trade</span>
         <span>net <b style="color:${expColor}">${r.net_pnl>=0?'+':''}$${r.net_pnl.toFixed(0)}</b></span>
@@ -7829,17 +9109,17 @@ function _dlEdgeHtml(rows, sign) {
 // ─ Max-loss / max-profit realization frequencies ─────────────────────────
 function _dlMaxLossFreqHtml(m) {
   if (!m || !m.n_measured) {
-    return '<div style="color:#8b949e;font-size:11px">No measurable trades yet (only verticals with computable max-loss).</div>';
+    return '<div style="color:#a6acc4;font-size:11px">No measurable trades yet (only verticals with computable max-loss).</div>';
   }
-  return `<div style="font-size:11px;color:#8b949e;line-height:1.7">
-    <div>Trades measured: <b style="color:#e6edf3">${m.n_measured}</b></div>
+  return `<div style="font-size:11px;color:#a6acc4;line-height:1.7">
+    <div>Trades measured: <b style="color:#f2f4fa">${m.n_measured}</b></div>
     <div style="margin-top:6px">
       <div>🛑 Hit ≥95% of max loss: <b style="color:#f85149">${m.full_max_loss}</b>
         <span style="color:#666">(${(m.full_max_loss_rate*100).toFixed(1)}%)</span></div>
       <div>🏆 Captured ≥80% of max profit: <b style="color:#3fb950">${m.near_max_profit}</b>
         <span style="color:#666">(${(m.near_max_profit_rate*100).toFixed(1)}%)</span></div>
     </div>
-    <div style="margin-top:8px;font-size:10px;color:#8b949e">
+    <div style="margin-top:8px;font-size:10px;color:#a6acc4">
       Per tasty research, the typical optimal: close at 50-60% of max profit, exit before max loss with rules.
     </div>
   </div>`;
@@ -7848,113 +9128,79 @@ function _dlMaxLossFreqHtml(m) {
 // ─ Earnings vs non-earnings cohort ───────────────────────────────────────
 function _dlEarningsHtml(e) {
   if (!e || !e.n_tagged) {
-    return `<div style="color:#8b949e;font-size:11px">
+    return `<div style="color:#a6acc4;font-size:11px">
       Mark <b>Earnings Bet?</b> on open entries to surface how earnings IV-crush plays
       perform vs your other trades.
     </div>`;
   }
-  const card = (label, c, color) => `<div style="background:#0d1117;border:1px solid ${color}66;border-radius:5px;padding:10px;flex:1">
+  const card = (label, c, color) => `<div style="background:#080a1e;border:1px solid ${color}66;border-radius:5px;padding:10px;flex:1">
     <div style="font-size:10px;color:${color};font-weight:700;text-transform:uppercase;letter-spacing:0.5px">${label}</div>
     <div style="font-size:18px;color:${c.net_pnl>=0?'#3fb950':'#f85149'};font-weight:700;margin:4px 0">${c.net_pnl>=0?'+':''}$${c.net_pnl.toFixed(0)}</div>
-    <div style="font-size:11px;color:#8b949e">${c.n} trades · ${(c.win_rate*100).toFixed(0)}% W · ${c.avg_r >= 0?'+':''}${c.avg_r.toFixed(2)}R avg</div>
+    <div style="font-size:11px;color:#a6acc4">${c.n} trades · ${(c.win_rate*100).toFixed(0)}% W · ${c.avg_r >= 0?'+':''}${c.avg_r.toFixed(2)}R avg</div>
   </div>`;
   return `<div style="display:flex;gap:8px">
     ${card('📰 Earnings Plays', e.earnings, '#d29922')}
-    ${card('Non-Earnings', e.non_earnings, '#1f6feb')}
+    ${card('Non-Earnings', e.non_earnings, '#1478be')}
   </div>`;
 }
 
 async function dlTestNotification() {
-  /* Trigger a sample notification through the local Notification API.
-     Visible status messages at every step so failures aren't silent. */
+  /* Send a sample notification through the local Notification API. Every outcome is said in the
+     toolbar, so that nothing fails in silence. */
   const status = document.getElementById('dl-status');
-  const setS = (msg, color) => { status.textContent = msg; status.style.color = color || '#8b949e'; };
-
-  if (!('Notification' in window)) {
-    setS('❌ Browser does not support Notification API.', '#f85149');
-    alert('This browser does not support notifications.');
-    return;
-  }
-  setS(`Permission state: ${Notification.permission} — requesting if needed…`);
+  const say = msg => { status.textContent = msg; };
+  const blocked = zt('通知没有打开。到系统设置的「通知」里允许这个浏览器，再到浏览器的网站设置里允许这一页。',
+    'Notifications are off. Allow this browser under Notifications in System Settings, then allow this page in the browser’s site settings.');
+  if (!('Notification' in window)) { say(zt('这个浏览器不支持通知', 'This browser has no notifications')); return; }
   let perm = Notification.permission;
   if (perm === 'default') {
-    try {
-      perm = await Notification.requestPermission();
-    } catch (e) {
-      setS(`❌ requestPermission threw: ${e.message}`, '#f85149');
-      alert('Permission request failed: ' + e.message);
-      return;
-    }
+    say(zt('请在浏览器弹出的窗口里允许通知', 'Allow notifications in the window the browser shows'));
+    try { perm = await Notification.requestPermission(); } catch (e) { perm = 'denied'; }
   }
-  if (perm !== 'granted') {
-    setS(`❌ Permission = "${perm}". macOS / browser settings → site permissions → enable.`, '#f85149');
-    alert(`Notifications NOT granted (status: "${perm}").\n\nFix in System Settings → Notifications → Chrome (or your browser) → enable.\nAlso check: chrome://settings/content/notifications`);
-    return;
-  }
+  if (perm !== 'granted') { say(''); alert(blocked); return; }
 
-  const pending = _dlEntries.filter(e => e.status === 'pending').length;
-  const body = pending > 0
-    ? `${pending} trade entries waiting for your decision review`
-    : 'You are all caught up — no pending entries';
-  const opts = {
-    body,
-    icon: '/static/icon-192.png',
-    badge: '/static/icon-192.png',
-    tag: 'dl-reminder-' + Date.now(),
-    requireInteraction: false,
-    data: { url: '/?tab=journal&sub=decisions' },
+  const pending = _dlTrades().filter(_dlIsPending).length;
+  const title = zt('决策记录', 'Decisions'), opts = {
+    body: pending ? zt(`还有 ${pending} 笔交易没写`, `${pending} trades still to write`) : zt('都写完了', 'Everything is written'),
+    icon: '/static/icon-192.png', badge: '/static/icon-192.png', tag: 'dl-reminder-' + Date.now(),
+    requireInteraction: false, data: { url: '/?tab=journal&sub=decisions' },
   };
-
-  // Try direct Notification first — works even if SW is wonky / not ready.
-  // (showNotification via SW is preferred for persistence but plain
-  // Notification fires synchronously on macOS so it's a better smoke test.)
-  let directOk = false;
+  // The direct way works even when the service worker is not ready; the service worker one stays
+  // on screen and opens this page when clicked. Either is enough.
+  let sent = false, why = '';
   try {
-    const n = new Notification('🟡 Decision Log Reminder', opts);
+    const n = new Notification(title, opts);
     n.onclick = () => { window.focus(); n.close(); };
-    directOk = true;
-  } catch (e) {
-    setS(`⚠ Direct Notification threw: ${e.message} — trying service worker…`, '#d29922');
-  }
-
-  // Also fire via service-worker (so click handler routes through SW)
-  let swOk = false;
+    sent = true;
+  } catch (e) { why = e.message; }
   try {
     if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-      const reg = await Promise.race([
-        navigator.serviceWorker.ready,
-        new Promise((_, rej) => setTimeout(() => rej(new Error('SW ready timeout 3s')), 3000)),
-      ]);
-      if (reg && typeof reg.showNotification === 'function') {
-        await reg.showNotification('🟡 Decision Log (SW) Reminder', {...opts, tag: opts.tag + '-sw'});
-        swOk = true;
-      }
+      const reg = await Promise.race([navigator.serviceWorker.ready, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000))]);
+      await reg.showNotification(title, {...opts, tag: opts.tag + '-sw'});
+      sent = true;
     }
-  } catch (e) {
-    setS(`⚠ SW path failed: ${e.message}`, '#d29922');
-  }
-
-  if (directOk || swOk) {
-    setS(`✓ Notification fired (direct=${directOk}, sw=${swOk}). Check macOS Notification Center.`, '#3fb950');
-  } else {
-    setS('❌ All notification paths failed. See alert.', '#f85149');
-    alert(['No notification could be displayed. Possible causes:',
-           '1) macOS System Settings → Notifications → your browser → Allow Notifications is OFF.',
-           '2) Browser is in Focus mode / Do Not Disturb.',
-           '3) Notifications muted for localhost site.',
-           '',
-           'Try: chrome://settings/content/notifications and remove any block for localhost.'].join('\\n'));
-  }
-  setTimeout(() => { setS(''); }, 8000);
+  } catch (e) { why = why || e.message; }
+  say(sent ? zt('已发出，看屏幕右上角', 'Sent, look at the top right of the screen') : zt('没发出去：', 'Not sent: ') + why);
+  if (!sent) alert(blocked);
+  setTimeout(() => say(''), 8000);
 }
 
+let _dlSyncing = false;
 async function dlSync() {
-  document.getElementById('dl-status').textContent = 'Syncing from TastyTrade...';
-  const r = await fetch('/api/journal_entries/sync', {method:'POST'}).then(r => r.json());
-  document.getElementById('dl-status').textContent =
-    `Synced: +${r.open_added||0} open, +${r.close_added||0} close · ${r.total_trades||0} trades total`;
-  setTimeout(() => { document.getElementById('dl-status').textContent = ''; }, 6000);
-  dlLoad();
+  const st = document.getElementById('dl-status');
+  if (_dlSyncing) return;
+  _dlSyncing = true;
+  st.textContent = zt('正在同步…', 'Syncing…');
+  try {
+    const r = await _tjApi('/api/journal_entries/sync', {method:'POST'});
+    st.textContent = zt(`新增 ${r.open_added||0} 条开仓、${r.close_added||0} 条平仓，共 ${r.total_trades||0} 笔交易`,
+      `Added ${r.open_added||0} entries and ${r.close_added||0} exits, ${r.total_trades||0} trades in all`);
+    if (r.damaged) st.textContent = zt(`记录文件里有 ${r.damaged} 行读不出来，已原样留在文件里，没有删除`,
+      `${r.damaged} line(s) of the record files cannot be read; they stay in the file, nothing was deleted`);
+    else setTimeout(() => { st.textContent = ''; }, 6000);
+    dlLoad();
+  } catch (e) { st.textContent = zt('同步失败：', 'Sync failed: ') + e.message; }   // stays until the next try
+  finally { _dlSyncing = false; }
 }
 
 async function dlOpenDrawer(entryId) {
@@ -7963,46 +9209,46 @@ async function dlOpenDrawer(entryId) {
 }
 
 async function dlOpenTrade(entryId) {
-  /* Open the full-screen overlay for a trade. Left column = decision +
-     review forms (compact). Right column = TradingView chart of the
-     underlying with the open/close window. */
+  /* Show one trade: its figures, the entry and exit forms, and the chart of the underlying over the
+     time it was held. Beside the list when that is open and the window is wide, else over the page. */
   const overlay = document.getElementById('dl-overlay');
   const dr = document.getElementById('dl-drawer');
   overlay.style.display = 'block';
-  dr.innerHTML = '<div style="padding:40px;color:#8b949e">Loading...</div>';
+  dr.innerHTML = '<div class="zempty"><span>' + zt('正在读取…', 'Loading…') + '</span></div>';
   _dlDrawerDirty = false;   // fresh open → no edits yet
+  _dlOpenId = entryId;
+  _dlLastIdx = Math.max(0, _dlShown.indexOf(entryId));
+  document.querySelectorAll('#dl-list tr[data-id]').forEach(tr => tr.classList.toggle('on', tr.dataset.id === entryId));
+  const fail = msg => { dr.innerHTML = '<div class="dl-head"><span class="sp"></span><button class="zb icon quiet dl-shut" onclick="dlCloseDrawer()"><i class="zi s zi-close"></i></button></div><div class="zempty"><b>'
+    + zt('这条记录读不出来', 'Could not read this record') + '</b><span>' + _aiEsc(msg) + '</span><button class="zb" onclick="dlOpenTrade(\\'' + entryId + '\\')">' + zt('再试一次', 'Try again') + '</button></div>'; };
   try {
-    const r = await fetch('/api/journal_entries/' + entryId).then(r => r.json());
-    if (!r.entry) { dr.innerHTML = '<div style="padding:20px;color:#f85149">Not found</div>'; return; }
+    const r = await _tjApi('/api/journal_entries/' + entryId);
+    if (_dlOpenId !== entryId) return;   // another trade was clicked meanwhile
+    if (!r.entry) { fail(''); return; }
     if (typeof r.account_nlv === 'number') _dlAccountNlv = r.account_nlv;
-    const tradeId = r.entry.trade_id;
-    const open = _dlEntries.find(x => x.trade_id === tradeId && x._kind === 'open');
-    const close = _dlEntries.find(x => x.trade_id === tradeId && x._kind === 'close');
-    dr.innerHTML = _dlRenderTrade(open, close);
-    _dlBindTrade(open, close);
-    // Attach a single 'change' / 'click' listener to track dirty state.
-    // Any chip toggle, radio click, slider input, or text edit marks dirty.
-    setTimeout(() => {
-      const drNow = document.getElementById('dl-drawer');
-      if (drNow && !drNow.dataset.dirtyHook) {
-        drNow.addEventListener('input', _dlMarkDirty);
-        drNow.addEventListener('change', _dlMarkDirty);
-        drNow.addEventListener('click', e => {
-          if (e.target.closest('.dl-chip') ||
-              e.target.closest('input[type=range]')) _dlMarkDirty();
-        });
-        drNow.dataset.dirtyHook = '1';
-      }
-    }, 50);
+    const t = _dlTrades().find(x => x.open?.id === entryId || x.closes.some(c => c.id === entryId));
+    if (!t) { fail(zt('列表已经更新，请重新点一次。', 'The list has changed; please click it again.')); return; }
+    const { open, close } = t;
+    dr.innerHTML = _dlRenderTrade(t);
+    zeusSide.scan();   // at once: a frame later the form would jump
+    dr.dataset.ids = _dlIds(t).join(',');   // which entries the form saves
+    _dlBindTrade(t);
+    // Any chip, text or number edit marks the form as changed
+    if (!dr.dataset.dirtyHook) {
+      dr.addEventListener('input', e => { if (!e.target.closest('.dl-add-input')) _dlMarkDirty(); });
+      dr.addEventListener('change', e => { if (!e.target.closest('.dl-add-input')) _dlMarkDirty(); });
+      dr.addEventListener('click', e => { if (e.target.closest('.dl-chip')) _dlMarkDirty(); });
+      dr.dataset.dirtyHook = '1';
+    }
     // Mount the TV chart after DOM is in place
     const e = open || close;
     if (e && e.ticker) {
-      _dlMountTV('dl-tv', e.ticker, e.open_at, close?.close_at);
+      _dlMountTV('dl-tv', e.ticker, e.open_at);
     }
     // Pull spread MTM history (hourly snapshots) and render below TV
     const histEntryId = entryId || (open && open.id) || (close && close.id);
     if (histEntryId) _dlLoadMtmHistory(histEntryId, e);
-  } catch (e) { dr.innerHTML = '<div style="color:#f85149;padding:20px">' + e.message + '</div>'; }
+  } catch (e) { if (_dlOpenId === entryId) fail(e.message); }
 }
 
 // Module-scope cache so the metric tabs can switch without re-fetching
@@ -8022,18 +9268,14 @@ async function _dlLoadMtmHistory(entryId, entryMeta) {
   document.querySelectorAll('.dl-metric-pill').forEach(p =>
     p.classList.toggle('active', p.dataset.metric === 'mtm'));
   try {
-    const r = await fetch(`/api/journal_entries/${entryId}/price_history`).then(r => r.json());
-    if (r.error) { info.textContent = `(${r.error})`; return; }
+    const r = await _tjApi(`/api/journal_entries/${entryId}/price_history`);
+    if (_dlOpenId !== entryId) return;   // the prices of a trade that is no longer shown
     _dlPriceHistory = {snapshots: r.snapshots || [], legs: r.legs || []};
     const snaps = _dlPriceHistory.snapshots;
     if (snaps.length) {
-      // _dlFmt.fmtVerbose → user's local timezone (no fixed TZ baked in)
-      info.innerHTML = `${snaps.length} snapshots · `
-        + `first ${_dlFmt.fmtVerbose(snaps[0].ts)} · `
-        + `last ${_dlFmt.fmtVerbose(snaps[snaps.length-1].ts)} `
-        + `<span style="color:#666">(${_dlFmt.localTimezone()})</span>`;
+      info.textContent = zt(`${snaps.length} 次记录，最近 `, `${snaps.length} snapshots, last `) + _dlWhen(snaps[snaps.length-1].ts);
     } else {
-      info.textContent = 'No snapshots yet — they accumulate hourly during market hours.';
+      info.textContent = zt('还没有记录，开盘时每小时存一次', 'No snapshots yet; one is saved every market hour');
     }
     // Honour saved collapsed/expanded state. Default = collapsed so the
     // TradingView chart gets the full height by default.
@@ -8041,7 +9283,7 @@ async function _dlLoadMtmHistory(entryId, entryMeta) {
     if (collapsed === '0') _dlExpandMetricsPanel();
     else _dlCollapseMetricsPanel();
   } catch (err) {
-    info.textContent = `Failed to load history: ${err.message}`;
+    info.textContent = zt('读不出来：', 'Could not read: ') + err.message;
   }
 }
 
@@ -8065,7 +9307,7 @@ function _dlExpandMetricsPanel() {
   const body = document.getElementById('dl-metric-body');
   const tog = document.getElementById('dl-metric-toggle');
   if (body) body.style.display = '';
-  if (tog) tog.textContent = '▼';
+  if (tog) tog.firstElementChild.className = 'zi s zi-down';
   localStorage.setItem('dl_metrics_collapsed', '0');
   _dlRenderMetricChart();
 }
@@ -8074,7 +9316,7 @@ function _dlCollapseMetricsPanel() {
   const body = document.getElementById('dl-metric-body');
   const tog = document.getElementById('dl-metric-toggle');
   if (body) body.style.display = 'none';
-  if (tog) tog.textContent = '▶';
+  if (tog) tog.firstElementChild.className = 'zi s zi-up';
   localStorage.setItem('dl_metrics_collapsed', '1');
 }
 
@@ -8115,7 +9357,7 @@ function _dlSnapshotTableHtml() {
   /* Render a table: one row per snapshot, columns include each leg's IV.
      Newest first. Cost-basis comparison colors the Spread cell. */
   if (!_dlPriceHistory || !_dlPriceHistory.snapshots.length) {
-    return '<div style="padding:30px;text-align:center;color:#8b949e">No snapshots yet — they accumulate hourly during market hours.</div>';
+    return '<div class="zempty"><span>' + zt('还没有记录，开盘时每小时存一次。', 'No snapshots yet; one is saved every market hour.') + '</span></div>';
   }
   const snaps = [..._dlPriceHistory.snapshots].sort((a, b) => b.ts.localeCompare(a.ts));
   const legs = _dlPriceHistory.legs || [];
@@ -8130,63 +9372,34 @@ function _dlSnapshotTableHtml() {
   const cost = _dlPriceMeta
     ? -((_dlPriceMeta.open_price || 0) * (_dlPriceMeta.quantity || 1))
     : null;
-  const fmtTs = (ts) => _dlFmt.fmtTableTs(ts);   // "MM-DD HH:MM" in user's local TZ
-  const fmtPnl = (v) => `<span style="color:${v >= 0 ? '#3fb950' : '#f85149'};font-weight:700">${v >= 0 ? '+' : ''}$${v.toFixed(0)}</span>`;
-  const ivCols = legs.map(l => `<th style="text-align:right;padding:4px 8px">IV ${l.label}</th>`).join('');
+  const num = (v, cls) => `<td class="num ${cls || ''}">${v}</td>`;
   const rows = snaps.map(s => {
-    const ivs = ivByTs[s.ts] || {};
-    const ivCells = legs.map(l => {
-      const v = ivs[l.symbol];
-      return `<td style="text-align:right;padding:4px 8px;color:${v ? '#e6edf3' : '#666'}">${v ? (v*100).toFixed(1)+'%' : '—'}</td>`;
-    }).join('');
-    const mtmColored = cost != null
-      ? `<span style="color:${s.mtm >= cost ? '#3fb950' : '#f85149'};font-weight:700">$${s.mtm.toFixed(0)}</span>`
-      : `$${s.mtm.toFixed(0)}`;
-    const pnl = cost != null ? s.mtm - cost : null;
-    return `<tr style="border-top:1px solid #21262d">
-      <td style="padding:4px 8px;font-family:monospace;color:#58a6ff">${fmtTs(s.ts)}</td>
-      <td style="text-align:right;padding:4px 8px">${mtmColored}</td>
-      <td style="text-align:right;padding:4px 8px">${pnl != null ? fmtPnl(pnl) : '—'}</td>
-      <td style="text-align:right;padding:4px 8px">${s.delta.toFixed(2)}</td>
-      <td style="text-align:right;padding:4px 8px">${s.gamma.toFixed(3)}</td>
-      <td style="text-align:right;padding:4px 8px;color:${s.theta >= 0 ? '#3fb950' : '#f85149'}">$${s.theta.toFixed(2)}</td>
-      <td style="text-align:right;padding:4px 8px">$${s.vega.toFixed(2)}</td>
-      ${ivCells}
-    </tr>`;
+    const ivs = ivByTs[s.ts] || {}, pnl = cost != null ? s.mtm - cost : null;
+    return `<tr style="cursor:default"><td>${_dlTick(s.ts)}</td>${num(_dlMoney(s.mtm))}${num(pnl == null ? '—' : _dlMoney(pnl), _dlCls(pnl))}
+      ${num(s.delta.toFixed(2))}${num(s.gamma.toFixed(3))}${num(_dlMoney(s.theta, 2))}${num(_dlMoney(s.vega, 2))}
+      ${legs.map(l => num(ivs[l.symbol] ? (ivs[l.symbol] * 100).toFixed(1) + '%' : '—')).join('')}</tr>`;
   }).join('');
-  const tzLabel = _dlFmt.localTimezone() || 'local';
-  return `<table style="width:100%;border-collapse:collapse;font-size:11px">
-    <thead style="position:sticky;top:0;background:#161b22;z-index:1">
-      <tr style="color:#8b949e;text-transform:uppercase;font-size:10px;letter-spacing:0.4px">
-        <th style="text-align:left;padding:6px 8px">Time (${tzLabel})</th>
-        <th style="text-align:right;padding:6px 8px">Spread $</th>
-        <th style="text-align:right;padding:6px 8px">vs Cost</th>
-        <th style="text-align:right;padding:6px 8px">Δ</th>
-        <th style="text-align:right;padding:6px 8px">Γ</th>
-        <th style="text-align:right;padding:6px 8px">Θ /day</th>
-        <th style="text-align:right;padding:6px 8px">Vega</th>
-        ${ivCols}
-      </tr>
-    </thead>
-    <tbody>${rows}</tbody>
-  </table>`;
+  return `<table class="dl-t" style="table-layout:auto"><thead><tr><th>${zt('美东时间', 'Time (ET)')}</th><th class="num">${zt('组合价', 'Spread price')}</th><th class="num">${zt('盈亏', 'P/L')}</th>
+      <th class="num">Delta</th><th class="num">Gamma</th><th class="num">${zt('Theta 每天', 'Theta a day')}</th><th class="num">Vega</th>
+      ${legs.map(l => `<th class="num">IV ${_aiEsc(l.label)}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-function _dlClearCanvas(c) {
-  if (!c) return;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#0d1117';
-  ctx.fillRect(0, 0, c.width, c.height);
+// Drawn with the pixels of the screen, so that lines and text are sharp on a Retina display too.
+function _dlCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect(), k = window.devicePixelRatio || 1;
+  const W = Math.max(200, Math.floor(rect.width)), H = Math.max(140, Math.floor(rect.height));
+  canvas.width = Math.round(W * k); canvas.height = Math.round(H * k);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(k, k);
+  ctx.fillStyle = '#080a1e'; ctx.fillRect(0, 0, W, H);
+  return { ctx, W, H };
 }
+// New York time, like the chart of the underlying above it
+const _dlTick = t => _dlWhen(new Date(t).toISOString()).slice(5, 16);
 
 function _dlDrawSingleSeries(canvas, points, meta, opts) {
-  const rect = canvas.getBoundingClientRect();
-  canvas.width  = Math.max(200, Math.floor(rect.width));
-  canvas.height = Math.max(140, Math.floor(rect.height));
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
+  const { ctx, W, H } = _dlCanvas(canvas);
   const padL = 50, padR = 50, padT = 12, padB = 22;
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
   if (!points.length) return;
   const vals = points.map(p => p.value);
   let vmax = Math.max(...vals);
@@ -8208,7 +9421,7 @@ function _dlDrawSingleSeries(canvas, points, meta, opts) {
   const fmt = (v) => {
     if (opts.format === '%') return v.toFixed(1) + '%';
     if (opts.format === 'g') return v.toFixed(3);
-    return '$' + v.toFixed(0);
+    return _dlMoney(v);
   };
 
   // Cost-basis horizontal line
@@ -8216,17 +9429,17 @@ function _dlDrawSingleSeries(canvas, points, meta, opts) {
     ctx.strokeStyle = '#d29922'; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
     ctx.beginPath(); ctx.moveTo(padL, sy(cost)); ctx.lineTo(W - padR, sy(cost)); ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = '#d29922'; ctx.font = '9px system-ui';
-    ctx.fillText('cost ' + fmt(cost), padL + 4, sy(cost) - 3);
+    ctx.fillStyle = '#d29922'; ctx.font = '11px system-ui';
+    ctx.fillText(zt('成本 ', 'cost ') + fmt(cost), padL + 4, sy(cost) - 3);
   }
   // Zero line for non-cost charts
   if (cost == null && vmin < 0 && vmax > 0) {
-    ctx.strokeStyle = '#30363d'; ctx.lineWidth = 1;
+    ctx.strokeStyle = '#343a63'; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(padL, sy(0)); ctx.lineTo(W - padR, sy(0)); ctx.stroke();
   }
 
   // Series line
-  ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 2;
+  ctx.strokeStyle = '#4db5f5'; ctx.lineWidth = 2;
   ctx.beginPath();
   points.forEach((p, i) => {
     const x = sx(Date.parse(p.ts)), y = sy(p.value);
@@ -8242,7 +9455,7 @@ function _dlDrawSingleSeries(canvas, points, meta, opts) {
   });
 
   // Y-axis labels
-  ctx.fillStyle = '#8b949e'; ctx.font = '10px system-ui'; ctx.textAlign = 'right';
+  ctx.fillStyle = '#a6acc4'; ctx.font = '11px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(fmt(vmax), padL - 4, padT + 9);
   ctx.fillText(fmt(vmin), padL - 4, H - padB + 3);
   // Last value annotation
@@ -8253,28 +9466,22 @@ function _dlDrawSingleSeries(canvas, points, meta, opts) {
   ctx.fillText(fmt(last.value), Math.min(W - padR, sx(Date.parse(last.ts)) + 6), sy(last.value) - 5);
 
   // X-axis ticks
-  ctx.fillStyle = '#8b949e'; ctx.font = '9px system-ui'; ctx.textAlign = 'center';
-  const ticks = 4;
+  ctx.fillStyle = '#a6acc4'; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+  const ticks = tmax > tmin ? 4 : 0;   // a single snapshot has one time
   for (let i = 0; i <= ticks; i++) {
     const t = tmin + (tspan * i / ticks);
-    const lbl = _dlFmt.fmtShort(new Date(t));
-    ctx.fillText(lbl, sx(t), H - 6);
+    ctx.fillText(_dlTick(t), sx(t), H - 6);
   }
 }
 
 function _dlDrawMultiSeries(canvas, series, opts) {
   /* Draw multiple lines (one per leg) on the same axes. */
-  const rect = canvas.getBoundingClientRect();
-  canvas.width  = Math.max(200, Math.floor(rect.width));
-  canvas.height = Math.max(140, Math.floor(rect.height));
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
+  const { ctx, W, H } = _dlCanvas(canvas);
   const padL = 50, padR = 60, padT = 12, padB = 22;
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
   const validSeries = series.filter(s => s.points && s.points.length > 0);
   if (!validSeries.length) {
-    ctx.fillStyle = '#8b949e'; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText('No data for this metric yet', W / 2, H / 2);
+    ctx.fillStyle = '#a6acc4'; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(zt('还没有这一项的数据', 'No data for this yet'), W / 2, H / 2);
     return;
   }
   const allVals = validSeries.flatMap(s => s.points.map(p => p.value));
@@ -8291,7 +9498,7 @@ function _dlDrawMultiSeries(canvas, series, opts) {
                   : opts.format === 'g' ? v.toFixed(3)
                   : '$' + v.toFixed(0);
 
-  const palette = ['#58a6ff', '#d29922', '#3fb950', '#f85149', '#8b949e', '#6d3eff'];
+  const palette = ['#4db5f5', '#d29922', '#3fb950', '#f85149', '#a6acc4', '#6d3eff'];
   validSeries.forEach((s, i) => {
     const color = palette[i % palette.length];
     ctx.strokeStyle = color; ctx.lineWidth = 2;
@@ -8306,112 +9513,52 @@ function _dlDrawMultiSeries(canvas, series, opts) {
       ctx.beginPath(); ctx.arc(sx(Date.parse(p.ts)), sy(p.value), 2, 0, Math.PI * 2); ctx.fill();
     });
     // Legend right edge
-    ctx.fillStyle = color; ctx.font = '10px system-ui'; ctx.textAlign = 'left';
+    ctx.fillStyle = color; ctx.font = '11px system-ui'; ctx.textAlign = 'left';
     ctx.fillText(s.label, W - padR + 4, padT + 12 + i * 14);
   });
 
-  ctx.fillStyle = '#8b949e'; ctx.font = '10px system-ui'; ctx.textAlign = 'right';
+  ctx.fillStyle = '#a6acc4'; ctx.font = '11px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(fmt(vmax), padL - 4, padT + 9);
   ctx.fillText(fmt(vmin), padL - 4, H - padB + 3);
-  ctx.font = '9px system-ui'; ctx.textAlign = 'center';
-  const ticks = 4;
+  ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+  const ticks = tmax > tmin ? 4 : 0;   // a single snapshot has one time
   for (let i = 0; i <= ticks; i++) {
     const t = tmin + (tspan * i / ticks);
-    const lbl = _dlFmt.fmtShort(new Date(t));
-    ctx.fillText(lbl, sx(t), H - 6);
+    ctx.fillText(_dlTick(t), sx(t), H - 6);
   }
 }
 
-// Legacy entry kept so the old code path doesn't blow up if anything still calls it.
-function _dlDrawMtmChart(canvas, points, meta) {
-  // Resize canvas to displayed pixel size for crisp rendering
-  const rect = canvas.getBoundingClientRect();
-  canvas.width  = Math.max(200, Math.floor(rect.width));
-  canvas.height = Math.max(140, Math.floor(rect.height));
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
-  const padL = 50, padR = 12, padT = 12, padB = 22;
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
-  if (!points.length) return;
-  const vals = points.map(p => p.mtm);
-  let vmax = Math.max(...vals);
-  let vmin = Math.min(...vals);
-  if (vmax === vmin) { vmax = vmax + 50; vmin = vmin - 50; }
-  // Anchor 0 line if cost basis sits in range
-  const cost = -((meta?.open_price || 0) * (meta?.quantity || 1));
-  if (cost && cost > vmax) vmax = cost;
-  if (cost && cost < vmin) vmin = cost;
-  const span = Math.max(1, vmax - vmin);
-  const ts = points.map(p => Date.parse(p.ts));
-  const tmin = ts[0], tmax = ts[ts.length - 1];
-  const tspan = Math.max(1, tmax - tmin);
-  const sx = t => padL + (t - tmin) / tspan * (W - padL - padR);
-  const sy = v => H - padB - (v - vmin) / span * (H - padT - padB);
-
-  // Cost-basis horizontal line
-  if (cost) {
-    ctx.strokeStyle = '#d29922'; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
-    ctx.beginPath(); ctx.moveTo(padL, sy(cost)); ctx.lineTo(W - padR, sy(cost)); ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = '#d29922'; ctx.font = '9px system-ui';
-    ctx.fillText('cost $' + cost.toFixed(0), padL + 4, sy(cost) - 3);
-  }
-
-  // MTM line
-  ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 2;
-  ctx.beginPath();
-  points.forEach((p, i) => {
-    const x = sx(Date.parse(p.ts)), y = sy(p.mtm);
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-
-  // Dots
-  points.forEach(p => {
-    ctx.fillStyle = (cost && p.mtm >= cost) ? '#3fb950' : '#f85149';
-    ctx.beginPath(); ctx.arc(sx(Date.parse(p.ts)), sy(p.mtm), 2.5, 0, Math.PI * 2); ctx.fill();
-  });
-
-  // Y-axis labels
-  ctx.fillStyle = '#8b949e'; ctx.font = '10px system-ui'; ctx.textAlign = 'right';
-  ctx.fillText('$' + vmax.toFixed(0), padL - 4, padT + 9);
-  ctx.fillText('$' + vmin.toFixed(0), padL - 4, H - padB + 3);
-  ctx.textAlign = 'left';
-  // Last value annotation
-  const last = points[points.length - 1];
-  ctx.fillStyle = (cost && last.mtm >= cost) ? '#3fb950' : '#f85149';
-  ctx.font = 'bold 11px system-ui';
-  ctx.fillText('$' + last.mtm.toFixed(0), W - padR - 50, sy(last.mtm) - 5);
-
-  // X-axis: a few date ticks
-  ctx.fillStyle = '#8b949e'; ctx.font = '9px system-ui'; ctx.textAlign = 'center';
-  const ticks = 4;
-  for (let i = 0; i <= ticks; i++) {
-    const t = tmin + (tspan * i / ticks);
-    const lbl = _dlFmt.fmtShort(new Date(t));
-    ctx.fillText(lbl, sx(t), H - 6);
-  }
-}
+// A side panel was dragged or hidden, or the window changed: the canvas has to be drawn again.
+window.addEventListener('resize', () => {
+  const body = document.getElementById('dl-metric-body');
+  if (body && body.offsetParent && _dlPriceHistory) _dlRenderMetricChart();
+});
+// The keys of the side panels, for the page in the frame: it only hears them while it has the focus.
+document.addEventListener('keydown', e => {
+  if ((e.key !== '[' && e.key !== ']') || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented || e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  const jf = document.getElementById('journalFrame');
+  if (jf && jf.offsetParent && jf.contentDocument) jf.contentDocument.dispatchEvent(new KeyboardEvent('keydown', { key: e.key, bubbles: true }));
+});
 
 let _dlDrawerDirty = false;
 function _dlMarkDirty() { _dlDrawerDirty = true; }
 
-async function dlCloseDrawer() {
-  if (_dlDrawerDirty) {
-    const yes = confirm(['You have unsaved changes.', '',
-      'OK  → save changes then close',
-      'Cancel → discard changes and close'].join('\\n'));
-    if (yes) {
-      const dr = document.getElementById('dl-drawer');
-      const ids = [dr.dataset.openEntryId, dr.dataset.closeEntryId].filter(Boolean);
-      _dlDrawerDirty = false;
-      // dlSaveTrade calls dlCloseDrawer at the end → reentry will skip the
-      // dirty-prompt because the flag is already cleared.
-      return dlSaveTrade(...ids);
-    }
-    // User chose Cancel → fall through, discard changes
+// Before the form is left: offer to save what was changed. False when saving failed, so that the
+// edits are still there.
+async function _dlLeave() {
+  if (!_dlDrawerDirty) return true;
+  const yes = confirm(zt('这笔交易有没保存的改动。\\n\\n确定：保存\\n取消：丢掉改动', 'This trade has unsaved changes.\\n\\nOK: save them\\nCancel: discard them'));
+  if (yes) {
+    const dr = document.getElementById('dl-drawer');
+    if (!await _dlSaveIds((dr.dataset.ids || '').split(','))) return false;
+    dlLoad();
   }
   _dlDrawerDirty = false;
+  return true;
+}
+
+async function dlCloseDrawer() {
+  if (!await _dlLeave()) return;
   const ov = document.getElementById('dl-overlay');
   if (ov) ov.style.display = 'none';
   // Clean up TV iframe (otherwise the next mount overlays it)
@@ -8420,31 +9567,28 @@ async function dlCloseDrawer() {
   dlLoad();   // refresh list
 }
 
+// The widget's ranges all end today, so the chart has to reach back to the day the trade was opened,
+// however short the trade was. A trade of two weeks in spring was not on its own chart in winter.
+function _dlTvRange(openAtIso, now) {
+  const days = openAtIso ? (now - new Date(openAtIso)) / 86400000 : 0;
+  return [[25, '1M'], [80, '3M'], [165, '6M'], [340, '12M']].find(([most]) => !(days > most))?.[1] || '60M';
+}
+
 // Inject a TradingView Advanced Chart widget into the given container.
-// Range chosen automatically from trade open/close span.
-function _dlMountTV(containerId, ticker, openAtIso, closeAtIso) {
+function _dlMountTV(containerId, ticker, openAtIso) {
   const container = document.getElementById(containerId);
   if (!container) return;
   while (container.firstChild) container.removeChild(container.firstChild);
-  // Compute the duration (in days) so the chart auto-zooms to a useful window
-  let rangeDays = 30;
-  if (openAtIso) {
-    const o = new Date(openAtIso);
-    const c = closeAtIso ? new Date(closeAtIso) : new Date();
-    const days = Math.max(1, Math.round((c - o) / 86400000));
-    rangeDays = Math.max(15, Math.min(180, days * 3));
-  }
-  const range = rangeDays <= 30 ? '1M' : rangeDays <= 90 ? '3M' : '6M';
   const cfg = {
     symbol: ticker,
     interval: 'D',
     timezone: 'America/New_York',
     theme: 'dark',
     style: '1',
-    locale: 'en',
-    backgroundColor: '#0d1117',
-    gridColor: 'rgba(48,54,61,0.6)',
-    range,
+    locale: zt('zh_CN', 'en'),
+    backgroundColor: '#080a1e',
+    gridColor: 'rgba(52,58,99,0.6)',
+    range: _dlTvRange(openAtIso, Date.now()),
     allow_symbol_change: false,
     hide_top_toolbar: false,
     hide_side_toolbar: false,   // ← keep drawing tools sidebar visible
@@ -8464,111 +9608,94 @@ function _dlMountTV(containerId, ticker, openAtIso, closeAtIso) {
   script.src = 'https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';
   script.async = true;
   script.textContent = JSON.stringify(cfg);
+  script.onerror = () => {
+    if (!container.contains(outer)) return;      // another trade is open by now
+    container.innerHTML = `<div class="none">${zt('K 线图来自 TradingView，这次没连上。', 'The price chart comes from TradingView, which did not answer.')} <button type="button" class="dl-tpl">${zt('重试', 'Try again')}</button></div>`;
+    container.querySelector('button').onclick = () => _dlMountTV(containerId, ticker, openAtIso);
+  };
   outer.appendChild(script);
 }
 
-function _dlChipsHtml(section, selected) {
-  const opts = _dlOptions[section] || {defaults:[], custom:[]};
-  let h = '<div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">';
-  for (const v of opts.defaults) {
-    const on = (selected || []).includes(v);
-    h += `<span class="dl-chip ${on?'active':''}" onclick="_dlToggleChip('${section}','${v.replace(/'/g,"\\'")}', this)">${v}</span>`;
-  }
-  for (const v of opts.custom) {
-    const on = (selected || []).includes(v);
-    h += `<span class="dl-chip ${on?'active':''}" onclick="_dlToggleChip('${section}','${v.replace(/'/g,"\\'")}', this)">${v} <span class="x" onclick="event.stopPropagation();_dlRemoveCustom('${section}','${v.replace(/'/g,"\\'")}')">×</span></span>`;
-  }
-  h += `<input class="dl-add-input" placeholder="+ add..." onkeydown="if(event.key==='Enter'){_dlAddCustom('${section}',this.value);this.value='';}">`;
-  h += '</div>';
-  return h;
+// Chips keep their stored value in data-v. What they show is a translation, and reading the answer
+// back from the text would save the translation.
+const _DL_WORDS = {
+  'Momentum': ['顺势', 'Momentum'], 'Mean Reversion': ['均值回归', 'Mean reversion'], 'Dip Buy': ['抄底', 'Dip buy'], 'Earnings Play': ['赌财报', 'Earnings play'],
+  'Hedge': ['对冲', 'Hedge'], 'IV Crush': ['赚 IV 下跌', 'IV crush'], 'Theta Decay': ['赚时间价值', 'Theta decay'],
+  'Winrate': ['胜率', 'Win rate'], 'Technical Analysis': ['技术分析', 'Technical analysis'], 'Fundamental': ['基本面', 'Fundamentals'], 'News': ['新闻', 'News'], 'Chart Pattern': ['图形', 'Chart pattern'],
+  'Gambling': ['赌一把', 'Gamble'], 'Low': ['低', 'Low'], 'Medium': ['中', 'Medium'], 'High': ['高', 'High'], 'System Signal': ['系统信号', 'System signal'],
+  'excitement': ['兴奋', 'Excited'], 'anxiety': ['焦虑', 'Anxious'], 'fomo': ['怕错过', 'Fear of missing out'], 'revenge': ['想翻本', 'Revenge'], 'panic': ['恐慌', 'Panic'],
+  'extreme_confidence': ['过度自信', 'Overconfident'], 'slept_7h': ['睡够 7 小时', 'Slept 7 hours'], 'stable_today': ['状态稳定', 'Steady'],
+  'Stop loss hit': ['到止损', 'Stop loss hit'], 'Take profit hit': ['到止盈', 'Take profit hit'], 'Held to expiration': ['拿到到期', 'Held to expiration'],
+  'Reduced risk (close part)': ['先平一部分', 'Closed part to cut risk'], 'Time stop (DTE)': ['时间到了', 'Time stop'], 'News-driven exit': ['消息出来', 'News'],
+  'Chased price': ['追高', 'Chased the price'], 'Sized too big': ['仓位太大', 'Sized too big'], 'No clear stop': ['没定止损', 'No clear stop'], 'Against trend': ['逆势', 'Against the trend'],
+  'Earnings within window': ['到期前有财报', 'Earnings before expiry'], 'Overconfidence': ['过度自信', 'Overconfident'], 'Doubled down after a loss': ['亏了又加仓', 'Doubled down after a loss'],
+  "Followed someone else's idea": ['跟别人的单', "Followed someone else's idea"], 'Skipped research': ['没做功课', 'Skipped research'], 'Too many open positions': ['开仓太多', 'Too many positions'],
+  'Risk too concentrated': ['风险太集中', 'Risk too concentrated'], 'Moved stop after entry': ['开仓后挪止损', 'Moved the stop'], 'Closed early on noise': ['小波动就平了', 'Closed early on noise'],
+  'Held losers too long': ['亏损拿太久', 'Held losers too long'],
+  'Moved stop further': ['把止损挪远', 'Moved the stop further'], 'Added size': ['加了仓', 'Added size'], 'Closed early (winner)': ['赚钱提前平', 'Closed a winner early'],
+  'Closed early (panic)': ['恐慌提前平', 'Closed early in panic'], 'Extended target': ['目标放远', 'Extended the target'], 'Nothing — followed plan': ['没有，照计划', 'None, followed the plan'],
+};
+function _dlWord(v) { const w = _DL_WORDS[v]; return _aiEsc(w ? zt(w[0], w[1]) : v); }
+
+function _dlChip(v, on, custom, text) {
+  return `<button type="button" class="dl-chip${on ? ' active' : ''}" data-v="${_aiEsc(v).replace(/"/g, '&quot;')}" onclick="_dlToggleChip(this)"><span>${text || _dlWord(v)}</span>`
+    + (custom ? `<span class="x" onclick="event.stopPropagation();_dlRemoveCustom(this)" title="${zt('删掉这个选项', 'Remove this choice')}"><i class="zi s zi-close"></i></span>` : '') + '</button>';
 }
 
-function _dlToggleChip(section, value, el) {
-  el.classList.toggle('active');
-  // Track in scope dataset (per-panel). Save reads from same scope.
-  const scope = _dlScope(el);
-  scope.dataset[section] = JSON.stringify(
-    Array.from(scope.querySelectorAll(`[data-section="${section}"] .dl-chip.active`))
-      .map(c => c.firstChild.textContent.trim().replace(/ ×$/, ''))
-      .filter(Boolean)
-  );
+// Every choice of one question. one = only one answer, kept in the panel's dataset.
+function _dlChoices(section, selected, one) {
+  const opts = _dlOptions[section] || {defaults:[], custom:[]}, on = v => one ? selected === v : (selected || []).includes(v);
+  // An answer that is no longer among the choices is drawn too: saving takes what is drawn, so it would be gone
+  const gone = (one ? [selected] : selected || []).filter(v => v && !opts.defaults.includes(v) && !opts.custom.includes(v));
+  return `<div class="dl-chips" ${one ? 'data-radio' : 'data-section'}="${section}">` + opts.defaults.map(v => _dlChip(v, on(v))).join('') + opts.custom.map(v => _dlChip(v, on(v), true)).join('')
+    + gone.map(v => _dlChip(v, true)).join('')
+    + `<input class="dl-add-input" placeholder="${zt('加一个', 'Add')}" onkeydown="if(event.key==='Enter'){_dlAddCustom('${section}',this.value);this.value='';}"></div>`;
+}
+function _chipsBlock(section, selected) { return _dlChoices(section, selected, false); }
+function _radioBlock(section, current) { return _dlChoices(section, current, true); }
+// Questions whose answers are fixed: [value, text] pairs
+function _dlPick(section, current, pairs, cls) {
+  return `<div class="dl-chips ${cls || ''}" data-radio="${section}">` + pairs.map(([v, text]) => _dlChip(v, current === v, false, text)).join('') + '</div>';
+}
+
+function _dlToggleChip(el) {
+  const radio = el.closest('[data-radio]');
+  if (!radio) { el.classList.toggle('active'); return; }
+  radio.querySelectorAll('.dl-chip').forEach(c => c.classList.toggle('active', c === el));
+  _dlScope(el).dataset[radio.dataset.radio] = el.dataset.v;
 }
 
 async function _dlAddCustom(section, value) {
   value = (value || '').trim();
   if (!value) return;
-  const r = await fetch('/api/journal_entries/options/' + section + '/add', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({value})
-  });
-  if (!r.ok) return;
-  // Update local options cache
-  _dlOptions = await fetch('/api/journal_entries/options').then(r => r.json());
-  // Insert chip in-place into all matching section blocks (open + close panels)
-  // WITHOUT re-rendering the drawer — this preserves all unsaved chip selections,
-  // sliders, textarea/input values that the user has typed.
-  const drawer = document.getElementById('dl-drawer');
-  const ve = value.replace(/'/g, "\\'");
-  const escAttr = value.replace(/"/g, '&quot;');
-  const chipExists = (container) =>
-    Array.from(container.querySelectorAll('.dl-chip')).some(
-      c => c.firstChild && c.firstChild.textContent.trim().replace(/ ×$/, '') === value
-    );
-  // Multi-select sections (data-section) — chips wrapped in inner flex div
-  drawer.querySelectorAll(`[data-section="${section}"] > div`).forEach(container => {
-    if (chipExists(container)) return;
-    const chip = document.createElement('span');
-    chip.className = 'dl-chip';
-    chip.setAttribute('onclick', `_dlToggleChip('${section}','${ve}', this)`);
-    chip.innerHTML = `${escAttr} <span class="x" onclick="event.stopPropagation();_dlRemoveCustom('${section}','${ve}')">×</span>`;
-    const input = container.querySelector('.dl-add-input');
-    if (input) { container.insertBefore(chip, input); input.value = ''; }
-    else container.appendChild(chip);
-  });
-  // Single-select sections (data-radio) — chips are direct children
-  drawer.querySelectorAll(`[data-radio="${section}"]`).forEach(container => {
-    if (chipExists(container)) return;
-    const chip = document.createElement('span');
-    chip.className = 'dl-chip';
-    chip.setAttribute('onclick', `_dlSetRadio('${section}','${ve}',this)`);
-    chip.innerHTML = `${escAttr} <span class="x" onclick="event.stopPropagation();_dlRemoveCustom('${section}','${ve}')">×</span>`;
-    const input = container.querySelector('.dl-add-input');
-    if (input) { container.insertBefore(chip, input); input.value = ''; }
-    else container.appendChild(chip);
+  try {
+    await _tjApi('/api/journal_entries/options/' + section + '/add', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({value})
+    });
+    _dlOptions = await _tjApi('/api/journal_entries/options');
+  } catch (e) { alert(zt('没有加上：', 'Not added: ') + e.message); return; }
+  // Put the chip in place, without drawing the form again: that would lose what is filled in
+  document.querySelectorAll(`#dl-drawer [data-section="${section}"], #dl-drawer [data-radio="${section}"]`).forEach(box => {
+    if ([...box.querySelectorAll('.dl-chip')].some(c => c.dataset.v === value)) return;
+    box.querySelector('.dl-add-input').insertAdjacentHTML('beforebegin', _dlChip(value, false, true));
   });
 }
 
-async function _dlRemoveCustom(section, value) {
-  if (!confirm('Delete chip: ' + value + '?')) return;
-  const r = await fetch('/api/journal_entries/options/' + section + '/' + encodeURIComponent(value), {method:'DELETE'});
-  if (!r.ok) return;
-  _dlOptions = await fetch('/api/journal_entries/options').then(r => r.json());
-  // Remove chips in-place across all panels — preserve the rest of the form state.
-  const drawer = document.getElementById('dl-drawer');
-  const containers = drawer.querySelectorAll(
-    `[data-section="${section}"] > div, [data-radio="${section}"]`
-  );
-  containers.forEach(container => {
-    Array.from(container.querySelectorAll('.dl-chip')).forEach(c => {
-      const label = c.firstChild && c.firstChild.textContent.trim().replace(/ ×$/, '');
-      if (label === value) {
-        // If this chip was active and it's a multi-select, also drop it from
-        // the panel dataset so save doesn't see a phantom.
-        if (c.classList.contains('active')) {
-          const scope = _dlScope(c);
-          const sec = container.closest('[data-section]')?.dataset.section
-                   || container.dataset.radio;
-          if (sec && container.closest('[data-section]')) {
-            try {
-              const arr = JSON.parse(scope.dataset[sec] || '[]').filter(x => x !== value);
-              scope.dataset[sec] = JSON.stringify(arr);
-            } catch (e) {}
-          } else if (sec && scope.dataset[sec] === value) {
-            delete scope.dataset[sec];
-          }
-        }
-        c.remove();
-      }
+async function _dlRemoveCustom(x) {
+  const chip = x.closest('.dl-chip'), box = chip.closest('[data-section], [data-radio]');
+  const section = box.dataset.section || box.dataset.radio, value = chip.dataset.v;
+  if (!confirm(zt('删掉选项「' + value + '」？', 'Remove the choice “' + value + '”?'))) return;
+  try {
+    await _tjApi('/api/journal_entries/options/' + section + '/' + encodeURIComponent(value), {method:'DELETE'});
+    _dlOptions = await _tjApi('/api/journal_entries/options');
+  } catch (e) { alert(zt('没有删掉：', 'Not removed: ') + e.message); return; }
+  document.querySelectorAll(`#dl-drawer [data-section="${section}"], #dl-drawer [data-radio="${section}"]`).forEach(b => {
+    b.querySelectorAll('.dl-chip').forEach(c => {
+      if (c.dataset.v !== value) return;
+      const scope = _dlScope(c);
+      if (b.dataset.radio && scope.dataset[section] === value) delete scope.dataset[section];
+      c.remove();
     });
   });
 }
@@ -8579,7 +9706,7 @@ function _dlComputeRiskReward(e) {
      Strike-width × $100 = max gross at expiration (if going to full value). */
   const legs = e.legs || [];
   if (legs.length !== 2) return null;
-  if (legs[0].type !== legs[1].type || legs[0].exp !== legs[1].exp) return null;
+  if (legs[0].type !== legs[1].type || legs[0].exp !== legs[1].exp || legs[0].quantity !== legs[1].quantity) return null;
   const sortedLegs = [...legs].sort((a, b) => a.strike - b.strike);
   const widthDollars = (sortedLegs[1].strike - sortedLegs[0].strike) * 100;
   const perSpread = e.open_price || 0;
@@ -8610,275 +9737,127 @@ function _dlComputeRiskReward(e) {
 }
 
 function _dlComputeDuration(e, closeAt) {
+  /* The same day in hours, longer in calendar days, as in the other tables. */
   if (!e || !e.open_at) return null;
-  const o = new Date(e.open_at);
-  const c = closeAt ? new Date(closeAt) : new Date();
-  const ms = c - o;
-  if (isNaN(ms)) return null;
-  const days = ms / 86400000;
-  if (days < 1) {
-    const hours = Math.round(days * 24);
-    return hours + 'h';
-  }
-  return Math.round(days) + 'd';
+  const o = new Date(e.open_at), c = closeAt ? new Date(closeAt) : new Date();
+  if (isNaN(c - o)) return null;
+  const days = Math.round((Date.parse(_dlDay(c)) - Date.parse(_dlDay(o))) / 86400000);
+  if (days >= 1) return zt(days + ' 天', days + 'd');
+  const min = Math.max(0, Math.round((c - o) / 60000));
+  return min < 60 ? zt(min + ' 分钟', min + ' min') : zt(Math.round(min / 60) + ' 小时', Math.round(min / 60) + 'h');
 }
+// YYYY-MM-DD in New York: the trading day, wherever the reader is
+const _dlDay = d => d.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 
-function _dlMetaHtml(e, closeEntry) {
-  const dirColor = e.direction === 'BULL' ? '#3fb950'
-                : e.direction === 'BEAR' ? '#f85149'
-                : e.direction === 'NEUTRAL' ? '#d29922' : '#8b949e';
-  const dirHtml = e.direction
-    ? `<span style="background:${dirColor}22;color:${dirColor};border:1px solid ${dirColor}66;font-size:11px;font-weight:700;padding:2px 8px;border-radius:4px;margin-right:8px">${e.direction}</span>` : '';
-  const perSpread = (e.open_price || 0);
-  const perSpreadStr = perSpread === 0 ? '—'
-    : (perSpread < 0 ? `<span style="color:#f85149">$${Math.abs(perSpread).toFixed(2)} debit</span>`
-                      : `<span style="color:#3fb950">$${perSpread.toFixed(2)} credit</span>`);
-
-  // Risk/Reward + max profit/loss
-  const rr = _dlComputeRiskReward(e);
-  let rrHtml = '';
-  if (rr) {
-    const lossColor = '#f85149', profitColor = '#3fb950';
-    // % of capital based on current TastyTrade NLV
-    const pctOfNlv = (_dlAccountNlv > 0)
-      ? (Math.abs(rr.maxLossTotal) / _dlAccountNlv * 100)
-      : null;
-    const pctOfNlvHtml = pctOfNlv != null
-      ? `<div style="color:${pctOfNlv >= 5 ? '#f85149' : pctOfNlv >= 2 ? '#d29922' : '#8b949e'};font-size:10px;font-weight:700">${pctOfNlv.toFixed(2)}% of NLV</div>`
-      : '';
-    rrHtml = `
-      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px;font-size:11px">
-        <div style="background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:6px 8px">
-          <div style="color:#8b949e;font-size:10px">MAX LOSS</div>
-          <div style="color:${lossColor};font-weight:700">$${rr.maxLossTotal.toFixed(0)}</div>
-          <div style="color:#8b949e;font-size:9px">$${rr.maxLossPer.toFixed(0)}/spread</div>
-          ${pctOfNlvHtml}
-        </div>
-        <div style="background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:6px 8px">
-          <div style="color:#8b949e;font-size:10px">MAX PROFIT</div>
-          <div style="color:${profitColor};font-weight:700">$${rr.maxProfitTotal.toFixed(0)}</div>
-          <div style="color:#8b949e;font-size:9px">$${rr.maxProfitPer.toFixed(0)}/spread</div>
-        </div>
-        <div style="background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:6px 8px">
-          <div style="color:#8b949e;font-size:10px">R:R RATIO</div>
-          <div style="color:${rr.rr >= 1.5 ? profitColor : '#d29922'};font-weight:700">${rr.rr.toFixed(2)}</div>
-          <div style="color:#8b949e;font-size:9px">${rr.type}</div>
-        </div>
-      </div>`;
-  }
-
-  // Outcome strip (P/L + Duration + Realized %)
-  let outcomeHtml = '';
-  if (closeEntry) {
-    const pnl = closeEntry.net_pnl;
-    const pnlColor = pnl >= 0 ? '#3fb950' : '#f85149';
-    const dur = _dlComputeDuration(e, closeEntry.close_at || closeEntry.close_date);
-    let realizedPct = '';
-    if (rr && pnl != null) {
+function _dlFactsHtml(t) {
+  const fig = (k, v, s, cls) => `<div class="zfig"><span class="k">${k}</span><span class="v ${cls || ''}">${v}</span>${s ? `<span class="s">${s}</span>` : ''}</div>`;
+  const e = t.open || t.close, rr = _dlComputeRiskReward(e), per = e.open_price || 0, out = [];
+  if (t.close) {
+    const pnl = t.pnl;
+    let share = '';
+    if (!t.done) share = zt(`平掉的 ${+t.gone.toFixed(2)} 份，其余还在持仓`, `${+t.gone.toFixed(2)} of ${e.quantity} closed, the rest still open`);
+    else if (rr && pnl != null) {
       const denom = pnl >= 0 ? rr.maxProfitTotal : Math.abs(rr.maxLossTotal);
-      if (denom > 0) {
-        const pct = (pnl / denom) * 100;
-        realizedPct = `<div style="color:#8b949e;font-size:9px">${pct.toFixed(0)}% of ${pnl>=0?'max profit':'max loss'}</div>`;
-      }
+      if (denom > 0) share = pnl >= 0 ? zt(`最大盈利的 ${(pnl / denom * 100).toFixed(0)}%`, `${(pnl / denom * 100).toFixed(0)}% of max profit`)
+        : zt(`最大亏损的 ${(-pnl / denom * 100).toFixed(0)}%`, `${(-pnl / denom * 100).toFixed(0)}% of max loss`);
     }
-    outcomeHtml = `
-      <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin-top:6px;font-size:11px">
-        <div style="background:#0d1117;border:1px solid ${pnlColor}66;border-radius:4px;padding:6px 8px">
-          <div style="color:#8b949e;font-size:10px">REALIZED P/L</div>
-          <div style="color:${pnlColor};font-weight:700;font-size:14px">${pnl>=0?'+':''}$${pnl.toFixed(0)}</div>
-          ${realizedPct}
-        </div>
-        <div style="background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:6px 8px">
-          <div style="color:#8b949e;font-size:10px">HELD</div>
-          <div style="color:#e6edf3;font-weight:700;font-size:14px">${dur || '—'}</div>
-          <div style="color:#8b949e;font-size:9px">${e.open_date} → ${closeEntry.close_date}</div>
-        </div>
-      </div>`;
-  } else {
-    // Active position — just duration so far
-    const dur = _dlComputeDuration(e, null);
-    if (dur) {
-      outcomeHtml = `
-        <div style="margin-top:6px;font-size:11px;color:#8b949e">⏱ Held: <b style="color:#e6edf3">${dur}</b> so far</div>`;
-    }
+    out.push(fig(zt('盈亏', 'P/L'), _dlMoney(pnl), share, _dlCls(pnl)));
   }
+  const held = _dlComputeDuration(e, t.done ? _dlClosedAt(t.close) : null);
+  out.push(fig(zt('持有', 'Held'), held || '—', t.done ? '' : zt('还在持仓', 'still open')));
+  out.push(fig(zt('开仓价', 'Entry price'), per ? _dlMoney(Math.abs(per), 2) : '—', per < 0 ? zt('付出', 'paid') : per > 0 ? zt('收入', 'received') : ''));
+  if (rr) {
+    const pct = _dlAccountNlv > 0 ? Math.abs(rr.maxLossTotal) / _dlAccountNlv * 100 : null;
+    out.push(fig(zt('最大亏损', 'Max loss'), _dlMoney(rr.maxLossTotal), pct == null ? '' : zt(`账户的 ${pct.toFixed(1)}%`, `${pct.toFixed(1)}% of account`)));
+    out.push(fig(zt('最大盈利', 'Max profit'), _dlMoney(rr.maxProfitTotal)));
+    out.push(fig(zt('盈亏比', 'Reward to risk'), rr.rr.toFixed(2)));
+  }
+  return '<div class="dl-facts">' + out.join('') + '</div>';
+}
+const _dlIds = t => [t.open, ...t.closes].filter(Boolean).map(x => x.id);
 
+function _dlLegsHtml(e) {
   const legs = e.legs || e.close_legs || [];
-  const legsTable = legs.length ? `
-    <table style="width:100%;font-size:10px;border-collapse:collapse;margin-top:8px;background:#0d1117;border:1px solid #30363d;border-radius:4px">
-      <thead><tr style="background:#161b22">
-        <th style="padding:3px 6px;text-align:left;color:#8b949e;font-weight:600">#</th>
-        <th style="padding:3px 6px;text-align:left;color:#8b949e;font-weight:600">Action</th>
-        <th style="padding:3px 6px;text-align:right;color:#8b949e;font-weight:600">Strike</th>
-        <th style="padding:3px 6px;text-align:right;color:#8b949e;font-weight:600">Qty</th>
-        <th style="padding:3px 6px;text-align:right;color:#8b949e;font-weight:600">Price</th>
-      </tr></thead>
-      <tbody>
-      ${legs.map((l, i) => `<tr style="border-top:1px solid #21262d">
-          <td style="padding:3px 6px;font-family:monospace;color:#58a6ff">${i+1}</td>
-          <td style="padding:3px 6px">${l.action || ''}</td>
-          <td style="padding:3px 6px;text-align:right;font-weight:600">${l.strike}${l.type || ''}</td>
-          <td style="padding:3px 6px;text-align:right">${l.quantity}</td>
-          <td style="padding:3px 6px;text-align:right;color:#8b949e">$${(l.price || 0).toFixed(2)}</td>
-        </tr>`).join('')}
-      </tbody>
-    </table>` : '';
-  return `
-    <div class="dl-readonly">
-      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">
-        ${dirHtml}
-        <b style="font-size:15px">${e.ticker}</b>
-        <span style="color:#e6edf3;font-weight:600">${e.spread_label || ''}</span>
-        <span style="color:#8b949e">×${e.quantity || '?'}</span>
-        <span style="color:#8b949e;background:#161b22;border:1px solid #30363d;padding:1px 6px;border-radius:3px;font-size:10px">${e.strategy || ''}</span>
-      </div>
-      <div style="margin-top:6px;color:#8b949e;font-size:11px">
-        Open ${e.open_date || ''} · per-spread ${perSpreadStr}
-      </div>
-      ${rrHtml}
-      ${outcomeHtml}
-      ${legsTable}
-    </div>
-  `;
+  if (!legs.length) return '';
+  return `<div class="dl-more dl-legs"><h4>${zt('每条腿', 'Legs')}</h4><table class="dl-t"><thead><tr><th>${zt('动作', 'Action')}</th><th class="num">${zt('行权价', 'Strike')}</th>
+    <th class="num">${zt('数量', 'Quantity')}</th><th class="num">${zt('价格', 'Price')}</th></tr></thead><tbody>${legs.map(l => `<tr style="cursor:default"><td>${_aiEsc(l.action || '')}</td>
+      <td class="num">${l.strike ?? ''}${_aiEsc(l.type || '')}</td><td class="num">${l.quantity}</td><td class="num">${_dlMoney(l.price || 0, 2)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
-function _dlSidePanel(side, entry) {
+// How an option ended without an order. Expired says nothing about its value: one in the money is settled for it.
+const _DL_ENDED = { expired: ['到期', 'expired'], assigned: ['被指派', 'assigned'], exercised: ['行权', 'exercised'] };
+const _dlEnded = c => { const w = _DL_ENDED[c.closed_by]; return w ? zt(w[0], w[1]) : ''; };
+
+function _dlSidePanel(side, entry, which) {
   /* Wrap a form in a scoped panel. Each panel has its own dataset for radio
      state, its own thesis/notes/lesson inputs, and its own entry-id so the
      save logic can patch each side independently. */
   const isOpen = side === 'open';
-  const accent = isOpen ? '#1f6feb' : '#6d3eff';
-  const title = isOpen ? '📝 Open Decision' : '📕 Close Review';
-  // status === 'pending' here means the journal entry hasn't been filled out by the
-  // user yet — NOT that the broker order is unfilled. Old label "pending fill" was
-  // misleading (looked like an open order).
-  const fillStatus = entry.status === 'pending'
-    ? '<span style="font-size:10px;color:#d29922">📝 needs review</span>'
-    : '<span style="font-size:10px;color:#3fb950">✓ reviewed</span>';
-  const formHtml = isOpen ? _dlRenderOpenForm(entry) : _dlRenderCloseForm(entry);
-  return `<div class="dl-side dl-side-${side}" data-side="${side}" data-entry-id="${entry.id}" style="margin-top:14px;padding-top:10px;border-top:2px solid ${accent}33">
-    <div class="dl-section-title" style="color:${accent};display:flex;align-items:center;gap:8px;font-size:12px;margin-bottom:6px">
-      <span>${title}</span>
-      <span style="margin-left:auto">${fillStatus}</span>
-    </div>
-    ${formHtml}
+  return `<div class="dl-side dl-side-${side}" data-side="${side}" data-entry-id="${entry.id}">
+    <div class="dl-side-h">${isOpen ? zt('为什么开仓', 'Why you opened it') : zt('为什么平仓', 'Why you closed it')}${which || ''}
+      <span class="note">${entry.status === 'pending' ? zt('还没写', 'not written yet') : zt('已写', 'written')}</span></div>
+    ${isOpen ? _dlRenderOpenForm(entry) : _dlRenderCloseForm(entry)}
   </div>`;
 }
 
-function _dlRenderTrade(open, close) {
-  /* Full-screen overlay: compact left column (metadata + open form +
-     close form stacked) + TradingView chart on the right. */
-  const e = open || close;
-  const closed = !!close;
-  const headerColor = closed ? '#6d3eff' : '#1f6feb';
-  const headerLabel = closed ? '🔒 Trade Closed — Decision + Review' : '🟢 Active Position — Decision';
+// "2026-12-25 09:50 ET": market time, as in the other tables; a day without a time stays a day
+function _dlWhen(iso) {
+  const d = new Date(iso);
+  if (!iso || isNaN(d)) return iso || '—';
+  return String(iso).length <= 10 ? iso : _dlDay(d) + ' ' + d.toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit' }) + ' ET';
+}
 
-  // Save button — saves both sides if both present
-  const ids = [];
-  if (open) ids.push("'" + open.id + "'");
-  if (close) ids.push("'" + close.id + "'");
-  const saveCall = `dlSaveTrade(${ids.join(',')})`;
+const _DL_DIRECTION = { BULL: ['看涨', 'bullish'], BEAR: ['看跌', 'bearish'], NEUTRAL: ['中性', 'neutral'] };
 
-  // Left column: metadata + Open Decision + (if closed) Close Review, stacked
-  let leftBody = '';
-  leftBody += _dlMetaHtml(e, close);
-  if (open) leftBody += _dlSidePanel('open', open);
-  if (close) leftBody += _dlSidePanel('close', close);
-
-  // Chart subtitle: open / close timeline
-  const fmtDt = (s) => _dlFmt.fmtFriendly(s);   // local TZ, 12-hour
-  const tvSubtitle = closed
-    ? `📅 Open: <b style="color:#e6edf3">${fmtDt(e.open_at)}</b> → Close: <b style="color:#e6edf3">${fmtDt(close.close_at || close.close_date)}</b> | ${e.ticker} — ${e.strategy || 'spread'}`
-    : `📅 Open: <b style="color:#e6edf3">${fmtDt(e.open_at)}</b> | Still Open | ${e.ticker} — ${e.strategy || 'spread'}`;
-
-  // Pick the entry id we'll attach screenshots to (prefer open entry)
-  const targetForShots = (open && open.id) || (close && close.id);
+function _dlRenderTrade(t) {
+  /* Figures across the top; the forms on the left; the chart on the right. */
+  const { open, close, closes } = t, e = open || close;
+  const ids = _dlIds(t).map(x => "'" + x + "'").join(',');
+  const ended = _dlEnded(close || {});
+  // closed in steps: a form for each, the last one first, as it is the one still to be written
+  const which = (c, i) => closes.length < 2 ? '' : zt(`，第 ${i + 1} 次`, `, part ${i + 1}`)
+    + ` <span class="note">${[c.close_date, _dlEnded(c), '×' + +(c.quantity || 0).toFixed(2), _dlMoney(c.net_pnl)].filter(Boolean).join(zt('，', ', '))}</span>`;
+  const dir = _DL_DIRECTION[e.direction];
+  const pills = [['mtm', zt('组合价', 'Spread price')], ['iv', 'IV'], ['delta', 'Delta'], ['gamma', 'Gamma'], ['theta', 'Theta'], ['vega', 'Vega'], ['table', zt('表格', 'Table')]];
   return `
-    <div style="display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid #30363d;background:#161b22">
-      <button onclick="dlCloseDrawer()" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:6px 12px;border-radius:6px;cursor:pointer">← Close</button>
-      <h3 style="margin:0;color:${headerColor};font-size:15px">${headerLabel}</h3>
-      <div style="margin-left:auto;display:flex;gap:8px">
-        <button onclick="dlCaptureScreenshot('${targetForShots}')" title="Capture the TradingView chart with your annotations" style="background:#21262d;color:#d29922;border:1px solid #d2992266;padding:7px 14px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600">📸 Capture chart</button>
-        <button onclick="${saveCall}" style="background:#3fb950;color:#000;border:none;padding:7px 16px;border-radius:6px;font-weight:700;cursor:pointer;font-size:12px">Save All</button>
-      </div>
+    <div class="dl-head">
+      <span class="n">${_aiEsc(e.ticker)}</span>
+      <span class="m">${_aiEsc(e.spread_label || '')}${e.quantity ? ' ×' + e.quantity : ''}, ${_aiEsc(e.strategy || '')}${dir ? zt('，', ', ') + zt(dir[0], dir[1]) : ''}</span>
+      <span class="sp"></span>
+      <button class="zb" onclick="dlCaptureScreenshot('${(open || close).id}')" title="${zt('把右边的图连同画线存进这条记录', 'Save the chart with your drawings to this record')}">${zt('截图', 'Screenshot')}</button>
+      <button class="zb primary" onclick="dlSaveTrade(${ids})">${zt('保存', 'Save')}</button>
+      <button class="zb icon quiet dl-shut" onclick="dlCloseDrawer()" title="${zt('关闭', 'Close')}"><i class="zi s zi-close"></i></button>
     </div>
-    <div style="display:grid;grid-template-columns:480px 1fr;height:100%;min-height:0;overflow:hidden">
-      <!-- Left column: forms + screenshot strip at the top -->
-      <div style="overflow-y:auto;padding:14px;border-right:1px solid #30363d;background:#0d1117">
-        ${_dlScreenshotsStrip(open, close)}
-        ${leftBody}
+    ${_dlFactsHtml(t)}
+    <div class="dl-two">
+      <div class="dl-left" data-zside="journal-trade" data-zside-name="理由表单|Your reasons" data-zside-from="960" data-zside-w="${Math.round(Math.min(560, Math.max(300, innerWidth * .33)))}" data-zside-min="270" data-zside-max="720">
+        ${closes.map((c, i) => _dlSidePanel('close', c, which(c, i))).reverse().join('')}
+        ${open ? _dlSidePanel('open', open) : ''}
+        <div id="dl-shots">${_dlScreenshotsStrip([open, ...closes])}</div>
+        ${_dlLegsHtml(e)}
       </div>
-      <!-- Right column: TradingView chart on top, collapsible spread metrics panel below.
-           Default: TV gets the full height (metrics panel collapsed) so the chart
-           is large enough to read. Click the ▼ to expand the metrics. -->
-      <div style="display:flex;flex-direction:column;overflow:hidden;background:#0d1117">
-        <div style="padding:8px 14px;border-bottom:1px solid #30363d;font-size:11px;color:#8b949e;background:#161b22;flex-shrink:0">
-          ${tvSubtitle}
+      <div class="dl-right">
+        <div class="dl-when">${zt('开仓 ', 'Opened ') + _dlWhen(e.open_at) + (t.done ? zt('，平仓 ', ', closed ') + _dlWhen(_dlClosedAt(close)) + (ended && zt('（' + ended + '）', ' (' + ended + ')')) : zt('，持仓中', ', still open'))}</div>
+        <div id="dl-tv"></div>
+        <div class="dl-metrics">
+          <button id="dl-metric-toggle" class="zb icon quiet" onclick="_dlToggleMetricsPanel()" title="${zt('显示或收起持有期间的价格和希腊值', 'Show or hide price and Greeks while held')}"><i class="zi s zi-up"></i></button>
+          ${pills.map(([k, label]) => `<button class="dl-metric-pill${k === 'mtm' ? ' active' : ''}" data-metric="${k}" onclick="_dlSetMetric('${k}')">${label}</button>`).join('')}
+          <span id="dl-mtm-info"></span>
         </div>
-        <div id="dl-tv" style="flex:1;min-height:0"></div>
-        <div style="border-top:1px solid #30363d;background:#161b22;flex-shrink:0;display:flex;align-items:center;gap:0;padding:0 6px">
-          <button id="dl-metric-toggle" onclick="_dlToggleMetricsPanel()"
-                  title="Show / hide spread metrics"
-                  style="background:transparent;border:none;color:#58a6ff;font-size:13px;cursor:pointer;padding:6px 8px;font-weight:700">▶</button>
-          <button class="dl-metric-pill active" data-metric="mtm"   onclick="_dlSetMetric('mtm')">Spread $</button>
-          <button class="dl-metric-pill" data-metric="iv"    onclick="_dlSetMetric('iv')">IV</button>
-          <button class="dl-metric-pill" data-metric="delta" onclick="_dlSetMetric('delta')">Δ</button>
-          <button class="dl-metric-pill" data-metric="gamma" onclick="_dlSetMetric('gamma')">Γ</button>
-          <button class="dl-metric-pill" data-metric="theta" onclick="_dlSetMetric('theta')">Θ</button>
-          <button class="dl-metric-pill" data-metric="vega"  onclick="_dlSetMetric('vega')">Vega</button>
-          <button class="dl-metric-pill" data-metric="table" onclick="_dlSetMetric('table')">📋 Table</button>
-          <span id="dl-mtm-info" style="margin-left:auto;font-size:10px;color:#8b949e;padding-right:10px">— loading —</span>
-        </div>
-        <div id="dl-metric-body" style="display:none;flex:0 0 auto;height:240px;border-bottom:1px solid #30363d;overflow:hidden;position:relative">
-          <canvas id="dl-mtm-canvas" style="display:block;width:100%;height:100%;background:#0d1117"></canvas>
-          <div id="dl-mtm-table" style="display:none;width:100%;height:100%;overflow:auto;background:#0d1117;color:#e6edf3;font-size:11px"></div>
+        <div id="dl-metric-body" style="display:none">
+          <canvas id="dl-mtm-canvas"></canvas>
+          <div id="dl-mtm-table" style="display:none"></div>
         </div>
       </div>
-    </div>
-  ` + (() => {
-    setTimeout(() => {
-      const dr = document.getElementById('dl-drawer');
-      if (open) dr.dataset.openEntryId = open.id;
-      if (close) dr.dataset.closeEntryId = close.id;
-    }, 0);
-    return '';
-  })();
+    </div>`;
 }
 
 function _section(title, body) {
-  return `<div class="dl-section"><div class="dl-section-title">${title}</div>${body}</div>`;
+  return `<div class="dl-section"><div class="dl-section-title">${title}</div><div>${body}</div></div>`;
 }
 
-// Same as _section but with a right-aligned action button (e.g. ✏️ pencil).
-function _sectionWithAction(title, actionBtn, body) {
-  return `<div class="dl-section">
-    <div class="dl-section-title" style="display:flex;align-items:center">
-      <span>${title}</span>
-      ${actionBtn}
-    </div>${body}</div>`;
-}
-
-function _chipsBlock(section, selected) {
-  return `<div data-section="${section}">${_dlChipsHtml(section, selected)}</div>`;
-}
-
-function _radioBlock(section, current) {
-  // Single-select pill row
-  const opts = _dlOptions[section] || {defaults:[], custom:[]};
-  let h = '<div style="display:flex;flex-wrap:wrap;gap:4px" data-radio="' + section + '">';
-  const all = [...opts.defaults, ...opts.custom];
-  for (const v of all) {
-    const on = current === v;
-    const ve = v.replace(/'/g, "\\'");
-    const xBtn = opts.custom.includes(v)
-      ? ` <span class="x" onclick="event.stopPropagation();_dlRemoveCustom('${section}','${ve}')">×</span>`
-      : '';
-    h += `<span class="dl-chip ${on?'active':''}" onclick="_dlSetRadio('${section}','${ve}',this)">${v}${xBtn}</span>`;
-  }
-  h += `<input class="dl-add-input" placeholder="+ add..." onkeydown="if(event.key==='Enter'){_dlAddCustom('${section}',this.value);this.value='';}">`;
-  h += '</div>';
-  return h;
-}
+// Same as _section but with a button after the title (the pencil of the Greeks).
+function _sectionWithAction(title, actionBtn, body) { return _section('<span>' + title + '</span>' + actionBtn, body); }
 
 // Find the form-panel scope (`.dl-side`) for a clicked element. Returns the
 // drawer itself as a fallback for legacy single-form path.
@@ -8886,347 +9865,112 @@ function _dlScope(el) {
   return (el && el.closest && el.closest('.dl-side')) || document.getElementById('dl-drawer');
 }
 
-function _dlSetRadio(section, value, el) {
-  const parent = el.parentElement;
-  parent.querySelectorAll('.dl-chip').forEach(c => c.classList.remove('active'));
-  el.classList.add('active');
-  _dlScope(el).dataset[section] = value;
+// Price, IV and Greeks at entry or exit: filled in by journal_greeks, and editable with the pencil.
+// The inputs are always in the page, so that saving sends the values back unchanged.
+function _dlGreeksHtml(e, at, names) {
+  const val = { spot: e['spot_at_' + at], price: e[at + '_price'], pop: e['pop_at_' + at], iv: e['iv_at_' + at],
+                delta: e['delta_at_' + at], theta: e['theta_at_' + at], gamma: e['gamma_at_' + at], vega: e['vega_at_' + at] };
+  const label = { spot: zt('股价', 'Stock price'), price: zt('价格', 'Price'), pop: zt('胜率 %', 'POP %'), iv: 'IV %', delta: 'Delta', theta: 'Theta', gamma: 'Gamma', vega: 'Vega' };
+  const grid = (cls, hide, cell) => `<div class="dl-gs ${cls}" ${hide ? 'style="display:none"' : ''}>` + Object.keys(label).map(k => `<label><span>${label[k]}</span>${cell(k)}</label>`).join('') + '</div>';
+  return grid('dl-greeks-show', false, k => `<b>${val[k] == null ? '—' : val[k]}</b>`)
+    + grid('dl-greeks-edit', true, k => `<input type="number" step="any" class="zin ${names[k]}" value="${val[k] == null ? '' : val[k]}">`);
 }
-
-function _slidersBlock(emotionKeys, current) {
-  let h = '<div data-section="emotion">';
-  for (const k of emotionKeys) {
-    const v = (current || {})[k];
-    const isBinary = (k === 'slept_7h' || k === 'stable_today');
-    if (isBinary) {
-      const on = v === 1 || v === true;
-      h += `<div class="dl-slider-row"><label>${k.replace(/_/g,' ')}</label>
-        <span class="dl-chip ${on?'active':''}" onclick="_dlBinaryEmotion('${k}',true,this)">Yes</span>
-        <span class="dl-chip ${v===0||v===false?'active':''}" onclick="_dlBinaryEmotion('${k}',false,this)">No</span></div>`;
-    } else {
-      const val = v == null ? 5 : v;
-      h += `<div class="dl-slider-row"><label>${k.replace(/_/g,' ')}</label>
-        <input type="range" min="0" max="10" value="${val}" oninput="_dlSliderEmotion('${k}', this.value, this)">
-        <span class="val">${val}</span></div>`;
-    }
-  }
-  h += '</div>';
-  return h;
-}
-
-function _dlSliderEmotion(k, v, el) {
-  // Stash emotion in the panel's dataset (one panel per side).
-  const scope = _dlScope(el);
-  let emo = {};
-  try { emo = JSON.parse(scope.dataset.emotion || '{}'); } catch (e) {}
-  emo[k] = parseInt(v);
-  scope.dataset.emotion = JSON.stringify(emo);
-  el.parentElement.querySelector('.val').textContent = v;
-}
-function _dlBinaryEmotion(k, val, el) {
-  const scope = _dlScope(el);
-  let emo = {};
-  try { emo = JSON.parse(scope.dataset.emotion || '{}'); } catch (e) {}
-  emo[k] = val ? 1 : 0;
-  scope.dataset.emotion = JSON.stringify(emo);
-  el.parentElement.querySelectorAll('.dl-chip').forEach(c => c.classList.remove('active'));
-  el.classList.add('active');
-}
-
-// Greeks/IV/COP display — read-only by default with a pencil ✏️ to switch
-// into edit mode. Auto-fill values come from journal_greeks compute, but the
-// user can override anything (override is honored — collect reads inputs if
-// they're rendered, otherwise leaves values untouched on PATCH).
 function _greeksTableHtml(e) {
-  // Read-only summary line (the default view)
-  const fmtNum = (v, suffix='') => v == null ? '<span style="color:#666">—</span>' : `<b style="color:#e6edf3">${v}${suffix}</b>`;
-  const display = `
-    <div class="dl-greeks-display" style="font-family:monospace;font-size:11px;color:#8b949e;line-height:1.7">
-      ${e.spot_at_open != null ? `spot ${fmtNum(e.spot_at_open, '')} · ` : ''}
-      price ${fmtNum(e.open_price, '')} ·
-      POP ${fmtNum(e.pop_at_open, '%')} ·
-      IV ${fmtNum(e.iv_at_open, '%')} ·
-      Δ ${fmtNum(e.delta_at_open)} ·
-      Θ ${fmtNum(e.theta_at_open)} ·
-      Γ ${fmtNum(e.gamma_at_open)} ·
-      V ${fmtNum(e.vega_at_open)}
-    </div>`;
-  // Edit form (hidden by default)
-  const inp = (cls, val, ph) =>
-    `<input type="number" step="any" class="${cls}" value="${val == null ? '' : val}" placeholder="${ph}"
-      style="width:100%;background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:4px 6px;border-radius:3px;font-size:12px;text-align:right">`;
-  const cell = (label, sub, input) => `<td style="padding:3px 4px;vertical-align:top">
-      <div style="font-size:9px;color:#8b949e;text-transform:uppercase;letter-spacing:.4px;margin-bottom:2px">${label}<span style="color:#666;font-weight:400;text-transform:none;margin-left:3px">${sub}</span></div>
-      ${input}
-    </td>`;
-  const editForm = `
-    <div class="dl-greeks-edit" style="display:none">
-      <table style="width:100%;border-collapse:collapse;table-layout:fixed">
-        <tr>
-          ${cell('Spot', '$', inp('dl-spot-input',  e.spot_at_open,  ''))}
-          ${cell('Price', '$', inp('dl-openprice-input', e.open_price, ''))}
-          ${cell('POP', '%', inp('dl-pop-input',   e.pop_at_open, ''))}
-          ${cell('IV',  '%', inp('dl-iv-input',    e.iv_at_open,  ''))}
-        </tr>
-        <tr>
-          ${cell('Δ Delta', '', inp('dl-delta-input', e.delta_at_open, ''))}
-          ${cell('Θ Theta', '$/d', inp('dl-theta-input', e.theta_at_open, ''))}
-          ${cell('Γ Gamma', '', inp('dl-gamma-input', e.gamma_at_open, ''))}
-          ${cell('V Vega',  '$/iv', inp('dl-vega-input', e.vega_at_open, ''))}
-        </tr>
-      </table>
-    </div>`;
-  return display + editForm;
+  return _dlGreeksHtml(e, 'open', { spot: 'dl-spot-input', price: 'dl-openprice-input', pop: 'dl-pop-input', iv: 'dl-iv-input', delta: 'dl-delta-input', theta: 'dl-theta-input', gamma: 'dl-gamma-input', vega: 'dl-vega-input' });
 }
-
-// Same idea for close-side: display by default + ✏️ for edit.
 function _greeksCloseTableHtml(e) {
-  const fmtNum = (v, suffix='') => v == null ? '<span style="color:#666">—</span>' : `<b style="color:#e6edf3">${v}${suffix}</b>`;
-  const display = `
-    <div class="dl-greeks-close-display" style="font-family:monospace;font-size:11px;color:#8b949e;line-height:1.7">
-      ${e.spot_at_close != null ? `spot ${fmtNum(e.spot_at_close)} · ` : ''}
-      price ${fmtNum(e.close_price)} ·
-      POP ${fmtNum(e.pop_at_close, '%')} ·
-      IV ${fmtNum(e.iv_at_close, '%')} ·
-      Δ ${fmtNum(e.delta_at_close)} ·
-      Θ ${fmtNum(e.theta_at_close)} ·
-      Γ ${fmtNum(e.gamma_at_close)} ·
-      V ${fmtNum(e.vega_at_close)}
-    </div>`;
-  const inp = (cls, val) =>
-    `<input type="number" step="any" class="${cls}" value="${val == null ? '' : val}"
-      style="width:100%;background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:4px 6px;border-radius:3px;font-size:12px;text-align:right">`;
-  const cell = (label, sub, input) => `<td style="padding:3px 4px;vertical-align:top">
-      <div style="font-size:9px;color:#8b949e;text-transform:uppercase;letter-spacing:.4px;margin-bottom:2px">${label}<span style="color:#666;font-weight:400;text-transform:none;margin-left:3px">${sub}</span></div>
-      ${input}
-    </td>`;
-  const editForm = `
-    <div class="dl-greeks-close-edit" style="display:none">
-      <table style="width:100%;border-collapse:collapse;table-layout:fixed">
-        <tr>
-          ${cell('Spot', '$', inp('dl-spot-close-input', e.spot_at_close))}
-          ${cell('Price', '$', inp('dl-closeprice-input', e.close_price))}
-          ${cell('POP', '%', inp('dl-pop-close-input', e.pop_at_close))}
-          ${cell('IV',  '%', inp('dl-iv-close-input',  e.iv_at_close))}
-        </tr>
-        <tr>
-          ${cell('Δ Delta', '', inp('dl-delta-close-input', e.delta_at_close))}
-          ${cell('Θ Theta', '$/d', inp('dl-theta-close-input', e.theta_at_close))}
-          ${cell('Γ Gamma', '', inp('dl-gamma-close-input', e.gamma_at_close))}
-          ${cell('V Vega',  '$/iv', inp('dl-vega-close-input', e.vega_at_close))}
-        </tr>
-      </table>
-    </div>`;
-  return display + editForm;
+  return _dlGreeksHtml(e, 'close', { spot: 'dl-spot-close-input', price: 'dl-closeprice-input', pop: 'dl-pop-close-input', iv: 'dl-iv-close-input', delta: 'dl-delta-close-input', theta: 'dl-theta-close-input', gamma: 'dl-gamma-close-input', vega: 'dl-vega-close-input' });
 }
+const _dlPencil = () => `<button type="button" class="zb icon quiet" onclick="_dlToggleGreeksEdit(this)" title="${zt('改这些数', 'Edit these numbers')}"><i class="zi s zi-pencil"></i></button>`;
 
-// Toggle the display ↔ edit view. The pencil button next to the section
-// title fires this; selector lets one button serve both open + close panels.
-function _dlToggleGreeksEdit(btn, displaySel, editSel) {
-  const sect = btn.closest('.dl-section');
-  if (!sect) return;
-  const disp = sect.querySelector(displaySel);
-  const edit = sect.querySelector(editSel);
-  if (!disp || !edit) return;
+function _dlToggleGreeksEdit(btn) {
+  const sect = btn.closest('.dl-section'), show = sect.querySelector('.dl-greeks-show'), edit = sect.querySelector('.dl-greeks-edit');
   const editing = edit.style.display === 'none';
-  disp.style.display = editing ? 'none' : '';
+  show.style.display = editing ? 'none' : '';
   edit.style.display = editing ? '' : 'none';
-  btn.textContent = editing ? '✓' : '✏️';
-  btn.title = editing ? 'Done editing' : 'Edit Greeks/price';
+  // back to reading: show what was typed
+  if (!editing) edit.querySelectorAll('input').forEach((inp, i) => { show.querySelectorAll('b')[i].textContent = inp.value === '' ? '—' : inp.value; });
+  btn.classList.toggle('on', editing);
 }
 
+// One click fills several answers. The values are the stored ones, some of them the user's own.
 const _DL_OPEN_TEMPLATES = [
-  { label: '🎯 超跌反弹', chips: { logic_type: ['Dip Buy','Mean Reversion'], signal_sources: ['OptionStrat'], confidence: 'Low', emotion_keys: ['stable_today'] } },
-  { label: '📈 趋势追涨', chips: { logic_type: ['Momentum','Mean Reversion'], signal_sources: ['OptionStrat','Technical Analysis'], confidence: 'High', emotion_keys: ['stable_today'] } },
-  { label: '🛡️ 对冲单', chips: { logic_type: ['Hedge'], signal_sources: ['OptionStrat'], confidence: 'Medium', emotion_keys: ['stable_today'] } },
-  { label: '🎲 赌一把', chips: { logic_type: ['赌博'], signal_sources: ['OptionStrat'], confidence: 'Gambling', emotion_keys: ['fomo'] } },
+  { zh: '超跌反弹', en: 'Oversold bounce', chips: { logic_type: ['Dip Buy','Mean Reversion'], signal_sources: ['OptionStrat'], confidence: 'Low', emotion_keys: ['stable_today'] } },
+  { zh: '趋势追涨', en: 'Follow the trend', chips: { logic_type: ['Momentum','Mean Reversion'], signal_sources: ['OptionStrat','Technical Analysis'], confidence: 'High', emotion_keys: ['stable_today'] } },
+  { zh: '对冲单', en: 'Hedge', chips: { logic_type: ['Hedge'], signal_sources: ['OptionStrat'], confidence: 'Medium', emotion_keys: ['stable_today'] } },
+  { zh: '赌一把', en: 'Gamble', chips: { logic_type: ['赌博'], signal_sources: ['OptionStrat'], confidence: 'Gambling', emotion_keys: ['fomo'] } },
 ];
 
 const _DL_CLOSE_TEMPLATES = [
-  { label: '✅ 止盈平仓', chips: { close_logic: ['Reduced risk (close part)','Take profit hit'], quadrant: 'good_dec_good_res', mistakes_made: [], rule_changes_midway: [] } },
-  { label: '😞 没拿住', chips: { close_logic: ['Reduced risk (close part)'], quadrant: 'good_dec_bad_res', mistakes_made: ['没拿住','没有提前止盈'], rule_changes_midway: [] } },
-  { label: '😤 乱抄底跟单', chips: { close_logic: ['Reduced risk (close part)','Stop loss hit'], quadrant: 'bad_dec_bad_res', mistakes_made: ['乱抄底','乱跟单','开单时间太短','没拿住'], rule_changes_midway: [] } },
-  { label: '🎲 胡乱开单', chips: { close_logic: ['Stop loss hit'], quadrant: 'bad_dec_bad_res', mistakes_made: ['无清晰开单逻辑','胡乱开单'], rule_changes_midway: [] } },
-  { label: '💰 赚了早跑', chips: { close_logic: ['Reduced risk (close part)','Take profit hit'], quadrant: 'good_dec_good_res', mistakes_made: ['其实可以持有更久的'], rule_changes_midway: [] } },
+  { zh: '止盈平仓', en: 'Took profit', chips: { close_logic: ['Reduced risk (close part)','Take profit hit'], quadrant: 'good_dec_good_res', mistakes_made: [], rule_changes_midway: [] } },
+  { zh: '没拿住', en: 'Let it go too early', chips: { close_logic: ['Reduced risk (close part)'], quadrant: 'good_dec_bad_res', mistakes_made: ['没拿住','没有提前止盈'], rule_changes_midway: [] } },
+  { zh: '乱抄底跟单', en: 'Blind dip buy', chips: { close_logic: ['Reduced risk (close part)','Stop loss hit'], quadrant: 'bad_dec_bad_res', mistakes_made: ['乱抄底','乱跟单','开单时间太短','没拿住'], rule_changes_midway: [] } },
+  { zh: '胡乱开单', en: 'No real reason', chips: { close_logic: ['Stop loss hit'], quadrant: 'bad_dec_bad_res', mistakes_made: ['无清晰开单逻辑','胡乱开单'], rule_changes_midway: [] } },
+  { zh: '赚了早跑', en: 'Left a winner early', chips: { close_logic: ['Reduced risk (close part)','Take profit hit'], quadrant: 'good_dec_good_res', mistakes_made: ['其实可以持有更久的'], rule_changes_midway: [] } },
 ];
 
-function _dlApplyTemplate(side, idx) {
-  const templates = side === 'open' ? _DL_OPEN_TEMPLATES : _DL_CLOSE_TEMPLATES;
-  const tpl = templates[idx];
-  if (!tpl) return;
-  const drawer = document.getElementById('dl-drawer');
-  if (!drawer) return;
-  const scope = side === 'close'
-    ? (drawer.querySelector('.dl-side[data-side="close"]') || drawer)
-    : (drawer.querySelector('.dl-side[data-side="open"]') || drawer);
-  const chips = tpl.chips;
-  Object.entries(chips).forEach(([section, val]) => {
-    if (section === 'quadrant') {
-      const container = scope.querySelector('[data-radio="quadrant"]');
-      if (!container) return;
-      container.querySelectorAll('.dl-chip').forEach(c => {
-        c.classList.remove('active');
-        const s = c.dataset.bgStyle;
-        if (s) c.setAttribute('style', s);
-      });
-      container.querySelectorAll('.dl-chip').forEach(c => {
-        const txt = c.textContent.trim().toLowerCase();
-        const map = {
-          'good_dec_good_res': '✓ good dec + good result',
-          'good_dec_bad_res': '~ good dec + bad result',
-          'bad_dec_good_res': '⚠ bad dec + good result',
-          'bad_dec_bad_res': '✗ bad dec + bad result',
-        };
-        if (txt === (map[val]||'')) {
-          c.classList.add('active');
-          c.removeAttribute('style');
-        }
-      });
-      const sc = scope.closest('.dl-side') || scope;
-      sc.dataset.quadrant = val;
-    } else if (section === 'confidence') {
-      const container = scope.querySelector('[data-radio="confidence"]');
-      if (!container) return;
-      container.querySelectorAll('.dl-chip').forEach(c => {
-        c.classList.remove('active');
-        if (c.textContent.trim() === val) c.classList.add('active');
-      });
-      const sc = scope.closest('.dl-side') || scope;
-      sc.dataset.confidence = val;
-    } else if (Array.isArray(val)) {
-      const block = scope.querySelector('[data-section="' + section + '"]');
-      if (!block) return;
-      block.querySelectorAll('.dl-chip').forEach(c => {
-        const label = c.childNodes[0]?.textContent?.trim() || c.textContent.trim();
-        if (val.includes(label)) c.classList.add('active');
-        else c.classList.remove('active');
-      });
-    }
+function _dlApplyTemplate(side, idx, btn) {
+  const tpl = (side === 'open' ? _DL_OPEN_TEMPLATES : _DL_CLOSE_TEMPLATES)[idx];
+  const scope = (btn && btn.closest('.dl-side')) || document.querySelector('#dl-drawer .dl-side[data-side="' + side + '"]');
+  if (!tpl || !scope) return;
+  Object.entries(tpl.chips).forEach(([section, val]) => {
+    const box = scope.querySelector(`[data-section="${section}"], [data-radio="${section}"]`);
+    if (!box) return;
+    box.querySelectorAll('.dl-chip').forEach(c => c.classList.toggle('active', Array.isArray(val) ? val.includes(c.dataset.v) : c.dataset.v === val));
+    if (box.dataset.radio) scope.dataset[section] = val;
   });
   _dlMarkDirty();
 }
 
 function _dlTemplateButtons(side) {
-  const templates = side === 'open' ? _DL_OPEN_TEMPLATES : _DL_CLOSE_TEMPLATES;
-  let h = '<div class="dl-tpl-bar">⚡快捷: ';
-  templates.forEach((t, i) => {
-    h += '<button class="dl-tpl-btn" onclick="_dlApplyTemplate(\\'' + side + '\\',' + i + ')">' + t.label + '</button>';
-  });
-  h += '</div>';
-  return h;
+  return _section(zt('快捷填写', 'Quick fill'), (side === 'open' ? _DL_OPEN_TEMPLATES : _DL_CLOSE_TEMPLATES)
+    .map((t, i) => `<button type="button" class="dl-tpl" onclick="_dlApplyTemplate('${side}',${i},this)">${zt(t.zh, t.en)}</button>`).join(''));
 }
 
+const _dlText = (cls, v, ph, rows) => rows
+  ? `<textarea class="zin ${cls}" rows="${rows}" placeholder="${ph}">${_aiEsc(v || '')}</textarea>`
+  : `<input class="zin ${cls}" type="text" value="${_aiEsc(v || '').replace(/"/g, '&quot;')}" placeholder="${ph}">`;
+
+// Older entries hold the mood as {focused:7, anxious:3}: take the keys that are not zero.
+const _dlMood = v => Array.isArray(v) ? v : Object.keys(v || {}).filter(k => v[k]);
+
 function _dlRenderOpenForm(e) {
-  let h = _dlTemplateButtons('open');
-  // Greeks/IV/COP at Open — read-only display by default; pencil ✏️
-  // button switches into edit mode where every cell (incl. spot + price)
-  // is overridable. Auto-filled values come from journal_greeks.
-  const openEditBtn = `<button onclick="_dlToggleGreeksEdit(this, '.dl-greeks-display', '.dl-greeks-edit')"
-    title="Edit Greeks/price"
-    style="background:transparent;border:1px solid #30363d;color:#8b949e;cursor:pointer;padding:1px 6px;border-radius:3px;font-size:11px;margin-left:auto">✏️</button>`;
-  h += _sectionWithAction('Greeks / IV / COP at Open', openEditBtn, _greeksTableHtml(e));
-  h += _section('Logic Type', _chipsBlock('logic_type', e.logic_type));
-  h += _section('Earnings Bet?', `<div data-radio="is_earnings_bet" style="display:flex;gap:6px">
-    <span class="dl-chip ${e.is_earnings_bet===true?'active':''}" onclick="this.closest('.dl-side,#dl-drawer').dataset.is_earnings_bet='true';this.parentElement.querySelectorAll('.dl-chip').forEach(c=>c.classList.remove('active'));this.classList.add('active')">Yes — earnings play</span>
-    <span class="dl-chip ${e.is_earnings_bet===false?'active':''}" onclick="this.closest('.dl-side,#dl-drawer').dataset.is_earnings_bet='false';this.parentElement.querySelectorAll('.dl-chip').forEach(c=>c.classList.remove('active'));this.classList.add('active')">No</span>
-    </div>`);
-  h += _section('Signal Sources', _chipsBlock('signal_sources', e.signal_sources));
-  h += _section('Confidence', _radioBlock('confidence', e.confidence));
-  // Emotional State — multi-select chips. Backward compat: legacy entries may
-  // store emotion as {focused:7, anxious:3} (slider values); pull keys with
-  // non-zero values out as the selected list.
-  const emoSelected = Array.isArray(e.emotion)
-    ? e.emotion
-    : Object.keys(e.emotion || {}).filter(k => e.emotion[k]);
-  h += _section('Emotional State (multi-select)', _chipsBlock('emotion_keys', emoSelected));
-  h += _section('One-line Thesis (required)',
-    `<input class="dl-thesis-input" type="text" value="${(e.one_line_thesis||'').replace(/"/g,'&quot;')}" style="width:100%;background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:8px;border-radius:4px;font-size:13px" placeholder="Why open this trade in one sentence?">`);
-  h += _section('Notes (optional)',
-    `<textarea class="dl-notes-input" rows="3" style="width:100%;background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:8px;border-radius:4px;font-size:12px;resize:vertical">${(e.notes||'')}</textarea>`);
-  return h;
+  const mood = _dlMood(e.emotion);
+  return _dlTemplateButtons('open')
+    + _section(zt('一句话理由', 'In one sentence'), _dlText('dl-thesis-input', e.one_line_thesis, zt('为什么开这笔？', 'Why open this trade?')))
+    + _section(zt('开仓逻辑', 'Logic'), _chipsBlock('logic_type', e.logic_type))
+    + _section(zt('信号来源', 'Signal from'), _chipsBlock('signal_sources', e.signal_sources))
+    + _section(zt('把握', 'Confidence'), _radioBlock('confidence', e.confidence))
+    + _section(zt('赌财报', 'Earnings bet'), _dlPick('is_earnings_bet', e.is_earnings_bet == null ? null : String(e.is_earnings_bet), [['true', zt('是', 'Yes')], ['false', zt('不是', 'No')]]))
+    + _section(zt('当时状态', 'Mood'), _chipsBlock('emotion_keys', mood))
+    + _section(zt('备注', 'Notes'), _dlText('dl-notes-input', e.notes, '', 2))
+    + _sectionWithAction(zt('开仓时数据', 'At entry'), _dlPencil(), _greeksTableHtml(e));
 }
 
 function _dlRenderCloseForm(e) {
-  const SCOPE = "this.closest('.dl-side,#dl-drawer')";
-  let h = _dlTemplateButtons('close');
-  // Greeks/IV/COP at Close — same display+pencil pattern as open.
-  const closeEditBtn = `<button onclick="_dlToggleGreeksEdit(this, '.dl-greeks-close-display', '.dl-greeks-close-edit')"
-    title="Edit Greeks/price"
-    style="background:transparent;border:1px solid #30363d;color:#8b949e;cursor:pointer;padding:1px 6px;border-radius:3px;font-size:11px;margin-left:auto">✏️</button>`;
-  h += _sectionWithAction('Greeks / IV / COP at Close', closeEditBtn, _greeksCloseTableHtml(e));
-  h += _section('Close Logic (multi)', _chipsBlock('close_logic', e.close_logic));
-  h += _section('Rule Changes Midway', _chipsBlock('rule_changes_midway', e.rule_changes_midway));
-  // Quadrant: colored bg only when NOT active. When active, fall back to .dl-chip.active styling
-  // so the user gets visible feedback. (Inline styles override CSS rules; previously the chips
-  // looked unclickable because the colored bg masked the active state.)
-  const _qStyle = (active, css) => active ? '' : `style="${css}"`;
-  h += _section('Quadrant (decision quality × outcome)', `<div data-radio="quadrant" style="display:grid;grid-template-columns:1fr 1fr;gap:4px">
-    <span class="dl-chip ${e.quadrant==='good_dec_good_res'?'active':''}" onclick="${SCOPE}.dataset.quadrant='good_dec_good_res';this.parentElement.querySelectorAll('.dl-chip').forEach(c=>{c.classList.remove('active');const s=c.dataset.bgStyle;if(s)c.setAttribute('style',s);});this.classList.add('active');this.removeAttribute('style')" data-bg-style="background:#0d3a1f;color:#3fb950;border-color:#1a5a35" ${_qStyle(e.quadrant==='good_dec_good_res','background:#0d3a1f;color:#3fb950;border-color:#1a5a35')}>✓ Good Dec + Good Result</span>
-    <span class="dl-chip ${e.quadrant==='good_dec_bad_res'?'active':''}" onclick="${SCOPE}.dataset.quadrant='good_dec_bad_res';this.parentElement.querySelectorAll('.dl-chip').forEach(c=>{c.classList.remove('active');const s=c.dataset.bgStyle;if(s)c.setAttribute('style',s);});this.classList.add('active');this.removeAttribute('style')" data-bg-style="background:#3a2d0d;color:#d29922;border-color:#5a4815" ${_qStyle(e.quadrant==='good_dec_bad_res','background:#3a2d0d;color:#d29922;border-color:#5a4815')}>~ Good Dec + Bad Result</span>
-    <span class="dl-chip ${e.quadrant==='bad_dec_good_res'?'active':''}" onclick="${SCOPE}.dataset.quadrant='bad_dec_good_res';this.parentElement.querySelectorAll('.dl-chip').forEach(c=>{c.classList.remove('active');const s=c.dataset.bgStyle;if(s)c.setAttribute('style',s);});this.classList.add('active');this.removeAttribute('style')" data-bg-style="background:#3a1f1f;color:#f85149;border-color:#5a3535" ${_qStyle(e.quadrant==='bad_dec_good_res','background:#3a1f1f;color:#f85149;border-color:#5a3535')}>⚠ Bad Dec + Good Result</span>
-    <span class="dl-chip ${e.quadrant==='bad_dec_bad_res'?'active':''}" onclick="${SCOPE}.dataset.quadrant='bad_dec_bad_res';this.parentElement.querySelectorAll('.dl-chip').forEach(c=>{c.classList.remove('active');const s=c.dataset.bgStyle;if(s)c.setAttribute('style',s);});this.classList.add('active');this.removeAttribute('style')" data-bg-style="background:#3a1f1f;color:#f85149;border-color:#5a3535" ${_qStyle(e.quadrant==='bad_dec_bad_res','background:#3a1f1f;color:#f85149;border-color:#5a3535')}>✗ Bad Dec + Bad Result</span></div>`);
-  h += _section('Mistakes Made (multi)', _chipsBlock('mistakes_made', e.mistakes_made));
-  h += _section('Lesson Learned (actionable)',
-    `<textarea class="dl-lesson-input" rows="3" style="width:100%;background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:8px;border-radius:4px;font-size:12px;resize:vertical">${(e.lesson_learned||'')}</textarea>`);
-  return h;
+  return _dlTemplateButtons('close')
+    + _section(zt('决定和结果', 'Decision, result'), _dlPick('quadrant', e.quadrant, [
+        ['good_dec_good_res', zt('决定对，结果好', 'Good decision, good result')], ['good_dec_bad_res', zt('决定对，结果差', 'Good decision, bad result')],
+        ['bad_dec_good_res', zt('决定错，结果好', 'Bad decision, good result')], ['bad_dec_bad_res', zt('决定错，结果差', 'Bad decision, bad result')]], 'two'))
+    + _section(zt('平仓逻辑', 'Logic'), _chipsBlock('close_logic', e.close_logic))
+    + _section(zt('中途改计划', 'Plan changes'), _chipsBlock('rule_changes_midway', e.rule_changes_midway))
+    + _section(zt('犯的错', 'Mistakes'), _chipsBlock('mistakes_made', e.mistakes_made))
+    + _section(zt('学到什么', 'Lesson'), _dlText('dl-lesson-input', e.lesson_learned, zt('下次具体怎么做？', 'What will you do next time?'), 2))
+    + _sectionWithAction(zt('平仓时数据', 'At exit'), _dlPencil(), _greeksCloseTableHtml(e));
 }
 
-function _dlRenderOpenSnapshot(snap) {
-  if (!snap) return '<div class="dl-readonly">No matching open entry.</div>';
-  const fmt = v => Array.isArray(v) ? (v.length ? v.join(', ') : '—') : (v == null ? '—' : v);
-  const dirColor = snap.direction === 'BULL' ? '#3fb950'
-                : snap.direction === 'BEAR' ? '#f85149'
-                : snap.direction === 'NEUTRAL' ? '#d29922' : '#8b949e';
-  const dirHtml = snap.direction
-    ? `<span style="background:${dirColor}22;color:${dirColor};border:1px solid ${dirColor}66;font-size:10px;font-weight:700;padding:1px 6px;border-radius:3px;margin-right:6px">${snap.direction}</span>` : '';
-  const legs = snap.legs || [];
-  const legsLine = legs.length
-    ? `<div style="font-family:monospace;color:#8b949e;font-size:10px;margin-top:2px">${legs.map(l=>(l.action.startsWith('Sell')?'-':'+')+l.quantity+' '+l.strike+l.type+' @ $'+(l.price||0).toFixed(2)).join('  ')}</div>`
-    : '';
-  return `<div class="dl-readonly" style="font-size:11px;line-height:1.7">
-    <div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px">
-      ${dirHtml}<b>${snap.ticker || ''}</b>
-      <span style="color:#e6edf3;font-weight:600">${snap.spread_label || ''}</span>
-      <span style="color:#8b949e">×${snap.quantity || '?'}</span>
-      <span style="color:#8b949e;background:#161b22;border:1px solid #30363d;padding:1px 6px;border-radius:3px;font-size:10px">${snap.strategy || ''}</span>
-    </div>
-    ${legsLine}
-    <div style="margin-top:6px;border-top:1px solid #30363d;padding-top:6px"></div>
-    ${(snap.pop_at_open != null || snap.iv_at_open != null || snap.delta_at_open != null) ? `
-    <div style="font-family:monospace;color:#8b949e;font-size:10px">
-      ${snap.pop_at_open != null ? `POP <b style="color:#e6edf3">${snap.pop_at_open}%</b>` : ''}
-      ${snap.iv_at_open != null ? ` · IV <b style="color:#e6edf3">${snap.iv_at_open}%</b>` : ''}
-      ${snap.delta_at_open != null ? ` · Δ <b style="color:#e6edf3">${snap.delta_at_open}</b>` : ''}
-      ${snap.theta_at_open != null ? ` · Θ <b style="color:#e6edf3">${snap.theta_at_open}</b>` : ''}
-      ${snap.gamma_at_open != null ? ` · Γ <b style="color:#e6edf3">${snap.gamma_at_open}</b>` : ''}
-      ${snap.vega_at_open != null ? ` · V <b style="color:#e6edf3">${snap.vega_at_open}</b>` : ''}
-    </div>` : ''}
-    <div><b>Logic:</b> ${fmt(snap.logic_type)}</div>
-    <div><b>Earnings bet:</b> ${snap.is_earnings_bet === true ? 'Yes' : snap.is_earnings_bet === false ? 'No' : '—'}</div>
-    <div><b>Sources:</b> ${fmt(snap.signal_sources)}</div>
-    <div><b>Confidence:</b> ${fmt(snap.confidence)}</div>
-    <div><b>Emotion:</b> ${(Array.isArray(snap.emotion) ? snap.emotion.join(', ') : Object.entries(snap.emotion || {}).map(([k,v])=>k+'='+v).join(' · ')) || '—'}</div>
-    <div style="margin-top:8px;border-top:1px solid #30363d;padding-top:6px"><b>Thesis:</b> ${fmt(snap.one_line_thesis)}</div>
-    <div><b>Notes:</b> ${fmt(snap.notes)}</div>
-  </div>`;
-}
 
-function _dlBindTrade(open, close) {
+function _dlBindTrade({ open, closes }) {
   // Initialize each panel's own dataset with current values for radios + emotion
-  const dr = document.getElementById('dl-drawer');
-  if (open) {
-    const p = dr.querySelector('.dl-side-open');
-    if (p) {
-      if (open.is_earnings_bet != null) p.dataset.is_earnings_bet = String(open.is_earnings_bet);
-      if (open.confidence) p.dataset.confidence = open.confidence;
-      if (open.emotion) p.dataset.emotion = JSON.stringify(open.emotion);
-    }
+  const panel = e => document.querySelector(`#dl-drawer .dl-side[data-entry-id="${e.id}"]`);
+  const p = open && panel(open);
+  if (p) {
+    if (open.is_earnings_bet != null) p.dataset.is_earnings_bet = String(open.is_earnings_bet);
+    if (open.confidence) p.dataset.confidence = open.confidence;
+    if (open.emotion) p.dataset.emotion = JSON.stringify(open.emotion);
   }
-  if (close) {
-    const p = dr.querySelector('.dl-side-close');
-    if (p) {
-      if (close.quadrant) p.dataset.quadrant = close.quadrant;
-    }
+  for (const c of closes) {
+    if (c.quadrant && panel(c)) panel(c).dataset.quadrant = c.quadrant;
   }
 }
 
@@ -9236,7 +9980,7 @@ function _dlCollectPanel(panel, kind) {
     const block = panel.querySelector(`[data-section="${sec}"]`);
     if (!block) return [];
     return Array.from(block.querySelectorAll('.dl-chip.active'))
-      .map(c => c.firstChild.textContent.trim().replace(/ ×$/, '').trim())
+      .map(c => c.dataset.v)
       .filter(Boolean);
   };
   if (kind === 'open') {
@@ -9287,31 +10031,45 @@ function _dlCollectPanel(panel, kind) {
     updates.gamma_at_close = numOrNull('.dl-gamma-close-input');
     updates.vega_at_close  = numOrNull('.dl-vega-close-input');
   }
-  // Mark complete if user filled anything meaningful
-  const anyFilled = Object.values(updates).some(v =>
-    v && (Array.isArray(v) ? v.length : (typeof v === 'object' ? Object.keys(v).length : true))
-  );
-  if (anyFilled) updates.status = 'completed';
+  // Written once an answer or a word is there, and not written again when all of it is taken out.
+  // The numbers do not count: price and Greeks are filled in by themselves, so that saving the form
+  // of one side used to tick off the other one, still empty.
+  const answered = Object.values(updates).some(v => Array.isArray(v) ? v.length : typeof v === 'string' ? v.trim() : typeof v === 'boolean');
+  updates.status = answered ? 'completed' : 'pending';
+  // The form cannot show the scores of an older mood. They stay as long as the same words are chosen.
+  const was = kind === 'open' && panel.dataset.emotion ? JSON.parse(panel.dataset.emotion) : null;
+  if (was && !Array.isArray(was) && [..._dlMood(was)].sort().join() === [...updates.emotion].sort().join()) delete updates.emotion;
   return updates;
 }
 
-async function dlSaveTrade() {
-  // Variadic args: PATCH each entry id whose panel exists in the drawer
+// PATCH each entry id whose panel exists in the drawer. False, with the reason in the toolbar, when
+// one of them was not stored.
+async function _dlSaveIds(ids) {
   const dr = document.getElementById('dl-drawer');
-  const entryIds = Array.from(arguments).filter(Boolean);
-  for (const id of entryIds) {
+  for (const id of ids.filter(Boolean)) {
     const panel = dr.querySelector(`.dl-side[data-entry-id="${id}"]`);
     if (!panel) continue;
-    const kind = panel.dataset.side;
-    const updates = _dlCollectPanel(panel, kind);
-    await fetch('/api/journal_entries/' + id, {
-      method: 'PATCH', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify(updates)
-    });
+    try {
+      await _tjApi('/api/journal_entries/' + id, {
+        method: 'PATCH', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(_dlCollectPanel(panel, panel.dataset.side))
+      });
+    } catch (e) {
+      alert(zt('没有保存成功：', 'Not saved: ') + e.message);
+      return false;
+    }
   }
-  // Save just succeeded — clear the dirty flag so dlCloseDrawer doesn't
-  // re-prompt "you have unsaved changes" when the user clicked Save All directly.
+  return true;
+}
+
+async function dlSaveTrade() {
+  if (!await _dlSaveIds(Array.from(arguments))) return;
   _dlDrawerDirty = false;
+  const st = document.getElementById('dl-status');
+  st.textContent = zt('已保存', 'Saved');
+  setTimeout(() => { st.textContent = ''; }, 3000);
+  // Beside the list the form stays, and the list moves on to the next trade to write
+  if (_dlDocked()) return dlLoad();
   dlCloseDrawer();
 }
 
@@ -9320,7 +10078,7 @@ async function dlSaveEntry(entryId) { return dlSaveTrade(entryId); }
 
 async function loadScreener() {
   const lv = document.getElementById('scr-list-view');
-  lv.innerHTML = '<div style="padding:40px;text-align:center;color:#8b949e">Loading...</div>';
+  lv.innerHTML = '<div style="padding:40px;text-align:center;color:#a6acc4">Loading...</div>';
   try {
     // First check if a scan is currently running — if so, show progress UI
     // and poll status. Don't render any stale results while scanning.
@@ -9344,12 +10102,12 @@ async function loadScreener() {
       scrData = d;
       screenerLoaded = true;
       document.getElementById('screenerDate').textContent = 'Scan: ' + d.scan_date;
-      lv.innerHTML = '<div style="padding:40px;text-align:center;color:#8b949e">No qualified signals (win rate ≥65% required). Try Run Scan.</div>';
+      lv.innerHTML = '<div style="padding:40px;text-align:center;color:#a6acc4">No qualified signals (win rate ≥65% required). Try Run Scan.</div>';
     } else {
-      lv.innerHTML = '<div style="padding:40px;text-align:center;color:#8b949e">No scan data. Click "Run Scan" to start.</div>';
+      lv.innerHTML = '<div style="padding:40px;text-align:center;color:#a6acc4">No scan data. Click "Run Scan" to start.</div>';
     }
   } catch(e) {
-    lv.innerHTML = '<div style="padding:40px;text-align:center;color:#8b949e">No scan data. Click "Run Scan" to start.</div>';
+    lv.innerHTML = '<div style="padding:40px;text-align:center;color:#a6acc4">No scan data. Click "Run Scan" to start.</div>';
   }
 }
 
@@ -9395,7 +10153,7 @@ function _renderScanProgressAndPoll() {
           renderSignalsTable();
           fetchScreenerEarnings(scrData.signals.map(s => s.ticker));
         } else {
-          lv.innerHTML = '<div style="padding:40px;text-align:center;color:#8b949e">No qualified signals found.</div>';
+          lv.innerHTML = '<div style="padding:40px;text-align:center;color:#a6acc4">No qualified signals found.</div>';
         }
       }
     } catch(e) {}
@@ -9418,14 +10176,14 @@ function initSigFilter() {
   const sortedWr = [...wrNames].sort();
   const sortedSrc = [...srcNames].sort();
   const drop = document.getElementById('scrSigDrop');
-  let h = '<label style="border-bottom:1px solid #30363d;padding-bottom:4px;margin-bottom:2px"><input type="checkbox" checked onchange="toggleAllSigs(this)"> <b>Select All</b></label>';
+  let h = '<label style="border-bottom:1px solid #343a63;padding-bottom:4px;margin-bottom:2px"><input type="checkbox" checked onchange="toggleAllSigs(this)"> <b>Select All</b></label>';
   if (sortedSrc.length) {
-    h += '<label style="color:#8b949e;font-size:10px;padding-top:4px;border-top:1px solid #21262d">External Sources</label>';
+    h += '<label style="color:#a6acc4;font-size:10px;padding-top:4px;border-top:1px solid #1b1f40">External Sources</label>';
     for (const n of sortedSrc) {
       const clr = n.startsWith('BC:') ? '#4caf50' : '#ab47bc';
       h += '<label style="color:' + clr + '"><input type="checkbox" value="' + n + '" checked onchange="updateSigFilter()"> ' + n + '</label>';
     }
-    h += '<label style="color:#8b949e;font-size:10px;padding-top:4px;border-top:1px solid #21262d">Winrate Signals</label>';
+    h += '<label style="color:#a6acc4;font-size:10px;padding-top:4px;border-top:1px solid #1b1f40">Winrate Signals</label>';
   }
   for (const n of sortedWr) {
     h += '<label><input type="checkbox" value="' + n + '" checked onchange="updateSigFilter()"> ' + n + '</label>';
@@ -9633,14 +10391,14 @@ function renderSignalsTable() {
     } else if (ei && ei.date && ei.days != null && ei.days >= 0) {
       const dd = ei.days + 'd';
       const tm = ei.time === 'BMO' ? ' BM' : ei.time === 'AMC' ? ' AM' : '';
-      const earnClr = ei.days <= 7 ? '#d29922' : ei.days <= 30 ? '#8b949e' : '#484f58';
+      const earnClr = ei.days <= 7 ? '#d29922' : ei.days <= 30 ? '#a6acc4' : '#484f58';
       earnHtml = '<span style="color:' + earnClr + ';font-size:11px;white-space:nowrap">' + ei.date.slice(5) + tm + ' <span style="opacity:0.6">(' + dd + ')</span></span>';
     } else {
       earnHtml = '<span style="color:#484f58;font-size:11px">-</span>';
     }
     // Cells tagged so handleQuoteUpdate can patch them in place on live DXLink ticks.
     html += '<tr data-ticker="' + t.ticker + '" onclick="showTickerDetail(' + "'" + t.ticker + "'" + ')">';
-    html += '<td style="font-weight:700;color:#58a6ff">' + t.ticker + '</td>';
+    html += '<td style="font-weight:700;color:#4db5f5">' + t.ticker + '</td>';
     html += '<td class="scr-price-cell">$' + t.price.toFixed(2) + '</td>';
     html += '<td class="scr-chg ' + chgCls + ' scr-chg-cell">' + chgStr + '</td>';
     html += '<td><span class="scr-dir ' + dirCls + '">' + t.direction + '</span></td>';
@@ -9718,7 +10476,7 @@ function showTickerDetail(ticker) {
   html += '<div class="scr-section of-section" id="of-container">';
   html += '<h3>Options Flow</h3>';
   html += '<div class="of-progress"><div class="of-progress-bar" id="of-progress" style="width:100%"></div></div>';
-  html += '<div style="color:#8b949e;font-size:12px" id="of-loading-text">Loading options data...</div>';
+  html += '<div style="color:#a6acc4;font-size:12px" id="of-loading-text">Loading options data...</div>';
   html += '<div id="of-content" style="display:none"></div>';
   html += '</div>';
 
@@ -9730,14 +10488,14 @@ function showTickerDetail(ticker) {
 
   // TradingView chart
   html += '<div class="scr-section"><h3>Chart</h3>';
-  html += '<div id="scr-tv-chart" style="height:600px;max-width:900px;border:1px solid #21262d;border-radius:6px;overflow:hidden"></div>';
+  html += '<div id="scr-tv-chart" style="height:600px;max-width:900px;border:1px solid #1b1f40;border-radius:6px;overflow:hidden"></div>';
   html += '</div>';
 
   // Pivot stats below chart
   html += '<div id="ta-pivot-panel" style="display:none;max-width:900px"></div>';
 
   // Finviz data placeholder (fundamentals + analysts + description + news)
-  html += '<div id="scr-finviz"><div style="color:#8b949e;font-size:12px;padding:16px">Loading fundamentals...</div></div>';
+  html += '<div id="scr-finviz"><div style="color:#a6acc4;font-size:12px;padding:16px">Loading fundamentals...</div></div>';
 
   html += '</div>';
   dv.innerHTML = html;
@@ -9859,7 +10617,7 @@ function renderOptionsFlow(d, mode) {
         }).filter(sk => sk._total > 0).sort((a,b) => b._total - a._total).slice(0, 30);
       // Re-sort by strike price for display
       strikes.sort((a,b) => a.strike - b.strike);
-      if (strikes.length === 0) { h += '<div style="color:#8b949e;font-size:11px;text-align:center">No data</div></div>'; continue; }
+      if (strikes.length === 0) { h += '<div style="color:#a6acc4;font-size:11px;text-align:center">No data</div></div>'; continue; }
 
       // Find max value for scaling
       let maxVal = 0;
@@ -9873,9 +10631,9 @@ function renderOptionsFlow(d, mode) {
         // Insert current price line
         if (!priceLine && price > 0 && sk.strike >= price) {
           h += '<div style="display:flex;align-items:center;margin:4px 0;gap:4px">';
-          h += '<div style="width:50px;text-align:right;font-size:10px;font-weight:700;color:#58a6ff;flex-shrink:0">$' + price.toFixed(0) + '</div>';
-          h += '<div style="flex:1;height:0;border-top:2px dashed #58a6ff"></div>';
-          h += '<div style="width:55px;text-align:right;font-size:9px;color:#58a6ff">Current</div>';
+          h += '<div style="width:50px;text-align:right;font-size:10px;font-weight:700;color:#4db5f5;flex-shrink:0">$' + price.toFixed(0) + '</div>';
+          h += '<div style="flex:1;height:0;border-top:2px dashed #4db5f5"></div>';
+          h += '<div style="width:55px;text-align:right;font-size:9px;color:#4db5f5">Current</div>';
           h += '</div>';
           priceLine = true;
         }
@@ -9888,7 +10646,7 @@ function renderOptionsFlow(d, mode) {
         if (cv > 0) h += '<div class="of-bar-call" style="width:' + callPct + '%"><span class="of-bar-tip">Call: ' + cv.toLocaleString() + '</span></div>';
         if (pv > 0) h += '<div class="of-bar-put" style="width:' + putPct + '%"><span class="of-bar-tip">Put: ' + pv.toLocaleString() + '</span></div>';
         h += '</div>';
-        h += '<div style="width:55px;text-align:right;color:#8b949e;font-size:9px">' + total.toLocaleString() + '</div>';
+        h += '<div style="width:55px;text-align:right;color:#a6acc4;font-size:9px">' + total.toLocaleString() + '</div>';
         h += '</div>';
       }
       h += '</div>';
@@ -9923,7 +10681,7 @@ async function loadFinvizData(ticker) {
   try {
     const r = await fetch('/api/finviz/' + ticker);
     if (!r.ok) throw new Error(r.status);
-    const d = await r.json();
+    const d = zeusSafe(await r.json());   // headlines and texts written by others
     const f = d.fundamentals || {};
 
     const v = (k) => f[k] || '-';
@@ -10019,7 +10777,7 @@ async function loadFinvizData(ticker) {
     // ── Company Description ──
     if (d.description) {
       h += '<div class="scr-section"><h3>About ' + ticker + '</h3>';
-      h += '<p style="font-size:12px;color:#c9d1d9;line-height:1.6">' + d.description + '</p>';
+      h += '<p style="font-size:12px;color:#d6daea;line-height:1.6">' + d.description + '</p>';
       h += '</div>';
     }
 
@@ -10040,7 +10798,7 @@ async function loadFinvizData(ticker) {
     let allNews = [];
     const item = scrData ? scrData.signals.find(s => s.ticker === ticker) : null;
     if (item && item.news) {
-      for (const n of item.news) {
+      for (const n of zeusSafe(item.news)) {
         if (n.sentiment && n.sentiment !== 'neutral') allNews.push(n);
       }
     }
@@ -10074,14 +10832,14 @@ async function loadFinvizData(ticker) {
 
     el.innerHTML = h;
   } catch(e) {
-    el.innerHTML = '<div class="scr-section"><h3>Fundamentals</h3><p style="color:#8b949e;font-size:12px">Could not load data</p></div>';
+    el.innerHTML = '<div class="scr-section"><h3>Fundamentals</h3><p style="color:#a6acc4;font-size:12px">Could not load data</p></div>';
   }
 }
 
 // ── Ticker Analysis: TTM/ATR/ADX + Correlations + Pivots ──
 async function loadTickerAnalysis(ticker) {
   // Show loading placeholders
-  const loadHtml = '<div style="padding:16px;color:#8b949e;font-size:12px;text-align:center">Loading analysis...</div>';
+  const loadHtml = '<div style="padding:16px;color:#a6acc4;font-size:12px;text-align:center">Loading analysis...</div>';
   const sq = document.getElementById('ta-squeeze-panel');
   const cr = document.getElementById('ta-corr-panel');
   const pv = document.getElementById('ta-pivot-panel');
@@ -10113,7 +10871,7 @@ function renderSqueezePanel(d) {
   const momClr = sq.mom_bull ? '#3fb950' : '#f85149';
   const momArr = sq.mom_dir === 'up' ? '▲' : '▼';
   const volClr = atr.zone === 'High' ? '#f85149' : atr.zone === 'Low' ? '#3fb950' : '#d29922';
-  const adxClr = adx.value >= 25 ? '#3fb950' : adx.value >= 20 ? '#d29922' : '#8b949e';
+  const adxClr = adx.value >= 25 ? '#3fb950' : adx.value >= 20 ? '#d29922' : '#a6acc4';
   const dirClr = adx.direction === 'Bull' ? '#3fb950' : '#f85149';
 
   let h = '<h4>TTM Squeeze</h4>';
@@ -10140,7 +10898,7 @@ function renderCorrPanel(d) {
   if (!el || !d.correlations) return;
 
   function corrClr(v) {
-    if (v == null) return '#8b949e';
+    if (v == null) return '#a6acc4';
     if (v >= 0.8) return '#3fb950';
     if (v >= 0.6) return '#7ee787';
     if (v >= 0.3) return '#d29922';
@@ -10180,11 +10938,11 @@ function renderPivotPanel(d) {
     if (!buckets || !buckets.length) return '';
     let t = '<div class="ta-pcard" style="margin-top:12px"><h4>'+title+'</h4>';
     t += '<table style="width:100%;border-collapse:collapse;font-size:11px">';
-    t += '<thead><tr style="border-bottom:1px solid #21262d"><th style="text-align:left;padding:3px 6px;color:#8b949e;font-size:10px">Bucket</th><th style="text-align:right;padding:3px 6px;color:#3fb950;font-size:10px">Rise %</th><th style="text-align:right;padding:3px 6px;color:#f0883e;font-size:10px">Pull %</th></tr></thead><tbody>';
+    t += '<thead><tr style="border-bottom:1px solid #1b1f40"><th style="text-align:left;padding:3px 6px;color:#a6acc4;font-size:10px">Bucket</th><th style="text-align:right;padding:3px 6px;color:#3fb950;font-size:10px">Rise %</th><th style="text-align:right;padding:3px 6px;color:#f0883e;font-size:10px">Pull %</th></tr></thead><tbody>';
     for (const b of buckets) {
       const lbl = unit === 'd' ? Math.round(b.lo)+'–'+Math.round(b.hi)+'d' : b.lo.toFixed(1)+'–'+b.hi.toFixed(1)+'%';
-      t += '<tr style="border-bottom:1px solid rgba(33,38,45,0.3)">';
-      t += '<td style="padding:2px 6px;color:#c9d1d9">'+lbl+'</td>';
+      t += '<tr style="border-bottom:1px solid rgba(27,31,64,0.3)">';
+      t += '<td style="padding:2px 6px;color:#d6daea">'+lbl+'</td>';
       t += '<td style="padding:2px 6px;text-align:right;color:#3fb950;font-weight:600">'+b.rise_pct+'%</td>';
       t += '<td style="padding:2px 6px;text-align:right;color:#f0883e;font-weight:600">'+b.pull_pct+'%</td>';
       t += '</tr>';
@@ -10199,7 +10957,7 @@ function renderPivotPanel(d) {
   // Rise card
   h += '<div class="ta-pcard"><h4 style="color:#3fb950">&#9650; Rise</h4>';
   h += prow('Count', r.count);
-  h += prow('Avg Bars', r.avg_bars, '#58a6ff');
+  h += prow('Avg Bars', r.avg_bars, '#4db5f5');
   h += prow('Min / Max Bars', r.min_bars != null ? r.min_bars+' / '+r.max_bars : null);
   h += prow('Avg %', r.avg_pct != null ? '+'+r.avg_pct+'%' : null, '#3fb950');
   h += prow('Min / Max %', r.min_pct != null ? '+'+r.min_pct+'% / +'+r.max_pct+'%' : null);
@@ -10208,7 +10966,7 @@ function renderPivotPanel(d) {
   // Pullback card
   h += '<div class="ta-pcard"><h4 style="color:#f0883e">&#9660; Pullback</h4>';
   h += prow('Count', pb.count);
-  h += prow('Avg Bars', pb.avg_bars, '#58a6ff');
+  h += prow('Avg Bars', pb.avg_bars, '#4db5f5');
   h += prow('Min / Max Bars', pb.min_bars != null ? pb.min_bars+' / '+pb.max_bars : null);
   h += prow('Avg %', pb.avg_pct != null ? '-'+pb.avg_pct+'%' : null, '#f0883e');
   h += prow('Min / Max %', pb.min_pct != null ? '-'+pb.min_pct+'% / -'+pb.max_pct+'%' : null);
@@ -10220,8 +10978,8 @@ function renderPivotPanel(d) {
   h += '<div style="display:flex;gap:24px;margin-top:8px;font-size:12px">';
   const phClr = p.close_vs_ph_pct != null && p.close_vs_ph_pct < 0 ? '#f85149' : '#3fb950';
   const plClr = p.close_vs_pl_pct != null && p.close_vs_pl_pct > 0 ? '#3fb950' : '#f85149';
-  h += '<span style="color:#8b949e">Last PH: <strong style="color:'+phClr+'">'+(p.close_vs_ph_pct != null ? (p.close_vs_ph_pct>=0?'+':'')+p.close_vs_ph_pct+'%' : '-')+'</strong> ('+(p.bars_since_ph||'-')+'d ago)</span>';
-  h += '<span style="color:#8b949e">Last PL: <strong style="color:'+plClr+'">'+(p.close_vs_pl_pct != null ? (p.close_vs_pl_pct>=0?'+':'')+p.close_vs_pl_pct+'%' : '-')+'</strong> ('+(p.bars_since_pl||'-')+'d ago)</span>';
+  h += '<span style="color:#a6acc4">Last PH: <strong style="color:'+phClr+'">'+(p.close_vs_ph_pct != null ? (p.close_vs_ph_pct>=0?'+':'')+p.close_vs_ph_pct+'%' : '-')+'</strong> ('+(p.bars_since_ph||'-')+'d ago)</span>';
+  h += '<span style="color:#a6acc4">Last PL: <strong style="color:'+plClr+'">'+(p.close_vs_pl_pct != null ? (p.close_vs_pl_pct>=0?'+':'')+p.close_vs_pl_pct+'%' : '-')+'</strong> ('+(p.bars_since_pl||'-')+'d ago)</span>';
   h += '</div>';
 
   // Distribution tables (side by side)
@@ -10403,12 +11161,12 @@ function _btApplySort(positions) {
 
 function _btSortInd(col) {
   if (_btSort.col !== col) return '<span style="color:#555;font-size:9px">▲▼</span>';
-  return '<span style="color:#58a6ff;font-size:10px">' + (_btSort.asc ? '▲' : '▼') + '</span>';
+  return '<span style="color:#4db5f5;font-size:10px">' + (_btSort.asc ? '▲' : '▼') + '</span>';
 }
 
 async function renderBacktestView() {
   const v = document.getElementById('bt-view');
-  v.innerHTML = '<div style="color:#8b949e;padding:20px;text-align:center">Loading backtest...</div>';
+  v.innerHTML = '<div style="color:#a6acc4;padding:20px;text-align:center">Loading backtest...</div>';
   try {
     let url = '/api/backtest/positions?mode=' + _btMode;
     if (_btMode === 'custom') {
@@ -10482,13 +11240,13 @@ function _btStatusDisplay(status) {
     case 'take_profit_120pct':  return {label:'Take Profit', color:'#3fb950', icon:'✓'};
     case 'expired_win':         return {label:'Held→Win',    color:'#3fb950', icon:'⏰'};
     case 'expired_loss':        return {label:'Held→Loss',   color:'#f85149', icon:'⏰'};
-    case 'closed':              return {label:'Closed',      color:'#8b949e', icon:'✕'};
-    default:                    return {label: status,       color:'#8b949e', icon:'•'};
+    case 'closed':              return {label:'Closed',      color:'#a6acc4', icon:'✕'};
+    default:                    return {label: status,       color:'#a6acc4', icon:'•'};
   }
 }
 
 function _renderBacktestHtml(sum, positions) {
-  const clr = v => v > 0.01 ? '#3fb950' : v < -0.01 ? '#f85149' : '#8b949e';
+  const clr = v => v > 0.01 ? '#3fb950' : v < -0.01 ? '#f85149' : '#a6acc4';
   const fmt$ = v => (v>=0?'+':'-') + '$' + Math.abs(v).toFixed(0);
 
   // Build filter options from ALL positions (not filtered) so user can re-pick
@@ -10502,7 +11260,7 @@ function _renderBacktestHtml(sum, positions) {
   }
   const sigList = [...allSigs].sort();
   const f = _btFilter;
-  const pillStyle = (active) => `background:${active?'#1f6feb':'#161b22'};color:${active?'#fff':'#8b949e'};border:1px solid ${active?'#1f6feb':'#30363d'};padding:4px 10px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:${active?'700':'500'}`;
+  const pillStyle = (active) => `background:${active?'#1478be':'#0f1230'};color:${active?'#fff':'#a6acc4'};border:1px solid ${active?'#1478be':'#343a63'};padding:4px 10px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:${active?'700':'500'}`;
 
   // Pill counts respect the OTHER active filters (apply all filters except the
   // one tied to that pill). E.g. Status pill counts reflect the current
@@ -10516,12 +11274,12 @@ function _renderBacktestHtml(sum, positions) {
 
   let h = `
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
-      <button onclick="exitBacktestView()" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px">&#8592; Back</button>
+      <button onclick="exitBacktestView()" style="background:#1b1f40;color:#f2f4fa;border:1px solid #343a63;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px">&#8592; Back</button>
       <h2 style="margin:0;font-size:18px">&#128202; Paper Trade Backtest</h2>
-      <div style="display:flex;align-items:center;gap:4px;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:2px 8px;margin-left:20px">
-        <span style="color:#8b949e;font-size:13px">&#128269;</span>
-        <input id="btSearchInput" type="text" placeholder="Ticker history..." onkeydown="if(event.key==='Enter')btSearchTicker()" oninput="btFilterRows(this.value)" style="background:transparent;border:none;color:#e6edf3;font-size:13px;width:120px;outline:none;font-weight:600;text-transform:uppercase">
-        <button onclick="btSearchTicker()" style="background:#1f6feb;color:#fff;border:none;padding:2px 10px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600">Go</button>
+      <div style="display:flex;align-items:center;gap:4px;background:#080a1e;border:1px solid #343a63;border-radius:6px;padding:2px 8px;margin-left:20px">
+        <span style="color:#a6acc4;font-size:13px">&#128269;</span>
+        <input id="btSearchInput" type="text" placeholder="Ticker history..." onkeydown="if(event.key==='Enter')btSearchTicker()" oninput="btFilterRows(this.value)" style="background:transparent;border:none;color:#f2f4fa;font-size:13px;width:120px;outline:none;font-weight:600;text-transform:uppercase">
+        <button onclick="btSearchTicker()" style="background:#1478be;color:#fff;border:none;padding:2px 10px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600">Go</button>
       </div>
       <div style="margin-left:auto;display:flex;gap:6px">
         <button onclick="btRunSnapshot()" style="background:#3fb950;color:#000;border:none;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:700" title="Snapshot all 264 universe tickers' chains + update P/L (~5-10 min)">Snapshot 264 + P/L</button>
@@ -10529,75 +11287,75 @@ function _renderBacktestHtml(sum, positions) {
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
-      <span style="color:#8b949e;font-size:11px">P/L Mode:</span>
+      <span style="color:#a6acc4;font-size:11px">P/L Mode:</span>
       <button onclick="btSetMode('a')" style="${pillStyle(_btMode==='a')}" title="Stop-loss at -50% of debit AND take-profit at +120% of debit">A · 50% SL + 120% TP</button>
       <button onclick="btSetMode('b')" style="${pillStyle(_btMode==='b')}" title="Take-profit at +120% only — no stop-loss, let losers run to expiration">B · 120% TP only</button>
       <button onclick="btSetMode('c')" style="${pillStyle(_btMode==='c')}" title="No rules — every position held to expiration">C · Hold to Expiry</button>
       <button onclick="btSetMode('custom')" style="${pillStyle(_btMode==='custom')}" title="Type your own thresholds">Custom</button>
       <div style="display:flex;align-items:center;gap:4px;${_btMode==='custom'?'':'opacity:0.5'}">
-        <span style="color:#8b949e;font-size:11px">SL=-</span>
-        <input type="number" min="0" max="100" step="5" value="${_btSlPct}" onchange="btSetCustomVal('sl',this.value)" oninput="btSetCustomVal('sl',this.value)" style="width:50px;background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:2px 4px;font-size:11px;text-align:center" /><span style="color:#8b949e;font-size:11px">%</span>
-        <span style="color:#8b949e;font-size:11px;margin-left:6px">TP=+</span>
-        <input type="number" min="0" max="500" step="10" value="${_btTpPct}" onchange="btSetCustomVal('tp',this.value)" oninput="btSetCustomVal('tp',this.value)" style="width:55px;background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;padding:2px 4px;font-size:11px;text-align:center" /><span style="color:#8b949e;font-size:11px">%</span>
+        <span style="color:#a6acc4;font-size:11px">SL=-</span>
+        <input type="number" min="0" max="100" step="5" value="${_btSlPct}" onchange="btSetCustomVal('sl',this.value)" oninput="btSetCustomVal('sl',this.value)" style="width:50px;background:#080a1e;border:1px solid #343a63;border-radius:4px;color:#f2f4fa;padding:2px 4px;font-size:11px;text-align:center" /><span style="color:#a6acc4;font-size:11px">%</span>
+        <span style="color:#a6acc4;font-size:11px;margin-left:6px">TP=+</span>
+        <input type="number" min="0" max="500" step="10" value="${_btTpPct}" onchange="btSetCustomVal('tp',this.value)" oninput="btSetCustomVal('tp',this.value)" style="width:55px;background:#080a1e;border:1px solid #343a63;border-radius:4px;color:#f2f4fa;padding:2px 4px;font-size:11px;text-align:center" /><span style="color:#a6acc4;font-size:11px">%</span>
       </div>
-      <span style="color:#8b949e;font-size:10px;margin-left:auto">Re-projects every position from daily P/L history (no re-fetch).</span>
+      <span style="color:#a6acc4;font-size:10px;margin-left:auto">Re-projects every position from daily P/L history (no re-fetch).</span>
     </div>
-    <div id="bt-status" style="font-size:12px;color:#8b949e;margin-bottom:10px"></div>
+    <div id="bt-status" style="font-size:12px;color:#a6acc4;margin-bottom:10px"></div>
     <!-- Filter bar -->
-    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;background:#161b22;border:1px solid #30363d;border-radius:6px;padding:8px 12px;margin-bottom:12px">
+    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:8px 12px;margin-bottom:12px">
       <div style="display:flex;align-items:center;gap:4px">
-        <span style="color:#8b949e;font-size:11px;margin-right:4px">Status:</span>
+        <span style="color:#a6acc4;font-size:11px;margin-right:4px">Status:</span>
         <button onclick="btSetFilter('status','open')" style="${pillStyle(f.status==='open')}">Open (${openCt})</button>
         <button onclick="btSetFilter('status','closed')" style="${pillStyle(f.status==='closed')}">Closed (${closedCt})</button>
         <button onclick="btSetFilter('status','all')" style="${pillStyle(f.status==='all')}">All</button>
       </div>
       <div style="display:flex;align-items:center;gap:4px">
-        <span style="color:#8b949e;font-size:11px;margin-right:4px">Direction:</span>
+        <span style="color:#a6acc4;font-size:11px;margin-right:4px">Direction:</span>
         <button onclick="btSetFilter('direction','all')" style="${pillStyle(f.direction==='all')}">All (${dirPool.length})</button>
         <button onclick="btSetFilter('direction','BULL')" style="${pillStyle(f.direction==='BULL')};color:${f.direction==='BULL'?'#fff':'#3fb950'}">Bull (${bullCt})</button>
         <button onclick="btSetFilter('direction','BEAR')" style="${pillStyle(f.direction==='BEAR')};color:${f.direction==='BEAR'?'#fff':'#f85149'}">Bear (${bearCt})</button>
       </div>
       <div style="display:flex;align-items:center;gap:4px">
-        <span style="color:#8b949e;font-size:11px;margin-right:4px">Open Date:</span>
-        <select onchange="btSetFilter('openDate',this.value)" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:3px 6px;border-radius:4px;font-size:11px">
+        <span style="color:#a6acc4;font-size:11px;margin-right:4px">Open Date:</span>
+        <select onchange="btSetFilter('openDate',this.value)" style="background:#080a1e;border:1px solid #343a63;color:#f2f4fa;padding:3px 6px;border-radius:4px;font-size:11px">
           <option value="all" ${f.openDate==='all'?'selected':''}>All dates</option>
           ${allDates.map(d => `<option value="${d}" ${f.openDate===d?'selected':''}>${d}</option>`).join('')}
         </select>
       </div>
       <div style="display:flex;align-items:center;gap:4px">
-        <span style="color:#8b949e;font-size:11px;margin-right:4px">Signal:</span>
-        <select onchange="btSetFilter('signal',this.value)" style="background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:3px 6px;border-radius:4px;font-size:11px">
+        <span style="color:#a6acc4;font-size:11px;margin-right:4px">Signal:</span>
+        <select onchange="btSetFilter('signal',this.value)" style="background:#080a1e;border:1px solid #343a63;color:#f2f4fa;padding:3px 6px;border-radius:4px;font-size:11px">
           <option value="all" ${f.signal==='all'?'selected':''}>All signals</option>
           ${sigList.map(s => `<option value="${s}" ${f.signal===s?'selected':''}>${s}</option>`).join('')}
         </select>
       </div>
-      <span style="margin-left:auto;color:#8b949e;font-size:11px">Showing <b style="color:#e6edf3">${positions.length}</b> of ${_btAllPositions.length}</span>
+      <span style="margin-left:auto;color:#a6acc4;font-size:11px">Showing <b style="color:#f2f4fa">${positions.length}</b> of ${_btAllPositions.length}</span>
     </div>
     <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:18px">
-      <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-        <div style="font-size:11px;color:#8b949e">Open Positions</div>
+      <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+        <div style="font-size:11px;color:#a6acc4">Open Positions</div>
         <div style="font-size:22px;font-weight:800">${sum.open_count}</div>
       </div>
-      <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-        <div style="font-size:11px;color:#8b949e">Unrealized P/L</div>
+      <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+        <div style="font-size:11px;color:#a6acc4">Unrealized P/L</div>
         <div style="font-size:22px;font-weight:800;color:${clr(sum.total_unrealized_pnl)}">${fmt$(sum.total_unrealized_pnl)}</div>
       </div>
-      <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-        <div style="font-size:11px;color:#8b949e">Closed (${sum.closed_count})</div>
+      <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+        <div style="font-size:11px;color:#a6acc4">Closed (${sum.closed_count})</div>
         <div style="font-size:22px;font-weight:800;color:${clr(sum.total_realized_pnl)}">${fmt$(sum.total_realized_pnl)}</div>
-        ${sum.close_reasons ? `<div style="font-size:10px;color:#8b949e;margin-top:4px;line-height:1.5">
+        ${sum.close_reasons ? `<div style="font-size:10px;color:#a6acc4;margin-top:4px;line-height:1.5">
           <span style="color:#3fb950">✓ TP ${sum.close_reasons.take_profit_120pct||0}</span>
           · <span style="color:#f85149">🛑 SL ${sum.close_reasons.stop_loss_50pct||0}</span>
           · <span style="color:#3fb950">⏰ ${sum.close_reasons.expired_win||0}W</span>
           · <span style="color:#f85149">${sum.close_reasons.expired_loss||0}L</span>
         </div>`:''}
       </div>
-      <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-        <div style="font-size:11px;color:#8b949e">Win Rate (closed)</div>
+      <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+        <div style="font-size:11px;color:#a6acc4">Win Rate (closed)</div>
         <div style="font-size:22px;font-weight:800">${sum.win_rate_closed}%</div>
       </div>
-      <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-        <div style="font-size:11px;color:#8b949e">Max Profit / Loss</div>
+      <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+        <div style="font-size:11px;color:#a6acc4">Max Profit / Loss</div>
         <div style="font-size:14px;font-weight:700"><span style="color:#3fb950">+$${sum.max_profit_if_all_hit.toFixed(0)}</span> / <span style="color:#f85149">$${sum.max_loss_if_all_hit.toFixed(0)}</span></div>
       </div>
     </div>
@@ -10622,22 +11380,22 @@ function _renderBacktestHtml(sum, positions) {
     const pctMax = p.max_profit > 0 ? (pnl / p.max_profit * 100) : 0;
     const st = _btStatusDisplay(p.status);
     h += `<tr data-ticker="${p.ticker}" onclick="btOpenDetail('${p.id}')" style="cursor:pointer">
-      <td style="font-weight:700;color:#58a6ff">${p.ticker}</td>
+      <td style="font-weight:700;color:#4db5f5">${p.ticker}</td>
       <td><span style="color:${p.direction==='BULL'?'#3fb950':'#f85149'};font-weight:700">${p.direction}</span></td>
       <td>${p.open_date}</td>
       <td>${p.expiration.slice(5)} (${dte}d)</td>
-      <td>${p.long_strike}/${p.short_strike} ${p.option_type} <span style="color:#8b949e;font-size:10px">×${p.contracts||1}</span></td>
+      <td>${p.long_strike}/${p.short_strike} ${p.option_type} <span style="color:#a6acc4;font-size:10px">×${p.contracts||1}</span></td>
       <td>$${p.net_debit.toFixed(2)}</td>
       <td style="font-size:11px">+$${p.max_profit.toFixed(0)}<br>$${p.max_loss.toFixed(0)}</td>
       <td>$${p.stock_price_at_open.toFixed(2)}</td>
       <td>$${(p.current_stock_price || 0).toFixed(2)}</td>
       <td style="color:${clr(pnl)};font-weight:700">${fmt$(pnl)}</td>
       <td style="color:${clr(pctMax)}">${pctMax.toFixed(0)}%</td>
-      <td style="color:${st.color};font-size:11px;font-weight:700" title="${p.status}${p.close_date?' on '+p.close_date:''}">${st.icon} ${st.label}${p.close_date?'<br><span style=\"font-size:10px;color:#8b949e;font-weight:400\">'+p.close_date+'</span>':''}</td>
+      <td style="color:${st.color};font-size:11px;font-weight:700" title="${p.status}${p.close_date?' on '+p.close_date:''}">${st.icon} ${st.label}${p.close_date?'<br><span style=\"font-size:10px;color:#a6acc4;font-weight:400\">'+p.close_date+'</span>':''}</td>
     </tr>`;
   }
   h += '</tbody></table>';
-  if (!positions.length) h += '<div style="color:#8b949e;padding:40px;text-align:center">No positions match current filters. Try switching Status to "All" or clearing a filter.</div>';
+  if (!positions.length) h += '<div style="color:#a6acc4;padding:40px;text-align:center">No positions match current filters. Try switching Status to "All" or clearing a filter.</div>';
   return h;
 }
 
@@ -10658,38 +11416,38 @@ async function btSearchTicker() {
   const mv = document.getElementById('bt-view');
   mv.style.display = 'none';
   dv.style.display = '';
-  dv.innerHTML = '<div style="color:#8b949e;padding:20px">Loading ' + ticker + '...</div>';
+  dv.innerHTML = '<div style="color:#a6acc4;padding:20px">Loading ' + ticker + '...</div>';
   try {
     const r = await fetch('/api/backtest/ticker/' + encodeURIComponent(ticker)).then(x=>x.json());
     const s = r.summary || {};
     const positions = r.positions || [];
-    const clr = v => v > 0.01 ? '#3fb950' : v < -0.01 ? '#f85149' : '#8b949e';
+    const clr = v => v > 0.01 ? '#3fb950' : v < -0.01 ? '#f85149' : '#a6acc4';
     const fmt$ = v => (v>=0?'+':'-') + '$' + Math.abs(v).toFixed(0);
     let html = `
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">
-        <button onclick="exitBtDetail()" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px">&#8592; Back</button>
-        <h2 style="margin:0;font-size:20px;color:#58a6ff">${ticker}</h2>
-        <span style="color:#8b949e;font-size:12px">${s.total} total positions</span>
+        <button onclick="exitBtDetail()" style="background:#1b1f40;color:#f2f4fa;border:1px solid #343a63;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px">&#8592; Back</button>
+        <h2 style="margin:0;font-size:20px;color:#4db5f5">${ticker}</h2>
+        <span style="color:#a6acc4;font-size:12px">${s.total} total positions</span>
       </div>
       <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px">
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="font-size:11px;color:#8b949e">Open</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="font-size:11px;color:#a6acc4">Open</div>
           <div style="font-size:20px;font-weight:800">${s.open}</div>
         </div>
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="font-size:11px;color:#8b949e">Closed</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="font-size:11px;color:#a6acc4">Closed</div>
           <div style="font-size:20px;font-weight:800">${s.closed} (${s.wins}W/${s.losses}L)</div>
         </div>
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="font-size:11px;color:#8b949e">Win Rate</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="font-size:11px;color:#a6acc4">Win Rate</div>
           <div style="font-size:20px;font-weight:800">${s.win_rate}%</div>
         </div>
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="font-size:11px;color:#8b949e">Unrealized</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="font-size:11px;color:#a6acc4">Unrealized</div>
           <div style="font-size:20px;font-weight:800;color:${clr(s.total_unrealized)}">${fmt$(s.total_unrealized)}</div>
         </div>
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="font-size:11px;color:#8b949e">Realized</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="font-size:11px;color:#a6acc4">Realized</div>
           <div style="font-size:20px;font-weight:800;color:${clr(s.total_realized)}">${fmt$(s.total_realized)}</div>
         </div>
       </div>
@@ -10699,7 +11457,7 @@ async function btSearchTicker() {
           <th>Spread</th><th>Debit</th><th>Stock @Open</th><th>Stock Now</th>
           <th>Realized / Unrealized</th><th>Status</th>
         </tr></thead><tbody>`;
-    if (!positions.length) html += '<tr><td colspan="10" style="text-align:center;padding:30px;color:#8b949e">No positions found for ' + ticker + '</td></tr>';
+    if (!positions.length) html += '<tr><td colspan="10" style="text-align:center;padding:30px;color:#a6acc4">No positions found for ' + ticker + '</td></tr>';
     for (const p of positions) {
       const rv = p.status === 'open' ? (p.current_pnl || 0) : (p.realized_pnl || 0);
       const st = _btStatusDisplay(p.status);
@@ -10751,11 +11509,11 @@ async function btOpenDetail(posId) {
   document.getElementById('bt-view').style.display = 'none';
   const dv = document.getElementById('bt-detail-view');
   dv.style.display = '';
-  dv.innerHTML = '<div style="color:#8b949e;padding:20px">Loading...</div>';
+  dv.innerHTML = '<div style="color:#a6acc4;padding:20px">Loading...</div>';
   try {
     const r = await fetch('/api/backtest/position/' + posId).then(x=>x.json());
     const p = r.position, h = r.history || [];
-    const clr = v => v > 0.01 ? '#3fb950' : v < -0.01 ? '#f85149' : '#8b949e';
+    const clr = v => v > 0.01 ? '#3fb950' : v < -0.01 ? '#f85149' : '#a6acc4';
     const fmt$ = v => (v>=0?'+':'-') + '$' + Math.abs(v).toFixed(2);
     const st = _btStatusDisplay(p.status);
     const closeBanner = p.status === 'open' ? '' : `
@@ -10763,7 +11521,7 @@ async function btOpenDetail(posId) {
         <span style="font-size:22px">${st.icon}</span>
         <div>
           <div style="font-weight:700;font-size:14px;color:${st.color}">${st.label}</div>
-          <div style="font-size:11px;color:#8b949e">
+          <div style="font-size:11px;color:#a6acc4">
             ${p.status==='stop_loss_50pct'?'Auto-closed: unrealized P/L hit −50% of debit paid ':
               p.status==='take_profit_120pct'?'Auto-closed: unrealized P/L hit +120% of debit paid ':
               p.status==='expired_win'?'Held to expiration, settled in-the-money ':
@@ -10775,37 +11533,37 @@ async function btOpenDetail(posId) {
       </div>`;
     let html = `
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">
-        <button onclick="exitBtDetail()" style="background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px">&#8592; Back to Backtest</button>
+        <button onclick="exitBtDetail()" style="background:#1b1f40;color:#f2f4fa;border:1px solid #343a63;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px">&#8592; Back to Backtest</button>
         <h2 style="margin:0;font-size:18px">${p.ticker} ${p.direction} ${p.long_strike}/${p.short_strike}${p.option_type}</h2>
       </div>
       ${closeBanner}
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px">
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="color:#8b949e;font-size:11px">Opened</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="color:#a6acc4;font-size:11px">Opened</div>
           <div style="font-weight:700">${p.open_date}</div>
-          <div style="color:#8b949e;font-size:11px;margin-top:4px">Expiration</div>
+          <div style="color:#a6acc4;font-size:11px;margin-top:4px">Expiration</div>
           <div style="font-weight:700">${p.expiration}</div>
         </div>
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="color:#8b949e;font-size:11px">Net Debit</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="color:#a6acc4;font-size:11px">Net Debit</div>
           <div style="font-weight:700">$${p.net_debit.toFixed(2)} (×100 = $${(p.net_debit*100).toFixed(0)})</div>
-          <div style="color:#8b949e;font-size:11px;margin-top:4px">Max Profit / Loss</div>
+          <div style="color:#a6acc4;font-size:11px;margin-top:4px">Max Profit / Loss</div>
           <div><span style="color:#3fb950;font-weight:700">+$${p.max_profit.toFixed(0)}</span> / <span style="color:#f85149;font-weight:700">$${p.max_loss.toFixed(0)}</span></div>
         </div>
-        <div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px">
-          <div style="color:#8b949e;font-size:11px">Signals</div>
+        <div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px">
+          <div style="color:#a6acc4;font-size:11px">Signals</div>
           <div style="font-size:12px;line-height:1.6">${(p.signals||[]).map(s=>s.name+(s.rate?' '+s.rate+'%':'')).join(', ') || '-'}</div>
           ${p.earnings_date?`<div style="color:#d29922;font-size:11px;margin-top:4px">⚠ Earnings: ${p.earnings_date}</div>`:''}
         </div>
       </div>`;
     // Charts: P/L history + underlying stock price history (side by side)
     html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">';
-    html += '<div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px"><div style="font-weight:700;font-size:13px;margin-bottom:8px">Options P/L History</div>';
-    if (h.length === 0) html += '<div style="color:#8b949e;padding:20px;text-align:center">No P/L entries yet. Click "Update P/L" on the main Backtest page.</div>';
+    html += '<div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px"><div style="font-weight:700;font-size:13px;margin-bottom:8px">Options P/L History</div>';
+    if (h.length === 0) html += '<div style="color:#a6acc4;padding:20px;text-align:center">No P/L entries yet. Click "Update P/L" on the main Backtest page.</div>';
     else html += '<canvas id="btChart" width="600" height="240"></canvas>';
     html += '</div>';
-    html += '<div style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px"><div style="font-weight:700;font-size:13px;margin-bottom:8px">Underlying Stock Price <span style="color:#8b949e;font-size:11px;font-weight:400">($'+p.stock_price_at_open.toFixed(2)+' @ open · long '+p.long_strike+' · short '+p.short_strike+')</span></div>';
-    if (h.length === 0) html += '<div style="color:#8b949e;padding:20px;text-align:center">No price history yet.</div>';
+    html += '<div style="background:#0f1230;border:1px solid #343a63;border-radius:6px;padding:10px"><div style="font-weight:700;font-size:13px;margin-bottom:8px">Underlying Stock Price <span style="color:#a6acc4;font-size:11px;font-weight:400">($'+p.stock_price_at_open.toFixed(2)+' @ open · long '+p.long_strike+' · short '+p.short_strike+')</span></div>';
+    if (h.length === 0) html += '<div style="color:#a6acc4;padding:20px;text-align:center">No price history yet.</div>';
     else html += '<canvas id="btStockChart" width="600" height="240"></canvas>';
     html += '</div>';
     html += '</div>';
@@ -10834,7 +11592,7 @@ function _drawBtStockChart(history, position) {
   if (!c) return;
   const ctx = c.getContext('2d');
   const W = c.width, H = c.height, pad = 40;
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = '#080a1e'; ctx.fillRect(0,0,W,H);
   // Build series (include open price as Day 0)
   const dates = ['open', ...history.map(h => h.date.slice(5))];
   const prices = [position.stock_price_at_open, ...history.map(h => h.stock_price)];
@@ -10856,22 +11614,22 @@ function _drawBtStockChart(history, position) {
   ctx.fillText('short ' + shortK, W-pad-50, sy(shortK) - 3);
   ctx.setLineDash([]);
   // Open price reference line
-  ctx.strokeStyle = '#30363d'; ctx.lineWidth = 1; ctx.setLineDash([2,3]);
+  ctx.strokeStyle = '#343a63'; ctx.lineWidth = 1; ctx.setLineDash([2,3]);
   ctx.beginPath(); ctx.moveTo(pad, sy(position.stock_price_at_open)); ctx.lineTo(W-pad, sy(position.stock_price_at_open)); ctx.stroke();
   ctx.setLineDash([]);
   // Price curve
-  ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.strokeStyle = '#4db5f5'; ctx.lineWidth = 2; ctx.beginPath();
   prices.forEach((v, i) => { const x=sx(i), y=sy(v); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
   ctx.stroke();
   // Dots — color by direction relative to entry
   prices.forEach((v, i) => {
     const dirGood = (position.direction === 'BULL' && v >= position.stock_price_at_open) ||
                      (position.direction === 'BEAR' && v <= position.stock_price_at_open);
-    ctx.fillStyle = i === 0 ? '#8b949e' : (dirGood ? '#3fb950' : '#f85149');
+    ctx.fillStyle = i === 0 ? '#a6acc4' : (dirGood ? '#3fb950' : '#f85149');
     ctx.beginPath(); ctx.arc(sx(i), sy(v), 3.5, 0, Math.PI*2); ctx.fill();
   });
   // Y-axis labels
-  ctx.fillStyle = '#8b949e'; ctx.font = '10px system-ui';
+  ctx.fillStyle = '#a6acc4'; ctx.font = '10px system-ui';
   ctx.fillText('$' + vmax.toFixed(2), 2, 12);
   ctx.fillText('$' + vmin.toFixed(2), 2, H-4);
   // X-axis date labels (sparse)
@@ -10891,7 +11649,7 @@ function _drawBtChart(history, position) {
   if (!c) return;
   const ctx = c.getContext('2d');
   const W = c.width, H = c.height, pad = 40;
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = '#080a1e'; ctx.fillRect(0,0,W,H);
   const vals = history.map(h => h.unrealized_pnl);
   const dates = history.map(h => h.date.slice(5));
   const vmax = Math.max(position.max_profit, ...vals, 50);
@@ -10899,7 +11657,7 @@ function _drawBtChart(history, position) {
   const sx = i => pad + (i / Math.max(1, vals.length-1)) * (W - 2*pad);
   const sy = v => H - pad - (v - vmin) / (vmax - vmin) * (H - 2*pad);
   // Zero line
-  ctx.strokeStyle = '#30363d'; ctx.lineWidth = 1;
+  ctx.strokeStyle = '#343a63'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(pad, sy(0)); ctx.lineTo(W-pad, sy(0)); ctx.stroke();
   // Max profit + loss lines
   ctx.strokeStyle = 'rgba(63,185,80,0.3)'; ctx.setLineDash([4,4]);
@@ -10908,7 +11666,7 @@ function _drawBtChart(history, position) {
   ctx.beginPath(); ctx.moveTo(pad, sy(position.max_loss)); ctx.lineTo(W-pad, sy(position.max_loss)); ctx.stroke();
   ctx.setLineDash([]);
   // P/L curve
-  ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.strokeStyle = '#4db5f5'; ctx.lineWidth = 2; ctx.beginPath();
   vals.forEach((v, i) => { const x=sx(i), y=sy(v); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
   ctx.stroke();
   // Dots
@@ -10917,7 +11675,7 @@ function _drawBtChart(history, position) {
     ctx.beginPath(); ctx.arc(sx(i), sy(v), 3.5, 0, Math.PI*2); ctx.fill();
   });
   // Labels
-  ctx.fillStyle = '#8b949e'; ctx.font = '10px system-ui';
+  ctx.fillStyle = '#a6acc4'; ctx.font = '10px system-ui';
   ctx.fillText('$' + vmax.toFixed(0), 2, 12);
   ctx.fillText('$0', 2, sy(0)+3);
   ctx.fillText('$' + vmin.toFixed(0), 2, H-4);
@@ -10980,7 +11738,7 @@ async function runScan() {
             renderSignalsTable();
             fetchScreenerEarnings(scrData.signals.map(s => s.ticker));
           } else {
-            lv.innerHTML = '<div style="padding:40px;text-align:center;color:#8b949e">No qualified signals found.</div>';
+            lv.innerHTML = '<div style="padding:40px;text-align:center;color:#a6acc4">No qualified signals found.</div>';
           }
         }
       } catch(e) {}
@@ -11015,34 +11773,63 @@ function getPositionTickers() {
 
 function loadJournal() {
   const jf = document.getElementById('journalFrame');
+  // Also after a reload (softRefresh, refreshJournal): the page comes back at its first tab and
+  // without privacy mode.
+  jf.addEventListener('load', () => {
+    const w = jf.contentWindow;
+    if (!w) return;
+    if (document.body.classList.contains('privacy-on')) w.postMessage({type:'privacy', on: true}, '*');
+    if (_TJ_IFRAME_TABS.includes(_tjSub) && typeof w.switchTab === 'function') w.switchTab(_tjSub);
+  });
   // ?embedded=1 tells dashboard.html to hide its internal navbar so only
   // the outer #tj-sub-nav drives navigation.
   jf.src = '/journal?embedded=1';
-  jf.onload = () => {
-    const on = document.body.classList.contains('privacy-on');
-    if (on && jf.contentWindow) jf.contentWindow.postMessage({type:'privacy', on: true}, '*');
-  };
   journalLoaded = true;
+}
+
+// Beside the button: from when the trades on the page are. After more than a day it stands out, because
+// then the hourly download does not work.
+let _tjFetched = '', _tjFailedAt = 0;   // when the trades are from; when an update last failed
+function _tjIdle() {
+  const st = document.getElementById('journalStatus'), at = new Date(_tjFetched);
+  if (!st) return;
+  st.title = '';
+  st.classList.remove('old');
+  if (!_tjFetched || isNaN(at)) { st.textContent = ''; return; }
+  const when = _dlWhen(at.toISOString());      // New York time, like every other time on the page
+  st.textContent = zt('成交更新于 ', 'Trades from ') + (when.startsWith(_dlDay(new Date())) ? when.slice(11) : when);
+  if (Date.now() - at > 26 * 3600e3) { st.classList.add('old'); st.title = zt('每小时会自动更新一次，这次停了超过一天。点「更新成交」看原因。', 'It updates by itself every hour and has not for over a day. Click Update trades to see why.'); }
 }
 
 async function refreshJournal() {
   const btn = document.getElementById('refreshJournalBtn');
   const st = document.getElementById('journalStatus');
-  btn.disabled = true; btn.textContent = 'Fetching...';
-  st.textContent = 'Downloading trades from TastyTrade...';
+  btn.disabled = true;
+  _tjFailedAt = 0;
+  st.classList.remove('old');
+  st.textContent = zt('正在下载成交…', 'Downloading trades…');
+  st.title = '';
+  const fail = why => { st.textContent = zt('没有更新：', 'Not updated: ') + why; st.title = why; st.classList.add('old'); _tjFailedAt = Date.now(); };   // stays until the next try
   try {
-    const r = await fetch('/api/journal/refresh', {method:'POST'});
-    const d = await r.json();
-    if (d.status === 'ok') {
-      st.textContent = 'Done!';
+    const d = await _tjApi('/api/journal/refresh', {method:'POST'});
+    if (d.status === 'ok' || d.step === 'sync_entries') {
       // Cache-bust the iframe so today's newly-added trades actually show
       document.getElementById('journalFrame').src = '/journal?embedded=1&t=' + Date.now();
-    } else {
-      st.textContent = 'Error: ' + (d.detail || '');
+      journalLoaded = true;
+      if (_tjSub === 'decisions') dlLoad();   // its list comes from the records the update just made
+      if (_tjSub === 'ai') _aiReadTable();
     }
-  } catch(e) { st.textContent = 'Error: ' + e.message; }
-  btn.disabled = false; btn.textContent = 'Refresh Trades';
-  setTimeout(() => { st.textContent = ''; }, 3000);
+    if (d.status === 'ok') {
+      st.textContent = zt('已更新', 'Updated');
+      setTimeout(_tjIdle, 5000);
+    } else if (d.status === 'already_running') {
+      st.textContent = zt('已经在下载了，等一会儿再点', 'A download is already running; try again in a moment');
+      setTimeout(_tjIdle, 8000);
+    } else if (d.step === 'sync_entries') {
+      fail(zt('成交是新的，决策记录没跟上，', 'the trades are new, but the decision records are not, ') + (d.detail || ''));
+    } else fail(d.detail || zt('原因不明', 'no reason given'));
+  } catch(e) { fail(e.message); }
+  btn.disabled = false;
 }
 </script>
 """
@@ -11242,9 +12029,9 @@ async def api_benzinga_translate(req: Request):
     seq2seq attention 窗口), 直接送整段会全家 fail → 保底返原文, 前端把它当没翻。
     解决:单条 > CHUNK_LIMIT 就按句子边界(英文 .!? / 中文 。！? / 换行)拆多个 chunk
     批量翻译, 再拼回同一条中文。硬上限 8000 字防超长 PDF 段拖崩。"""
-    body = await req.json()
-    texts = (body or {}).get("texts") or []
-    if not isinstance(texts, list) or not texts:
+    body = await _json_object(req, texts=list)
+    texts = body.get("texts") or []
+    if not texts:
         return {"cn": []}
     from benzinga_mcp.digest import translate_lines
     import re
@@ -11814,7 +12601,9 @@ def _get_portfolio_betas(syms) -> dict:
             from ticker_metrics import fetch_ticker_metrics
             m = fetch_ticker_metrics(to_fetch)
             for s in to_fetch:
-                cache[s] = (m.get(s) or {}).get("beta")
+                beta = (m.get(s) or {}).get("beta")
+                if beta is not None:            # one that was not found is asked for again next time
+                    cache[s] = beta
             if stale:
                 _PF_BETA_CACHE["ts"] = now
         except Exception as e:
@@ -11850,7 +12639,9 @@ def api_portfolio_betas(symbols: str = ""):
             from ticker_metrics import fetch_ticker_metrics
             m = fetch_ticker_metrics(to_fetch)
             for s in to_fetch:
-                cache[s] = (m.get(s) or {}).get("beta")
+                beta = (m.get(s) or {}).get("beta")
+                if beta is not None:            # one that was not found is asked for again next time
+                    cache[s] = beta
             if stale:
                 _PF_BETA_CACHE["ts"] = now
         except Exception as e:
@@ -12211,8 +13002,9 @@ def _checkup_enrich_proposed(proposed: dict) -> None:
             pass
     # 没给打算付的净价 → 默认理论中间价(滑点=0,只看 RR/OTM)
     if proposed.get("net_price") is None:
-        s = sum((l.get("mid") or 0) * (l.get("qty") or 0) for l in proposed.get("legs", []))
-        proposed["net_price"] = round(s, 2)
+        # a leg without a quote leaves the price open; counted as 0 it made a spread that costs nothing
+        if all(l.get("mid") for l in proposed.get("legs", [])):
+            proposed["net_price"] = round(sum(l["mid"] * (l.get("qty") or 0) for l in proposed.get("legs", [])), 2)
 
 
 @app.post("/api/checkup/pretrade")
@@ -12387,7 +13179,8 @@ def _rr_recent_activity(rr):
             series[t.lower()] = [{"date": str(d.date())[:10], "ret": round(float(r), 2)}
                                  for d, r in rets.items() if r == r]
         data = rr.summarize_recent(series.get("spy", []), series.get("qqq", []))
-        _rr_recent_cache.update({"data": data, "ts": time.time()})
+        if data.get("as_of"):               # an empty download is asked again next time, not kept for an hour
+            _rr_recent_cache.update({"data": data, "ts": time.time()})
         return data
     except Exception as ex:
         return {"error": str(ex)}
@@ -12398,28 +13191,34 @@ async def checkup_risk_radar():
     """风险雷达:① regime 饱和度(今日 digest 高 lift 话题在不在烧)→ 0-100 风险分;
     ② landmine 日历(未来2-3周 FOMC/CPI/非农 + 持仓&龙头财报,贴历史 lift)。
     数据=research/drop_events 实证;给的是"高危窗口"提示,非预测。"""
-    held = sorted({(s.get("underlying") or "").upper()
-                   for s in (state.strategies or []) if s.get("underlying")})
+    held = _held_tickers()
 
-    def _work(events):
+    def _work():
+        ev = _major_events(30, held)
         import sys as _sys
         from pathlib import Path as _P
         _ck = str(_P(__file__).resolve().parent)
         if _ck not in _sys.path:
             _sys.path.insert(0, _ck)
         from checkup import risk_radar as rr
+        news_day = _digest_today_str()
         try:
-            items = _dgs.load_day(_digest_today_str()) or []
+            items = _dgs.load_day(news_day) or []
         except Exception:
             items = []
-        if not items:                       # 盘前/今日还没写 → 退回最近一天
+        if not items:                       # 盘前/今日还没写 → 退回最近一天(页面要说明是哪天的)
             try:
                 _days = _dgs.list_days()
-                items = (_dgs.load_day(_days[0]) or []) if _days else []
+                news_day = _days[0] if _days else None
+                items = (_dgs.load_day(news_day) or []) if _days else []
             except Exception:
                 items = []
-        lm = rr.annotate_landmines(events, held)
+        lm = rr.annotate_landmines(ev["events"], held)
         return {"gauge": rr.regime_saturation(items),
+                "news_day": news_day if items else None,
+                "news_is_today": bool(items) and news_day == _digest_today_str(),
+                "today": ev["today"],
+                "unknown_reports": ev["unknown"],
                 "landmines": lm,
                 "forward": rr.forward_score(lm, 30),
                 "held": held,
@@ -12428,11 +13227,7 @@ async def checkup_risk_radar():
                 "wiim_causes": rr.load_wiim_causes_reference()}
 
     try:
-        ev = await api_major_events(days=30)
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, lambda: _work(ev.get("events", [])))
-        result["today"] = ev.get("today")
-        return result
+        return await asyncio.get_event_loop().run_in_executor(None, _work)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -12502,7 +13297,7 @@ async def api_pre_trade_checkup_override(request: Request):
 
 
 # The interface-language switch (中文 / 双语 / English) for standalone pages.
-_ZEUS_SHELL = '<link rel="stylesheet" href="/static/zeus.css"><script src="/static/zeus.js"></script>'
+_ZEUS_SHELL = '<link rel="stylesheet" href="/static/zeus_ui.css"><link rel="stylesheet" href="/static/zeus.css"><script src="/static/zeus.js"></script>'
 _ZEUS_HEAD = '<head><script src="/static/zeus_lang.js"></script>'   # zt / ztt before the page's own scripts
 
 
@@ -12661,6 +13456,7 @@ async def api_live_prices():
     try:
         from heatmap import heatmap_api as _hm
         prices = _hm.live_prices() or {}
+        day = str(_hm._reg.get("trading_date") or "")       # the session these prices belong to
     except Exception as e:
         return {"signals": [], "error": str(e)}
     signals = [
@@ -12669,7 +13465,7 @@ async def api_live_prices():
         for tk, q in prices.items()
         if (q.get("last") or 0) > 0
     ]
-    return {"signals": signals, "source": "heatmap_live_prices"}
+    return {"signals": signals, "day": day, "source": "heatmap_live_prices"}
 
 
 # ── Missing take-profit GTC watcher ────────────────────────────────────────
@@ -13136,33 +13932,23 @@ async def journal_page():
     # Rewrite the data fetch URL to use our API
     html = html.replace("fetch('./trades_raw.json')", "fetch('/api/journal/data')")
     html = html.replace("fetch('trades_raw.json')", "fetch('/api/journal/data')")
-    # Inject privacy mode CSS + listener into journal
+    # The page names the shared look and script by their path in the repository, so that it also works opened as a
+    # file. It has to be in <head>: the charts read their colors from its tokens when the script runs.
+    html = html.replace("../options_analyzer/static/", "/static/")
+    # Inject privacy mode CSS + listener into journal: blur every amount and every chart, keep the
+    # tabs, filters and buttons readable
     privacy_inject = """
 <style>
-.priv-on .hstat-value { filter: blur(6px); user-select: none; }
-.priv-on .card canvas,
-.priv-on .chart-wrap { filter: blur(6px); }
-.priv-on #trades-tbody,
-.priv-on #trades-stats-bar,
-.priv-on #stat-cards,
-.priv-on .ov-stat-box div:not(.card-title),
-.priv-on .ov-trades-panel table,
-.priv-on .ov-trades-panel .ov-table-wrap,
-.priv-on .analysis-grid canvas,
-.priv-on .analysis-grid table { filter: blur(6px); user-select: none; }
-/* Account badge */
-.priv-on .acct-badge,
-.priv-on #h-acct { filter: blur(6px); user-select: none; }
-/* Calendar — blur numbers, trades, details; keep nav buttons */
-.priv-on #cal-month-summary,
-.priv-on #cal-main,
-.priv-on #cal-detail,
-.priv-on #cal-week-view,
-.priv-on #cal-day-view,
-.priv-on #cal-year-view { filter: blur(6px); user-select: none; }
-/* Review — blur table data; keep filter/sort buttons */
-.priv-on #review-tbody,
-.priv-on #review-summary { filter: blur(6px); user-select: none; }
+/* picking another file makes no sense here: the top bar refreshes the trades */
+#reload-btn, #load-screen p, #load-screen [onclick="triggerFilePick()"] { display: none; }
+.priv-on :is(.hstat-value, #h-acct, .zfig .v, .zfig .s, .plot, canvas,
+  #equity-wrap td, #mt-current-badge, .mt-row .num, .mt-row .bar, .mt-foot, #ov-mini-cal .note b, .mc-d .v, .mc-w,
+  #trades-tbody, #trades-stats-bar strong, #at-tbody td, #review-tbody, #review-summary, #journal-list,
+  #cal-month-summary, #cal-main .cd-pnl, #cal-main .wk, #cal-main .cd-line, #cal-week-view .v, #cal-week-view .l,
+  #cal-day-view td, .day-rail .v, .yr-h span, .yr-g,
+  .bk td, .bk .say, .goal .v, .goal .meter, .goal-form .zin, #insights-panel .ins,
+  #trade-detail-left .td-r, #trade-excursion) { filter: blur(6px); user-select: none; }
+.priv-on .yr-g button[title] { pointer-events: none; }
 </style>
 <script>
 window.addEventListener('message', e => {
@@ -13173,17 +13959,8 @@ window.addEventListener('message', e => {
 </script>
 """
     html = html.replace("</head>", privacy_inject + '<script src="/static/zeus_lang.js"></script></head>')
-    # Remove the redundant Reload button — refresh is handled by the top bar
-    html = html.replace(
-        """<button class="reload-btn" onclick="triggerFilePick()">⟳ Reload</button>""",
-        ""
-    )
     # No journal data yet (first start, or no trades): the stand-alone load screen talks about
     # fetch_trades.py and http.server. Inside ZEUS, say how the journal fills up and keep checking.
-    html = html.replace(
-        "showLoadError('Auto-load failed: ' + e.message + '. Use the file picker instead.');",
-        "if (window.__zsJournalEmpty) window.__zsJournalEmpty(); "
-        "else showLoadError('Auto-load failed: ' + e.message + '. Use the file picker instead.');")
     html = html.replace("</head>", """<script>
 (function () {
   var L = '';
@@ -13194,12 +13971,11 @@ window.addEventListener('message', e => {
     var ls = document.getElementById('load-screen');
     if (!ls) return;
     ls.setAttribute('data-no-i18n', '');
-    ls.innerHTML = '<h1>📓 ' + T('交易日记', 'Trade journal') + '</h1>'
-      + '<p style="max-width:600px;text-align:center;line-height:1.7">' + T(
-        '还没有交易记录。连接券商（⚙ 设置 → 券商与行情）、上传成交 CSV，或在持仓页载入示例组合，日记就会自动生成。第一次生成大约要半分钟，这一页会自己刷新。',
-        'No trades yet. Connect a broker (⚙ Settings → Broker &amp; data), upload a CSV of your fills, or load the sample portfolio on the Positions tab, and the journal builds itself. The first build takes about half a minute; this page refreshes by itself.')
-      + '</p><div id="load-progress" style="display:block;opacity:.7">' + T('等待数据…', 'Waiting for data…') + '</div>'
-      + '<div id="load-error"></div>';
+    ls.innerHTML = '<div class="zempty" style="flex:none;max-width:560px"><i class="zi l zi-pencil"></i><b>' + T('还没有交易记录', 'No trades yet') + '</b><span>' + T(
+        '连接券商（右上角设置，券商与行情）、上传成交 CSV，或者在持仓页载入示例组合，日记就会自己生成。第一次大约要半分钟，这一页会自己刷新。',
+        'Connect a broker (Settings at the top right, Broker &amp; data), upload a CSV of your fills, or load the sample portfolio on the Positions tab, and the journal builds itself. The first build takes about half a minute; this page refreshes by itself.')
+      + '</span><span id="load-progress" style="display:block">' + T('等待数据…', 'Waiting for data…') + '</span>'
+      + '<span id="load-error"></span></div>';
     clearTimeout(window.__zsJournalTimer);
     window.__zsJournalTimer = setTimeout(function () { if (typeof tryAutoLoad === 'function') tryAutoLoad(); }, 10000);
   };
@@ -13222,6 +13998,15 @@ def journal_data():
     if not json_path.exists():
         return JSONResponse({"error": "No trade data. Click Refresh Trades."}, status_code=404)
     data = json.loads(json_path.read_text(encoding="utf-8"))
+    # A stock split closes the old contracts and opens new ones. The records put the two together
+    # again; the page has to see the same trades.
+    if isinstance(data, dict) and isinstance(data.get("transactions"), list):
+        data["transactions"] = _journal_entries_module()._apply_forward_splits(data["transactions"])
+        # The file has the clock of this computer, without saying so; a phone can be in another zone.
+        try:
+            data["fetched_at"] = datetime.datetime.fromisoformat(data["fetched_at"]).astimezone().isoformat()
+        except (KeyError, TypeError, ValueError):
+            pass
     return data
 
 
@@ -13370,7 +14155,10 @@ async def _run_missing_gtc_check() -> None:
         _MISSING_GTC_STATE.update(list=[], expiring_today=[], at=None)
         _MISSING_GTC_ACCT = None
         return
-    if not state.strategies or not state.client:
+    if not state.strategies:                          # nothing is open, so nothing is missing (the last
+        _MISSING_GTC_STATE.update(list=[], expiring_today=[])      # closed position stayed in the warning)
+        return
+    if not state.client:
         return
     if _notifications_muted():
         # We still refresh the state list so the PWA badge stays accurate even
@@ -13633,7 +14421,7 @@ async def decision_log_reminder_loop():
 
 async def _fire_heatmap_notification(tn_path, title, body, url, group="heatmap-popup"):
     """大盘热图弹窗通知:terminal-notifier(可点 → -open 打开 PWA 深链)优先;
-    无则 osascript 兜底(原生但不可点,靠 PWA 轮询自动跳)。
+    无则 osascript 兜底(原生但不可点)。
 
     group: terminal-notifier 同 group 的新通知会**替换**旧的。默认沿用
     "heatmap-popup"(定时弹窗本就只该留最新一条);sr_alert 传每票独立的
@@ -13805,15 +14593,15 @@ async def heatmap_ohlc_warm_loop():
 
 
 async def heatmap_popup_loop():
-    """本地 9:00 / 11:00 / 14:00 / 20:00 各弹一次「异动新闻 Mover News」——
-    提醒作者看今天 ±1% 异动票 + 相关新闻(digest 匹配 + finviz 有情绪的标题,双语)。
+    """本地 9:00 / 11:00 / 14:00 / 20:00 各提醒一次去看选股页的 K 线图墙。
+    以前打开的是「异动新闻」, 那个视图已经没有入口, 所以通知里不再说有新闻。
 
     **外加「开机补弹」**:电脑之前关着 / 没在窗口内,开机(server 重启)后只要是工作日、
     过了本地 9点、当天还一条都没弹过 → 立刻补一条(覆盖「晚上 10点才开电脑」)。睡眠唤醒
     时 server 不重启,靠前端 visibilitychange 兜;这里再用「墙钟跳变 >10min」重新武装补弹。
 
-    · 通知:terminal-notifier 可点(-open 深链 ?mvnews=slot → 自动跳 Mover News);
-      装不到就 osascript 兜底。同时置 heatmap_api「待弹」状态 → 开着的 PWA 轮询到自动跳。
+    · 通知:terminal-notifier 可点(-open 深链 ?mvnews=slot → 自动跳到 K 线图墙);
+      装不到就 osascript 兜底。同时置 heatmap_api「待弹」状态 → 开着的 PWA 轮询到就弹提示。
     · 已弹时段持久化到 data/heatmap_popup.json(按日期),跨重启同一天不重复弹。
       窗口:s9 [9,11) · s11 [11,14) · s14 [14,20) · s20 [20,24);补弹 catchup 任意 ≥9点。
     """
@@ -13821,18 +14609,14 @@ async def heatmap_popup_loop():
     from pathlib import Path as _P
     PORT = int(os.environ.get("PORT", "8765"))
     STATE_F = _P(__file__).resolve().parent / "data" / "heatmap_popup.json"
+    LOOK = "K 线图墙上有今天的涨跌和支撑阻力。"     # what the link opens; without terminal-notifier it takes no click
     SLOTS = [
-        ("s9", 9, 11, "📰 开盘异动新闻 · 9:00",
-         "点开看今天 ±1% 异动票 + 相关新闻(digest / finviz 双语)"),
-        ("s11", 11, 14, "📰 午盘异动新闻 · 11:00",
-         "盘中谁在动 — ±1% 异动票的最新新闻都在这"),
-        ("s14", 14, 20, "📰 盘尾异动新闻 · 14:00",
-         "收盘前看一眼今天的异动票 + 新闻,挑明天的单"),
-        ("s20", 20, 24, "📰 盘后异动新闻 · 20:00",
-         "盘后复盘:今天 ±1% 异动票最终表现 + 相关新闻"),
+        ("s9", 9, 11, "选股提醒 · 开盘 9:00", LOOK),
+        ("s11", 11, 14, "选股提醒 · 午盘 11:00", LOOK),
+        ("s14", 14, 20, "选股提醒 · 盘尾 14:00", LOOK),
+        ("s20", 20, 24, "选股提醒 · 盘后 20:00", LOOK),
     ]
-    CATCHUP = ("catchup", "📰 今天还没看异动新闻",
-               "你今天还没看异动票新闻 — 点开补上(±1% 异动 + digest/finviz 双语)")
+    CATCHUP = ("catchup", "选股提醒 · 今天还没看图墙", LOOK)
     tn = shutil.which("terminal-notifier")
     if not tn:
         for cand in ("/opt/homebrew/bin/terminal-notifier",
@@ -13928,18 +14712,31 @@ def journal_entries_options():
     return je.get_all_options()
 
 
+async def _journal_body(request: Request) -> dict:
+    """The body of a journal request. Anything but a JSON object is the sender's mistake, not a failure of ours."""
+    try:
+        body = await request.json()
+    except ValueError:          # not JSON, or not even UTF-8
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "the body has to be a JSON object")
+    return body
+
+
 @app.post("/api/journal_entries/options/{section}/add")
 async def journal_entries_options_add(section: str, request: Request):
     je = _journal_entries_module()
-    body = await request.json()
-    val = (body.get("value") or "").strip()
-    if not val:
-        return JSONResponse({"error": "empty value"}, status_code=400)
+    val = (await _journal_body(request)).get("value")
+    if section not in je.DEFAULT_OPTIONS:
+        return JSONResponse({"error": "there is no such group of choices"}, status_code=400)
+    if not isinstance(val, str) or not val.strip():
+        return JSONResponse({"error": "the value has to be a text"}, status_code=400)
+    val = val.strip()
     ok = je.add_custom_option(section, val)
     return {"added": ok, "value": val}
 
 
-@app.delete("/api/journal_entries/options/{section}/{value}")
+@app.delete("/api/journal_entries/options/{section}/{value:path}")   # a choice can have a slash in it
 async def journal_entries_options_remove(section: str, value: str):
     je = _journal_entries_module()
     ok = je.remove_custom_option(section, value)
@@ -13959,22 +14756,23 @@ async def journal_entries_get(entry_id: str):
     if e.get("_kind") == "close":
         paired = je.get_paired_entries(e.get("trade_id", ""))
         out["open_snapshot"] = paired.get("open")
+        out["closes"] = paired.get("closes")
     return out
 
 
 @app.patch("/api/journal_entries/{entry_id}")
 async def journal_entries_patch(entry_id: str, request: Request):
     je = _journal_entries_module()
-    body = await request.json()
-    ok = je.update_entry_fields(entry_id, body)
+    ok = je.update_entry_fields(entry_id, await _journal_body(request))
     if not ok:
         return JSONResponse({"error": "not found"}, status_code=404)
     return {"updated": True}
 
 
 @app.post("/api/journal_entries/sync")
-async def journal_entries_sync():
-    """Sync entries from current trades_raw.json (idempotent)."""
+def journal_entries_sync():
+    """Sync entries from current trades_raw.json (idempotent). Plain `def` → threadpool: new records
+    get their Greeks here, which downloads prices."""
     je = _journal_entries_module()
     result = je.sync_entries_from_trades_raw()
     return result
@@ -13993,18 +14791,15 @@ async def journal_entries_merge(request: Request):
     """合并同票同天多单成一单(可逆)。body: {ticker, open_date, merge:true/false}。
     改 override 存盘后立即重同步,使 entries/stats/whatif 一致看到一单。"""
     je = _journal_entries_module()
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
+    body = await _journal_body(request)
     ticker, od = body.get("ticker"), body.get("open_date")
-    if not ticker or not od:
-        return JSONResponse({"ok": False, "msg": "缺 ticker/open_date"})
+    if not isinstance(ticker, str) or not ticker.strip() or not isinstance(od, str) or not re.fullmatch(r"\d{4}-\d\d-\d\d", od):
+        return JSONResponse({"ok": False, "error": "ticker and open_date (YYYY-MM-DD) are needed"}, status_code=400)
     if body.get("merge", True):
         je.add_merge(ticker, od)
     else:
         je.remove_merge(ticker, od)
-    res = je.sync_entries_from_trades_raw()
+    res = await asyncio.to_thread(je.sync_entries_from_trades_raw)
     return {"ok": True, "merged": body.get("merge", True), "sync": res}
 
 
@@ -14028,8 +14823,11 @@ async def journal_entries_add_screenshot(entry_id: str, request: Request):
 @app.delete("/api/journal_entries/{entry_id}/screenshot/{filename}")
 async def journal_entries_delete_screenshot(entry_id: str, filename: str):
     je = _journal_entries_module()
-    ok = je.remove_screenshot(entry_id, filename)
-    return {"ok": ok}
+    try:
+        return {"ok": je.remove_screenshot(entry_id, filename)}
+    except OSError as e:
+        print("[journal] screenshot not deleted:", e)
+        return JSONResponse({"ok": False, "error": "the picture file could not be deleted"}, status_code=500)
 
 
 @app.get("/api/journal_entries/{entry_id}/price_history")
@@ -14049,7 +14847,7 @@ async def journal_entries_price_history(entry_id: str):
         "snapshots": hist.get("snapshots", []),
         "legs": hist.get("legs", []),
         "open_at": entry.get("open_at"),
-        "close_at": (entry.get("close_at")
+        "close_at": (entry.get("cluster_close_at") or entry.get("close_date")
                      if entry.get("_kind") == "close" else None),
     }
 
@@ -14074,7 +14872,7 @@ def option_prices_snapshot_now():
         marks.update(fetch_option_marks(state.client, chunk))
     if not marks:
         return {"snapshotted": 0, "reason": "marks empty"}
-    underlyings = sorted({s.split()[0] for s in symbols if s.split()})
+    underlyings = sorted({pt.stock_of(s) for s in symbols} - {""})
     spots = fetch_stock_marks(state.client, underlyings)
     path = pt.snapshot_to_parquet(marks, spots=spots)
     return {"snapshotted": len(marks),
@@ -14214,10 +15012,13 @@ def _whatif_module():
 _whatif_cache = {"key": None, "data": None}
 
 def _snapshot_store_key() -> str:
-    d = PROJECT_ROOT / "trade_journal" / "data" / "option_prices"
+    """Changes with a new price snapshot, a new day, and with the records themselves: without them the findings
+    stayed those of the first look until the server was started again."""
+    data = PROJECT_ROOT / "trade_journal" / "data"
     try:
-        files = sorted(p.name for p in d.glob("*.parquet"))
-        return files[-1] if files else "empty"
+        files = sorted(p.name for p in (data / "option_prices").glob("*.parquet"))
+        records = [(data / n).stat().st_mtime_ns if (data / n).exists() else 0 for n in ("entries_open.jsonl", "entries_close.jsonl")]
+        return f"{files[-1] if files else 'empty'}|{records}|{datetime.date.today()}"
     except Exception:
         return "err"
 
@@ -14242,17 +15043,37 @@ def _calendar_events_module():
     return importlib.import_module("calendar_events")
 
 
+_calendar_lock = threading.Lock()
+_calendar_done_at = 0.0
+
+
+def _calendar_refresh_once() -> dict:
+    """One fetch at a time. The daily loop, the tab's own first load and the button can ask at the
+    same moment; whoever had to wait gets the result of the fetch that just ended, and Nasdaq is
+    asked once."""
+    global _calendar_done_at
+    asked = time.time()
+    with _calendar_lock:
+        mod = _calendar_events_module()
+        if _calendar_done_at >= asked:
+            return mod.load_for_page()
+        mod.refresh(_held_tickers())
+        _calendar_done_at = time.time()
+        return mod.load_for_page()
+
+
 @app.get("/api/calendar_events")
-async def calendar_events_get():
+def calendar_events_get():
     """Cached earnings + econ events. Returns empty payload if never refreshed."""
-    return _calendar_events_module().load_cached()
+    return _calendar_events_module().load_for_page()
 
 
 @app.post("/api/calendar_events/refresh")
-async def calendar_events_refresh():
-    """Re-fetch both feeds (~1-3s). Returns the new payload."""
+def calendar_events_refresh():
+    """Re-fetch both feeds (5-10 s, ~60 requests) and return the new payload. A plain def: FastAPI
+    runs it in a worker thread, so live prices keep moving meanwhile."""
     try:
-        return _calendar_events_module().refresh()
+        return _calendar_refresh_once()
     except Exception as e:
         return {"error": str(e), "earnings": [], "econ": []}
 
@@ -14264,9 +15085,9 @@ _QUOTE_TTL_SEC = 30
 
 
 @app.get("/api/quote_simple")
-async def quote_simple(symbol: str = Query(...)):
+def quote_simple(symbol: str = Query(...)):
     """Latest price + day change for a single ticker. Used by the
-    Events calendar tooltip — yfinance fast_info is sub-100ms per call."""
+    Events calendar tooltip. A plain def: a slow Yahoo answer would hold up every live price."""
     import time as _t
     sym = symbol.strip().upper()
     now = _t.time()
@@ -14288,8 +15109,9 @@ async def quote_simple(symbol: str = Query(...)):
 
 
 @app.post("/api/journal/refresh")
-async def journal_refresh():
-    """Re-fetch trades from TastyTrade AND re-sync the journal entries.
+def journal_refresh():
+    """Re-fetch trades from TastyTrade AND re-sync the journal entries. Plain `def` → threadpool: the
+    download takes up to two minutes, and on the event loop it stopped everything else.
 
     Two-step pipeline:
       1. fetch_trades.py writes trade_journal/trades_raw.json (broker dump).
@@ -14311,11 +15133,13 @@ async def journal_refresh():
             [python, fetch_script],
             cwd=str(TRADE_JOURNAL_DIR),
             timeout=120,
-            capture_output=True, text=True
+            capture_output=True, encoding="utf-8", errors="replace"
         )
         if result.returncode != 0:
-            return {"status": "error", "step": "fetch_trades",
-                    "detail": result.stderr[-500:] if result.stderr else "unknown"}
+            # The script says what went wrong on a line with ✗ or ❌; a crash leaves it in the last line.
+            said = [l.strip().lstrip("✗❌ ") for l in (result.stdout or "").splitlines() if "✗" in l or "❌" in l]
+            crash = [l.strip() for l in (result.stderr or "").splitlines() if l.strip()]
+            return {"status": "error", "step": "fetch_trades", "detail": (said or crash or [""])[-1][:300]}
         # Step 2: rebuild the journal entries from the freshly-written raw file
         try:
             import importlib, sys as _sys
@@ -14326,6 +15150,8 @@ async def journal_refresh():
         except Exception as e:
             return {"status": "error", "step": "sync_entries", "detail": str(e)}
         return {"status": "ok", "sync": sync_result}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "detail": "the download took longer than two minutes"}
     except Exception as e:
         return {"status": "error", "detail": str(e)}
     finally:
@@ -14382,7 +15208,7 @@ function connectLive() {
   liveWs = new WebSocket(url);
 
   liveWs.onopen = () => {
-    document.getElementById('lastUpdate').textContent = 'Connected';
+    document.getElementById('lastUpdate').textContent = zt('行情已连接', 'quotes connected');
     console.log('[Live] WebSocket connected');
     // Check if server restarted — soft refresh data, keep current tab
     fetch('/api/version').then(r=>r.json()).then(d => {
@@ -14401,59 +15227,20 @@ function connectLive() {
     } else if (msg.type === 'marks_refresh') {
       // Server refreshed option marks (current prices) — refetch and re-render P/L
       fetch('/api/data').then(r=>r.json()).then(d => redrawWhenReleased(() => {
-        // Splice only the mark/current fields onto existing legs to preserve bid/ask
-        const byUnd = {};
-        d.strategies.forEach(s => {
-          const k = s.underlying + '|' + s.expiration;
-          byUnd[k] = s;
-        });
-        RAW_DATA.strategies.forEach(s => {
-          const k = s.underlying + '|' + s.expiration;
-          const fresh = byUnd[k];
-          if (!fresh) return;
-          s.legs.forEach((leg, i) => {
-            const fl = fresh.legs[i];
-            if (fl && fl.symbol === leg.symbol) {
-              leg.current = fl.current;
-              leg.mark = fl.mark;
-              leg.last = fl.last;
-            }
-          });
-        });
-        const dash = document.getElementById('dashboardView');
-        const pbv = document.getElementById('pnlBarsView');
-        if (pbv && pbv.style.display !== 'none' && typeof renderPnlBarsView === 'function') renderPnlBarsView();
-        else if (dash && dash.style.display !== 'none') renderDashView();
-        else { renderSidebar(RAW_DATA.strategies); renderStrategy(); }
-      }));
+        takeMarks(d.strategies);
+        renderOpenPosView();
+      })).catch(() => {});
     } else if (msg.type === 'full_refresh') {
       // Server refreshed positions — fetch new data in-place, don't navigate
       fetch('/api/data').then(r=>r.json()).then(d => redrawWhenReleased(() => {
-        RAW_DATA.strategies = d.strategies;
-        RAW_DATA.equities = d.equities;
-        RAW_DATA.equity_prev_close = d.equity_prev_close;
-        if (d.balance) RAW_DATA.balance = d.balance;
-        // Re-render current view
-        const dash = document.getElementById('dashboardView');
-        const risk = document.getElementById('riskView');
-        const pbv = document.getElementById('pnlBarsView');
-        if (pbv && pbv.style.display !== 'none' && typeof renderPnlBarsView === 'function') {
-          renderPnlBarsView();
-        } else if (risk && risk.style.display !== 'none' && typeof renderRiskView === 'function') {
-          renderRiskView();
-        } else if (dash && dash.style.display !== 'none') {
-          renderDashView();
-        } else {
-          // In detail view — re-render sidebar + current strategy
-          renderSidebar(RAW_DATA.strategies);
-          renderStrategy();
-        }
-      }));
+        takePositions(d);
+        renderOpenPosView();
+      })).catch(() => {});
     }
   };
 
   liveWs.onclose = () => {
-    document.getElementById('lastUpdate').textContent = 'Reconnecting...';
+    document.getElementById('lastUpdate').textContent = zt('行情断开，正在重连', 'quotes lost, reconnecting');
     reconnectTimer = setTimeout(connectLive, 3000);
   };
 
@@ -14478,41 +15265,24 @@ function renderPositionsLive(timeStr) {
   // shows fresh numbers immediately). RAW_DATA is kept patched regardless of
   // tab — this only touches the (otherwise hidden) Positions DOM.
   const strategies = RAW_DATA.strategies;
-  const prevClose = RAW_DATA.equity_prev_close || {};
   const strat = strategies[state.selectedIdx];
   if (!strat) return;
   if (_pressAt && Date.now() - _pressAt < 3000) {      // same wait as redrawWhenReleased
     if (!_heldRedraw) _heldRedraw = () => renderPositionsLive(timeStr);   // a waiting full redraw covers this one
     return;
   }
-  if (timeStr) document.getElementById('lastUpdate').textContent = 'Last: ' + timeStr;
+  if (timeStr) document.getElementById('lastUpdate').textContent = zt('更新于 ', 'updated ') + timeStr;
 
-  // Update stock price display with change
-  const price = strat.current_price;
-  const pc = prevClose[strat.underlying] || 0;
-  const chg = pc > 0 ? price - pc : 0;
-  const chgPct = pc > 0 ? (chg / pc * 100) : 0;
-  const chgCls = chg >= 0 ? 'color:var(--green)' : 'color:var(--red)';
-  const sign = chg >= 0 ? '+' : '';
-  let priceHtml = strat.underlying + ' <strong>$' + price.toFixed(2) + '</strong>';
-  if (pc > 0) priceHtml += ` <span style="${chgCls};font-weight:700">${sign}$${chg.toFixed(2)} (${sign}${chgPct.toFixed(2)}%)</span>`;
-  document.getElementById('livePrice').innerHTML = priceHtml;
-
-  // Re-render everything including table/graph (throttled)
-  const iv = state.ivPct / 100;
-  const analysis = analyzeStrategy(strat, iv);
-  if (typeof updateCreditSpreadBanner === 'function') updateCreditSpreadBanner(strat);
-  renderLegs(strat);
-  renderSummary(strat, analysis);
-  renderGreeks(analysis);
-  updateSidebarPnl();
-
-  // Throttled table/graph refresh (every 1 second max)
+  // Throttled: the whole detail view at most once a second, and only when it is on screen
   const now = Date.now();
-  if (!window._lastFullRender || now - window._lastFullRender > 1000) {
-    window._lastFullRender = now;
-    if (state.view === 'table') renderTable(strat, analysis, iv);
-    else renderGraph(strat, analysis, iv);
+  const detail = document.getElementById('detailView');
+  if (detail && detail.style.display !== 'none') {
+    updateLivePriceBar(strat);
+    updateSidebarPnl();
+    if (!window._lastFullRender || now - window._lastFullRender > 1000) {
+      window._lastFullRender = now;
+      renderStrategy();
+    }
   }
 
   // Throttled viz refresh — keep current-price markers + status moving when
@@ -14541,6 +15311,9 @@ function handleQuoteUpdate(msg) {
           changed = true;
         }
       }
+      for (const e of RAW_DATA.equities || []) {
+        if (e.symbol === upd.symbol && upd.mid > 0) { e.current = upd.mid; changed = true; }
+      }
       // Also update screener row if matches
       if (scrData && scrData.signals) {
         const row = scrData.signals.find(s => s.ticker === upd.symbol);
@@ -14568,6 +15341,7 @@ function handleQuoteUpdate(msg) {
             leg.mid = upd.mid;
             if (upd.bid > 0 && upd.ask > 0 && upd.mid > 0) {
               leg.current = upd.mid;
+              leg.no_quote = false;
             }
             changed = true;
           }
@@ -14623,19 +15397,9 @@ function updateSidebarPnl() {
   // items[i] <-> strategies[i] wrote P/L into the wrong rows whenever the sort
   // wasn't natural order: live (~1s) updates showed mismatched values while the
   // 30s/60s renderSidebar restored the correct ones → the P/L kept flickering.
-  // Format must match renderSidebar EXACTLY so the two paths never differ.
   document.querySelectorAll('.strat-item').forEach((item) => {
-    const idx = parseInt(item.dataset.idx, 10);
-    const s = RAW_DATA.strategies[idx];
-    if (!s) return;
-    const a = analyzeStrategy(s);
-    const pnl = a.unrealizedPnl, pct = a.unrealizedPct;
-    const pnlEl = item.querySelector('.strat-pnl');
-    if (pnlEl) {
-      pnlEl.className = 'strat-pnl ' + (pnl >= 0 ? 'pos' : 'neg');
-      pnlEl.textContent = (pnl >= 0 ? '+' : '-') + '$' + Math.abs(pnl).toFixed(0) +
-        ' (' + (pct >= 0 ? '+' : '-') + Math.abs(pct).toFixed(1) + '%)';
-    }
+    const s = RAW_DATA.strategies[parseInt(item.dataset.idx, 10)];
+    if (s) fillSidebarPnl(item, analyzeStrategy(s));
   });
 }
 
@@ -15257,149 +16021,14 @@ def _compute_atr14_batch(tickers: list) -> dict:
 
 # ── Major market-moving events (Tier 1 macro / mega-cap; Tier 2 sector-mover) ──
 #
-# Macro release dates are hardcoded — Fed/BLS/BEA publish full-year schedules
-# in advance and the dates rarely shift. Earnings are fetched live from
-# yfinance per ticker. Update HARDCODED_MACRO_EVENTS each January with the new
-# year's official calendars (sources cited per group).
+# The macro dates live in trade_journal/macro_dates.py (official schedules, corrected by the live
+# feed); earnings dates come from the Events calendar, and from yfinance for a ticker it lacks.
 #
 # Tier 1 = "moves SPY in seconds" (FOMC / CPI / PCE / NFP / GDP / Mag 7 / JPM / NVDA)
-# Tier 2 = "moves a sector heavily" (AMD/AVGO/MRVL/MU/SNDK / OPEC / Triple Witching)
+# Tier 2 = "moves a sector heavily" (AMD/AVGO/MRVL/MU/SNDK / Triple Witching)
 
 EARNINGS_TIER_1 = ["NVDA", "META", "AAPL", "AMZN", "GOOGL", "MSFT", "TSLA", "JPM"]
 EARNINGS_TIER_2 = ["AMD", "AVGO", "MRVL", "MU", "SNDK"]
-
-# (date_iso, type, name, tier). Update annually from official sources:
-#   FOMC:  federalreserve.gov/monetarypolicy/fomccalendars.htm
-#   CPI:   bls.gov/schedule/news_release/cpi.htm
-#   PCE:   bea.gov/news/schedule
-#   NFP:   bls.gov/schedule/news_release/empsit.htm
-#   GDP:   bea.gov/news/schedule
-#   OPEC:  opec.org/opec_web/en/press_room/5294.htm
-HARDCODED_MACRO_EVENTS: list = [
-    # ── 2026 Macro (verify against sources above each Jan) ──
-    ("2026-01-14", "CPI", "CPI Dec 2025", 1),
-    ("2026-01-27", "FOMC", "FOMC Day 1", 1),
-    ("2026-01-28", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2026-01-30", "GDP", "Q4 2025 GDP advance", 1),
-    ("2026-01-30", "PCE", "PCE Dec 2025", 1),
-    ("2026-02-06", "NFP", "NFP Jan 2026", 1),
-    ("2026-02-13", "CPI", "CPI Jan 2026", 1),
-    ("2026-02-27", "PCE", "PCE Jan 2026", 1),
-    ("2026-03-06", "NFP", "NFP Feb 2026", 1),
-    ("2026-03-12", "CPI", "CPI Feb 2026", 1),
-    ("2026-03-17", "FOMC", "FOMC Day 1", 1),
-    ("2026-03-18", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2026-03-20", "TripleWit", "Triple Witching Mar", 2),
-    ("2026-03-27", "PCE", "PCE Feb 2026", 1),
-    ("2026-04-03", "NFP", "NFP Mar 2026", 1),
-    ("2026-04-14", "CPI", "CPI Mar 2026", 1),
-    ("2026-04-28", "FOMC", "FOMC Day 1", 1),
-    ("2026-04-29", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2026-04-30", "GDP", "Q1 2026 GDP advance", 1),
-    ("2026-04-30", "PCE", "PCE Mar 2026", 1),
-    ("2026-05-01", "NFP", "NFP Apr 2026", 1),
-    ("2026-05-13", "CPI", "CPI Apr 2026", 1),
-    ("2026-05-29", "PCE", "PCE Apr 2026", 1),
-    ("2026-06-03", "OPEC", "OPEC+ JMMC meeting (tentative)", 2),
-    ("2026-06-05", "NFP", "NFP May 2026", 1),
-    ("2026-06-10", "CPI", "CPI May 2026", 1),
-    ("2026-06-16", "FOMC", "FOMC Day 1", 1),
-    ("2026-06-17", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2026-06-19", "TripleWit", "Triple Witching Jun", 2),
-    ("2026-06-26", "PCE", "PCE May 2026", 1),
-    ("2026-07-02", "NFP", "NFP Jun 2026", 1),
-    ("2026-07-15", "CPI", "CPI Jun 2026", 1),
-    ("2026-07-28", "FOMC", "FOMC Day 1", 1),
-    ("2026-07-29", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2026-07-30", "GDP", "Q2 2026 GDP advance", 1),
-    ("2026-07-31", "PCE", "PCE Jun 2026", 1),
-    # ── 2026 H2 Macro ──
-    ("2026-08-07", "NFP", "NFP Jul 2026", 1),
-    ("2026-08-12", "CPI", "CPI Jul 2026", 1),
-    ("2026-08-28", "PCE", "PCE Jul 2026", 1),
-    ("2026-09-04", "NFP", "NFP Aug 2026", 1),
-    ("2026-09-11", "CPI", "CPI Aug 2026", 1),
-    ("2026-09-15", "FOMC", "FOMC Day 1", 1),
-    ("2026-09-16", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2026-09-18", "TripleWit", "Triple Witching Sep", 2),
-    ("2026-09-25", "PCE", "PCE Aug 2026", 1),
-    ("2026-10-02", "NFP", "NFP Sep 2026", 1),
-    ("2026-10-14", "CPI", "CPI Sep 2026", 1),
-    ("2026-10-29", "GDP", "Q3 2026 GDP advance", 1),
-    ("2026-10-30", "PCE", "PCE Sep 2026", 1),
-    ("2026-11-04", "FOMC", "FOMC Day 1", 1),
-    ("2026-11-05", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2026-11-06", "NFP", "NFP Oct 2026", 1),
-    ("2026-11-12", "CPI", "CPI Oct 2026", 1),
-    ("2026-11-25", "PCE", "PCE Oct 2026", 1),
-    ("2026-12-04", "NFP", "NFP Nov 2026", 1),
-    ("2026-12-10", "CPI", "CPI Nov 2026", 1),
-    ("2026-12-15", "FOMC", "FOMC Day 1", 1),
-    ("2026-12-16", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2026-12-18", "TripleWit", "Triple Witching Dec", 2),
-    ("2026-12-23", "PCE", "PCE Nov 2026", 1),
-    # ── 2027 Macro (FOMC from federalreserve.gov; CPI/NFP/PCE/GDP estimated) ──
-    ("2027-01-08", "NFP", "NFP Dec 2026", 1),
-    ("2027-01-13", "CPI", "CPI Dec 2026", 1),
-    ("2027-01-26", "FOMC", "FOMC Day 1", 1),
-    ("2027-01-27", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2027-01-28", "GDP", "Q4 2026 GDP advance", 1),
-    ("2027-01-29", "PCE", "PCE Dec 2026", 1),
-    ("2027-02-05", "NFP", "NFP Jan 2027", 1),
-    ("2027-02-10", "CPI", "CPI Jan 2027", 1),
-    ("2027-02-26", "PCE", "PCE Jan 2027", 1),
-    ("2027-03-05", "NFP", "NFP Feb 2027", 1),
-    ("2027-03-10", "CPI", "CPI Feb 2027", 1),
-    ("2027-03-16", "FOMC", "FOMC Day 1", 1),
-    ("2027-03-17", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2027-03-19", "TripleWit", "Triple Witching Mar", 2),
-    ("2027-03-26", "PCE", "PCE Feb 2027", 1),
-    ("2027-04-02", "NFP", "NFP Mar 2027", 1),
-    ("2027-04-14", "CPI", "CPI Mar 2027", 1),
-    ("2027-04-29", "GDP", "Q1 2027 GDP advance", 1),
-    ("2027-04-30", "PCE", "PCE Mar 2027", 1),
-    ("2027-05-04", "FOMC", "FOMC Day 1", 1),
-    ("2027-05-05", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2027-05-07", "NFP", "NFP Apr 2027", 1),
-    ("2027-05-12", "CPI", "CPI Apr 2027", 1),
-    ("2027-05-28", "PCE", "PCE Apr 2027", 1),
-    ("2027-06-04", "NFP", "NFP May 2027", 1),
-    ("2027-06-10", "CPI", "CPI May 2027", 1),
-    ("2027-06-15", "FOMC", "FOMC Day 1", 1),
-    ("2027-06-16", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2027-06-18", "TripleWit", "Triple Witching Jun", 2),
-    ("2027-06-25", "PCE", "PCE May 2027", 1),
-    ("2027-07-02", "NFP", "NFP Jun 2027", 1),
-    ("2027-07-14", "CPI", "CPI Jun 2027", 1),
-    ("2027-07-27", "FOMC", "FOMC Day 1", 1),
-    ("2027-07-28", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2027-07-29", "GDP", "Q2 2027 GDP advance", 1),
-    ("2027-07-30", "PCE", "PCE Jun 2027", 1),
-    ("2027-08-06", "NFP", "NFP Jul 2027", 1),
-    ("2027-08-11", "CPI", "CPI Jul 2027", 1),
-    ("2027-08-27", "PCE", "PCE Jul 2027", 1),
-    ("2027-09-03", "NFP", "NFP Aug 2027", 1),
-    ("2027-09-15", "CPI", "CPI Aug 2027", 1),
-    ("2027-09-17", "TripleWit", "Triple Witching Sep", 2),
-    ("2027-09-21", "FOMC", "FOMC Day 1", 1),
-    ("2027-09-22", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2027-09-30", "PCE", "PCE Aug 2027", 1),
-    ("2027-10-08", "NFP", "NFP Sep 2027", 1),
-    ("2027-10-13", "CPI", "CPI Sep 2027", 1),
-    ("2027-10-28", "GDP", "Q3 2027 GDP advance", 1),
-    ("2027-10-29", "PCE", "PCE Sep 2027", 1),
-    ("2027-11-02", "FOMC", "FOMC Day 1", 1),
-    ("2027-11-03", "FOMC", "FOMC Day 2 + Powell presser", 1),
-    ("2027-11-05", "NFP", "NFP Oct 2027", 1),
-    ("2027-11-10", "CPI", "CPI Oct 2027", 1),
-    ("2027-11-24", "PCE", "PCE Oct 2027", 1),
-    ("2027-12-03", "NFP", "NFP Nov 2027", 1),
-    ("2027-12-10", "CPI", "CPI Nov 2027", 1),
-    ("2027-12-14", "FOMC", "FOMC Day 1", 1),
-    ("2027-12-15", "FOMC", "FOMC Day 2 + dot plot + Powell presser", 1),
-    ("2027-12-17", "TripleWit", "Triple Witching Dec", 2),
-    ("2027-12-23", "PCE", "PCE Nov 2027", 1),
-]
 
 # Fetch a single ticker's next earnings date via yfinance — return ISO date or None.
 def _next_earnings_date(ticker: str):
@@ -15430,55 +16059,78 @@ def _next_earnings_date(ticker: str):
         return None
 
 
-_events_cache: dict = {"data": None, "ts": 0.0}
-_EVENTS_TTL_SEC = 1800   # 30 min — earnings rarely move intra-day
+_report_date_cache: dict = {}   # ticker -> (date or None, asked at)
+_REPORT_DATE_TTL = 1800   # 30 min — earnings rarely move intra-day; a failed look-up is retried after 5
+
+
+def _report_dates_from_yf(tickers) -> dict:
+    now = time.time()
+    todo = [t for t in tickers if t not in _report_date_cache
+            or now - _report_date_cache[t][1] > (_REPORT_DATE_TTL if _report_date_cache[t][0] else 300)]
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for t, d in zip(todo, pool.map(_next_earnings_date, todo)):
+                _report_date_cache[t] = (d, now)
+    return {t: _report_date_cache[t][0] for t in tickers}
+
+
+def _ticker_key(t) -> str:
+    """BRK.B, BRK/B and BRK-B are one stock: every source writes it its own way."""
+    return re.sub(r"[./ ]", "-", str(t or "").strip().upper())
+
+
+def _held_tickers() -> list:
+    """Every stock you have money in: the underlyings of your options and your shares."""
+    return sorted({str(t).upper() for t in
+                   [s.get("underlying") for s in (state.strategies or [])]
+                   + [e.get("symbol") for e in (getattr(state, "equities", None) or []) if e.get("quantity")] if t})
+
+
+def _major_events(days: int, held=()) -> dict:
+    """Macro releases and the reports of the Tier 1/2 names, plus those of `held`, for the next days.
+    One set of dates for the whole terminal: what the Events calendar shows is what the Risk Radar
+    and the Positions reminders count with."""
+    mod = _calendar_events_module()
+    cal = mod.load_for_page()
+    today = mod.macro_dates.market_today()
+    cutoff = today + datetime.timedelta(days=int(days))
+    out = [{"date": e["date"], "time": e["time"], "type": e["type"], "name": e["name"], "name_zh": e["name_zh"],
+            "tier": e["tier"], "ticker": None, "estimated": e["estimated"]}
+           for e in mod.macro_dates.upcoming(today, cutoff, cal.get("econ") or [])]
+    reports = {}
+    for e in cal.get("earnings") or []:
+        if str(e.get("date") or "") >= today.isoformat():
+            reports.setdefault(_ticker_key(e.get("ticker")), e)
+    for s in state.strategies or []:        # a stock off the watchlist: the broker knows its date
+        d = str(s.get("earnings_date") or "")[:10]
+        if d >= today.isoformat():
+            reports.setdefault(_ticker_key(s.get("underlying")), {"date": d})
+    tiers = {**{t: 1 for t in EARNINGS_TIER_1}, **{t: 2 for t in EARNINGS_TIER_2}}
+    have = {_ticker_key(t) for t in tiers}
+    funds = mod._ETF_TICKERS | set(cal.get("funds") or [])
+    wanted = list(tiers) + [t for t in held if _ticker_key(t) not in have and t not in funds]
+    asked = _report_dates_from_yf([t for t in wanted if _ticker_key(t) not in reports])
+    unknown = []
+    for t in wanted:
+        r = reports.get(_ticker_key(t)) or {"date": asked.get(t)}
+        if not r.get("date"):
+            unknown.append(t)
+        elif today.isoformat() <= r["date"] <= cutoff.isoformat():
+            out.append({"date": r["date"], "time": "", "type": "Earnings", "name": f"{t} earnings", "name_zh": f"{t} 财报",
+                        "ticker": t, "tier": tiers.get(t, 2), "estimated": bool(r.get("estimated"))})
+    for e in out:
+        e["days_away"] = (datetime.date.fromisoformat(e["date"]) - today).days
+    out.sort(key=lambda e: (e["date"], e["time"] or "99", e["tier"], e["name"]))
+    return {"events": out, "today": today.isoformat(), "unknown": unknown}
 
 
 @app.get("/api/major-events")
-async def api_major_events(days: int = Query(30)):
-    """Return major market-moving events for the next `days` days, sorted
-    ascending by date. Combines hardcoded macro calendar + live yfinance
-    earnings for the curated Tier 1/2 watchlists."""
-    now = time.time()
-    if _events_cache["data"] and now - _events_cache["ts"] < _EVENTS_TTL_SEC:
-        cached = _events_cache["data"]
-    else:
-        loop = asyncio.get_event_loop()
-        # Earnings — fetch in parallel via thread pool
-        from concurrent.futures import ThreadPoolExecutor
-        watchlist = [(t, 1) for t in EARNINGS_TIER_1] + [(t, 2) for t in EARNINGS_TIER_2]
-        earnings_results = []
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [(loop.run_in_executor(pool, _next_earnings_date, t), t, tier)
-                       for (t, tier) in watchlist]
-            for fut, ticker, tier in futures:
-                try:
-                    d = await fut
-                    if d:
-                        earnings_results.append({
-                            "date": d, "type": "Earnings",
-                            "name": f"{ticker} earnings", "ticker": ticker, "tier": tier,
-                        })
-                except Exception:
-                    continue
-        macro = [{"date": d, "type": t, "name": n, "tier": tier, "ticker": None}
-                 for (d, t, n, tier) in HARDCODED_MACRO_EVENTS]
-        cached = sorted(macro + earnings_results, key=lambda e: e["date"])
-        _events_cache.update({"data": cached, "ts": now})
-
-    today = datetime.date.today()
-    cutoff = today + datetime.timedelta(days=int(days))
-    out = []
-    for ev in cached:
-        try:
-            d = datetime.date.fromisoformat(ev["date"])
-        except Exception:
-            continue
-        if today <= d <= cutoff:
-            ev2 = dict(ev)
-            ev2["days_away"] = (d - today).days
-            out.append(ev2)
-    return {"events": out, "today": today.isoformat()}
+def api_major_events(days: int = Query(30)):
+    """Return major market-moving events for the next `days` days, sorted ascending by date: the
+    macro calendar and the reports of the curated Tier 1/2 watchlists. `unknown`: names whose
+    report date no source gave."""
+    return _major_events(days)
 
 
 # ── Pearson correlation vs SPY (used by overview view) ──
@@ -15883,20 +16535,23 @@ async def api_digest_search(start: str = Query(""), end: str = Query(""),
         except Exception:
             continue
         scanned += 1
+        trc = _digest_tr_load(d)           # 中文标题和正文存在翻译缓存里,不在 digest 文件里
         for m in metas:
             if not isinstance(m, dict):
                 continue
+            zh_t, zh_b = _digest_zh_of(m, trc.get(str(m.get("id"))) or {})
             if tk:
                 tks = [str(t).lstrip("$").upper() for t in (m.get("tickers") or [])]
                 if tk not in tks:
                     continue
             if tq:
-                hay = (str(m.get("title", "")) + " " + str(m.get("title_en", ""))).lower()
+                hay = f'{m.get("title", "")} {m.get("title_en", "")} {zh_t}'.lower()
                 if tq not in hay:
                     continue
             if bq:
                 hay = " ".join((str(p.get("cn", "")) + " " + str(p.get("en", "")))
-                               for p in (m.get("paras") or [])).lower()
+                               for p in (m.get("paras") or []))
+                hay = (hay + " " + " ".join(str(x) for x in zh_b)).lower()
                 if bq not in hay:
                     continue
             if cq:
@@ -15904,7 +16559,7 @@ async def api_digest_search(start: str = Query(""), end: str = Query(""),
                 if cq not in chans:
                     continue
             mm = dict(m)
-            mm["_date"] = d
+            mm["_date"], mm["_zh"] = d, (zh_t, zh_b)
             results.append(mm)
             if len(results) >= limit:
                 truncated = True
@@ -15913,6 +16568,11 @@ async def api_digest_search(start: str = Query(""), end: str = Query(""),
             break
     # within a day metas are time-desc already; days iterated newest-first → keep order
     items = [_digest_slim(m, m.get("_date")) for m in results]
+    for it, m in zip(items, results):
+        if m["_zh"][0]:
+            it["title_cn"] = m["_zh"][0]
+        if m["_zh"][1]:
+            it["body_cn"] = m["_zh"][1]
     if _mr is not None:                     # search 跨天: 按各自日期叠加覆盖层(无天级去重)
         for it in items:
             d = it.get("_date")
@@ -15981,9 +16641,29 @@ import digest_liked as _digest_liked  # noqa: E402
 _LIKED_PATH = Path(__file__).parent / "data" / "digest_liked.json"
 
 
+async def _json_object(req: Request, **kinds) -> dict:
+    """The body of a request as a JSON object. kinds: field=type, or a tuple of types; a field that is
+    missing or null passes. Anything else is the sender's mistake, so it gets a 400 that names the field
+    instead of a 500 from somewhere further in."""
+    from fastapi import HTTPException
+    try:
+        body = await req.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="the body must be a JSON object")
+    for field, kind in kinds.items():
+        if body.get(field) is not None and not isinstance(body[field], kind):
+            raise HTTPException(status_code=400, detail=f"wrong type: {field}")
+    return body
+
+
 @app.get("/api/digest/liked")
 def api_digest_liked_get():
-    store = _digest_liked.load(str(_LIKED_PATH))
+    try:
+        store = _digest_liked.load(str(_LIKED_PATH))
+    except _digest_liked.Damaged as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
     items = _digest_liked.list_items(store)
     return {"items": items, "keys": [it.get("key") for it in items]}
 
@@ -16020,14 +16700,16 @@ async def api_sr_alerts_log_post(req: Request):
 
 @app.post("/api/digest/liked")
 async def api_digest_liked_post(req: Request):
+    body = await _json_object(req, item=dict, key=str)
+    action, item = body.get("action"), body.get("item") or {}
+    if not isinstance(item.get("url") or "", str):
+        return JSONResponse({"ok": False, "error": "wrong type: url"}, status_code=400)
     try:
-        body = await req.json()
-    except Exception:
-        body = {}
-    action = body.get("action")
-    store = _digest_liked.load(str(_LIKED_PATH))
+        store = _digest_liked.load(str(_LIKED_PATH))
+    except _digest_liked.Damaged as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
     if action == "add":
-        store, key = _digest_liked.add(store, body.get("item") or {}, time.time())
+        store, key = _digest_liked.add(store, item, time.time())
         if key is None:
             return {"ok": False, "error": "no stable key"}
         _digest_liked.save(str(_LIKED_PATH), store)
@@ -16045,12 +16727,31 @@ async def api_digest_liked_post(req: Request):
 
 @app.get("/api/digest/day")
 async def api_digest_day(date: str = Query("")):
-    """Slim per-day data for lazy client render. date='' → latest available day."""
+    """Slim per-day data for lazy client render. date='' → latest available day.
+    A day without a file answers with no items. It used to answer with the latest day, and the page
+    showed today's news under the date that was asked for."""
     dates = _digest_available_dates()
+    today = _digest_today_str()
     if not dates:
-        return {"error": "尚无 digest 数据", "dates": [], "items": []}
-    if not date or date not in dates:
-        date = dates[0]
+        return {"error": "尚无 digest 数据", "dates": [], "items": [], "today": today}
+    if date and date not in dates:
+        return {"date": date, "count": 0, "items": [], "generated_at": "", "generated_ts": 0, "dates": dates, "today": today}
+    date = date or dates[0]
+    items = _digest_day_items(date)
+    gen, gen_ts = "", 0
+    try:
+        _dp = _dgs.day_path(date)
+        if _dp:
+            gen_ts = int(_dp.stat().st_mtime * 1000)        # the page shows every time in ET; gen is this machine's clock
+            gen = datetime.datetime.fromtimestamp(gen_ts / 1000).strftime("%m-%d %H:%M")
+    except Exception:
+        pass
+    return {"date": date, "count": len(items), "items": items,
+            "generated_at": gen, "generated_ts": gen_ts, "dates": dates, "today": today}
+
+
+def _digest_day_items(date: str) -> list:
+    """One stored day as the page lists it: slim, newest first, with the Chinese and the must-read marks."""
     try:
         metas = _dgs.load_day(date) or []
     except Exception:
@@ -16064,24 +16765,17 @@ async def api_digest_day(date: str = Query("")):
         for it in items:
             e = trc.get(it["id"])
             if e:
-                if e.get("t"):
-                    it["title_cn"] = e["t"]
-                if e.get("b"):
-                    it["body_cn"] = e["b"]
+                zh_t, zh_b = _digest_zh_of(it, e)
+                if zh_t:
+                    it["title_cn"] = zh_t
+                if zh_b:
+                    it["body_cn"] = zh_b
     if _mr is not None:                     # 必读天级定稿: 有覆盖层以LLM裁决为准, 否则规则去重
         try:
             _mr.finalize_day(items, date, _mr.load_universe())
         except Exception:
             pass
-    gen = ""
-    try:
-        _dp = _dgs.day_path(date)
-        if _dp:
-            gen = datetime.datetime.fromtimestamp(_dp.stat().st_mtime).strftime("%m-%d %H:%M")
-    except Exception:
-        pass
-    return {"date": date, "count": len(items), "items": items,
-            "generated_at": gen, "dates": dates}
+    return items
 
 
 # ── AI 总结: 按 (date, scope) 缓存到本地; 生成在后台跑(关窗口/断连都继续), 前端轮询进度 ──
@@ -16271,18 +16965,15 @@ async def api_digest_ai_summary(req: Request):
       mode=auto         有缓存→{status:done}; 否则后台全量生成→{status:running}
       mode=incremental  只把"缓存里没有的标题"增量并入(仅 scope=="")→{status:running}
       mode=full         后台全量重新生成→{status:running}"""
-    try:
-        body = await req.json()
-    except Exception:
-        body = {}
-    items = (body or {}).get("items") or []
-    if not isinstance(items, list):
-        items = []
-    mode = (body or {}).get("mode") or "auto"
-    date = (body or {}).get("date") or _digest_today_str()
-    scope = str((body or {}).get("scope") or "")
-    cur_ids = [str(it.get("id")) for it in items
-               if isinstance(it, dict) and it.get("id")]
+    body = await _json_object(req, items=list, mode=str, date=str, scope=str)
+    items = body.get("items") or []
+    mode = body.get("mode") or "auto"
+    # 认不出的 mode 以前当 full 处理,白跑一次 AI
+    if mode not in ("auto", "incremental", "full") or not all(isinstance(it, dict) and isinstance(it.get("k") or [], list) for it in items):
+        return JSONResponse({"status": "error", "error": "wrong mode or items"}, status_code=400)
+    date = body.get("date") or _digest_today_str()
+    scope = body.get("scope") or ""
+    cur_ids = [str(it.get("id")) for it in items if it.get("id")]
     # 补价: 前端 scrData 只 170 只,这里从 TastyTrade REST 拉全 S&P(线程池里跑,不堵事件循环)
     items = await asyncio.get_running_loop().run_in_executor(None, _ai_enrich_items_with_prices, items)
     key = _aisum_key(date, scope)
@@ -16333,6 +17024,14 @@ async def api_digest_ai_summary(req: Request):
     return {"status": "running", "date": date, "scope": scope}
 
 
+def _local_iso_ms(s: str) -> int:
+    """这台机器本地时间写的时间串 → 毫秒时间戳;浏览器可能在别的时区,串本身说不清是几点。读不懂 = 0。"""
+    try:
+        return int(datetime.datetime.fromisoformat(s).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return 0
+
+
 @app.get("/api/digest/ai_summary/status")
 def api_digest_ai_summary_status(date: str = Query(""), scope: str = Query("")):
     """轮询: {status: running|done|idle|error, elapsed, summary?, ids?, model?, ts?, n?, error?}。"""
@@ -16349,7 +17048,8 @@ def api_digest_ai_summary_status(date: str = Query(""), scope: str = Query("")):
     if cache:
         r = {"status": "done", "summary": cache.get("summary", ""),
              "ids": cache.get("ids") or [], "model": cache.get("model", ""),
-             "ts": cache.get("ts", ""), "n": cache.get("n", 0), "date": date, "scope": scope}
+             "ts": cache.get("ts", ""), "at": _local_iso_ms(cache.get("ts", "")),
+             "n": cache.get("n", 0), "date": date, "scope": scope}
         if cache.get("n_up") is not None:
             r["n_up"] = cache["n_up"]
         if cache.get("n_down") is not None:
@@ -16365,8 +17065,8 @@ def api_digest_ai_summary_status(date: str = Query(""), scope: str = Query("")):
 # 磁盘缓存 data/market_chart/<SYM>.json, 内存 memo 12h;点某根蜡烛 → 前端复用
 # GET /api/digest/ai_summary/status?date=... 拉那天已缓存的 AI 总结(见 backfill)。
 _MARKET_CHART_SYMS = ("SPY", "QQQ")
-_market_chart_memo: dict = {}          # SYM -> (bars, mono_ts)
-_MARKET_CHART_TTL = 12 * 3600
+_market_chart_memo: dict = {}          # SYM -> (bars, 取数时间 epoch 秒)
+_market_chart_failed: dict = {}        # SYM -> 上次没取到的时间
 
 
 def _market_chart_dir() -> Path:
@@ -16403,36 +17103,56 @@ def _market_chart_build(sym: str) -> list:
     return bars
 
 
+def _market_chart_fresh(built: float, now: float = None) -> bool:
+    """这份日线还能不能直接用。最后一根在盘中是半成品:早上取的一份不能当成当天的收盘价用到晚上。
+    盘中 15 分钟内取的算新;盘后要在最近一次收盘(16:20 ET,给成交量汇总留 20 分钟)之后取过。"""
+    from zoneinfo import ZoneInfo
+    now = time.time() if now is None else now
+    et = datetime.datetime.fromtimestamp(now, ZoneInfo("America/New_York"))
+    done = et.replace(hour=16, minute=20, second=0, microsecond=0)
+    if et.weekday() < 5 and datetime.time(9, 30) <= et.time() < done.time():
+        return now - built < 900
+    while done > et or done.weekday() > 4:
+        done -= datetime.timedelta(days=1)
+    return built >= done.timestamp()
+
+
+def _market_chart_built(sym: str) -> int:
+    """页面上那份日线是什么时候取的(毫秒)。"""
+    return int((_market_chart_memo.get(sym) or ([], 0))[1] * 1000)
+
+
 def _market_chart_bars(sym: str, force: bool = False) -> list:
-    """取 sym 蜡烛(内存 memo → 磁盘缓存 → yfinance 现拉)。当天首个请求刷新到最新交易日。"""
+    """取 sym 蜡烛(内存 memo → 磁盘缓存 → yfinance 现拉)。"""
     sym = sym.upper()
     if sym not in _MARKET_CHART_SYMS:
         return []
     hit = _market_chart_memo.get(sym)
-    if hit and not force and (time.monotonic() - hit[1]) < _MARKET_CHART_TTL:
+    if hit and not force and _market_chart_fresh(hit[1]):
         return hit[0]
     p = _market_chart_path(sym)
     today = _digest_today_str()
-    # 磁盘缓存新鲜(最后一根是今天, 或文件当天写过)→ 直接用
     if p.exists() and not force:
         try:
-            disk = json.loads(p.read_text(encoding="utf-8"))
-            bars = disk.get("bars") or []
-            fresh = disk.get("built_date") == today or (bars and bars[-1][0] >= today)
-            if bars and fresh:
-                _market_chart_memo[sym] = (bars, time.monotonic())
-                return bars
+            disk, built = json.loads(p.read_text(encoding="utf-8")), p.stat().st_mtime
+            if disk.get("bars") and _market_chart_fresh(built):
+                _market_chart_memo[sym] = (disk["bars"], built)
+                return disk["bars"]
         except Exception:
             pass
-    # 现拉(yfinance 阻塞, 但本函数只在 executor / sync 端点里跑)
+    # 现拉(yfinance 阻塞, 但本函数只在 executor / sync 端点里跑)。刚失败过就先用旧的,不让每次打开都等一遍超时
+    if hit and not force and time.time() - _market_chart_failed.get(sym, 0) < 120:
+        return hit[0]
     bars = _market_chart_build(sym)
+    if not bars:
+        _market_chart_failed[sym] = time.time()
     if not bars:
         # 拉失败: 回退磁盘旧数据, 免得整图空白
         if p.exists():
             try:
                 disk = json.loads(p.read_text(encoding="utf-8"))
                 if disk.get("bars"):
-                    _market_chart_memo[sym] = (disk["bars"], time.monotonic())
+                    _market_chart_memo[sym] = (disk["bars"], p.stat().st_mtime)      # 还是旧的取数时间,页面上看得出来
                     return disk["bars"]
             except Exception:
                 pass
@@ -16443,7 +17163,7 @@ def _market_chart_bars(sym: str, force: bool = False) -> list:
                                 ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         print(f"[market_chart] save {sym} err: {e}")
-    _market_chart_memo[sym] = (bars, time.monotonic())
+    _market_chart_memo[sym] = (bars, time.time())
     return bars
 
 
@@ -16463,6 +17183,7 @@ async def api_digest_market_chart(symbol: str = Query("SPY"), refresh: int = Que
     return {"symbol": sym, "symbols": list(_MARKET_CHART_SYMS),
             "bars": bars, "summary_days": sdays,
             "pivots": _market_pivots(bars),      # 关节点(ZigZag 转折 + 突出度)
+            "built_at": _market_chart_built(sym),
             "generated_at": datetime.datetime.now().isoformat(timespec="seconds")}
 
 
@@ -16591,16 +17312,16 @@ def _pivot_start(symbol, date, kind, move_pct) -> bool:
 @app.post("/api/digest/pivot_summary")
 async def api_pivot_summary(req: Request):
     """点关节点 → 生成/取「是什么消息导致这个转折」。有缓存秒回, 否则后台跑 + 轮询。"""
+    body = await _json_object(req, symbol=str, date=str, kind=str, move_pct=(int, float))
+    symbol = (body.get("symbol") or "SPY").upper()
+    kind = body.get("kind") or ""
+    move_pct = body.get("move_pct")
     try:
-        body = await req.json()
-    except Exception:
-        body = {}
-    symbol = str((body or {}).get("symbol") or "SPY").upper()
-    date = str((body or {}).get("date") or "")
-    kind = str((body or {}).get("kind") or "")
-    move_pct = (body or {}).get("move_pct")
+        date = _safe_day(body.get("date"))           # 不是日期就别开始一个注定找不到新闻的任务
+    except ValueError:
+        date = ""
     if symbol not in _MARKET_CHART_SYMS or not date or kind not in ("high", "low"):
-        return {"status": "error", "error": "bad params"}
+        return JSONResponse({"status": "error", "error": "bad params"}, status_code=400)
     cache = _pivot_load(symbol, date, kind)
     if cache:
         return {"status": "done", "symbol": symbol, "date": date, "kind": kind}
@@ -16680,6 +17401,12 @@ def _optpulse_mod():
     return _ops
 
 
+def _with_due(d: dict) -> dict:
+    """Add the latest day whose close has passed: older numbers must not look like today's."""
+    from ta_screener.api import last_close_day
+    return {**d, "due": last_close_day()}
+
+
 @app.get("/api/options_pulse")
 async def api_options_pulse(force: bool = Query(False)):
     """板块级期权情绪: IV / 25Δ 偏斜 / P-C 的**自身历史百分位**(读本地日汇总)。
@@ -16689,7 +17416,7 @@ async def api_options_pulse(force: bool = Query(False)):
     """
     loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(None, lambda: _optpulse_mod().get(force=force))
+        return await loop.run_in_executor(None, lambda: _with_due(_optpulse_mod().get(force=force)))
     except Exception as e:
         return {"error": str(e)[:300], "rows": []}
 
@@ -16704,7 +17431,7 @@ async def api_options_pulse_refresh():
         r = ops.build_daily()
         if r.get("error"):
             return r
-        res = ops.get(force=True)
+        res = _with_due(ops.get(force=True))
         res["built"] = r
         return res
 
@@ -16719,7 +17446,7 @@ async def api_industry_groups(force: bool = Query(False)):
     """81 组细分行业的短/中/长期趋势 + 轮动摘要(读本地 OHLC 库, 不调 LLM)。"""
     loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(None, lambda: _igroups_mod().get(force=force))
+        return await loop.run_in_executor(None, lambda: _with_due(_igroups_mod().get(force=force)))
     except Exception as e:
         return {"error": str(e)[:300], "rows": []}
 
@@ -16735,7 +17462,7 @@ async def api_industry_groups_refresh():
         r = gs.refresh()
         if r.get("error"):
             return r
-        return {**r, **gs.get(force=True)}
+        return {**r, **_with_due(gs.get(force=True))}
     try:
         return await loop.run_in_executor(None, _work)
     except Exception as e:
@@ -16781,7 +17508,9 @@ def api_market_brief_status(date: str = Query("")):
     try:
         c = _mbrief_mod().load(day)
         if c:
-            return {"status": "done", **c}
+            # a failed second run leaves the day's earlier brief in place: the page has to know it is the old one
+            failed = _mbrief_job.get("error") if _mbrief_job.get("date") == day else None
+            return {"status": "done", **c, **({"run_error": failed} if failed else {})}
     except Exception:
         pass
     if _mbrief_job.get("error"):
@@ -16899,12 +17628,14 @@ def _aisum_today_items(date: str) -> list:
     except Exception:
         metas = []
     wl = _oa_watchlist_set()
+    # 必读级的宏观新闻多半没有代码,和页面的「只看清单」一样留着
+    macro = {str(x.get("id")) for x in _digest_day_items(date) if x.get("mr") == 1 and x.get("mr_b") == "B"}
     out = []
     for m in metas:
         if not isinstance(m, dict) or not m.get("title"):
             continue
         tks = [str(t).upper().lstrip("$") for t in (m.get("tickers") or [])]
-        if wl and not any(t in wl for t in tks):
+        if wl and str(m.get("id", "")) not in macro and not any(t in wl for t in tks):
             continue
         out.append({"id": str(m.get("id", "")), "t": m.get("title", ""),
                     "k": m.get("tickers") or [], "s": m.get("sentiment")})
@@ -16972,6 +17703,9 @@ async def digest_ai_morning_loop():
     attempts = {"day": "", "n": 0}
     await asyncio.sleep(50)                 # let startup settle
     while True:
+        if not _hc.ai_schedules_enabled("news"):        # 每轮都看:用户刚填好 key 或刚打开开关,不用重启
+            await asyncio.sleep(120)
+            continue
         try:
             now = datetime.datetime.now()
             today = now.date().isoformat()
@@ -16998,6 +17732,177 @@ async def digest_ai_morning_loop():
         except Exception as e:
             print(f"[ai-morning] loop error: {e}")
         await asyncio.sleep(120)
+
+
+# ── 早报:开盘前的一页新闻。内容、规则和页面都在 news_report.py,这里只备料、排时间、开接口 ──
+import news_report as _rep  # noqa: E402
+
+_report_job = {"running": False, "error": "", "tries": {}}      # tries: {day: how often the schedule has tried}
+
+
+def _report_quotes(day: str, at, watch: set) -> tuple:
+    """→ (index and futures quotes, {ticker: {pct, price, at}} for the watchlist). The stocks come from the
+    broker's stream when it has seen today, and from Yahoo otherwise; indexes and futures from Yahoo."""
+    import zeus_yf
+    moves = {}
+    try:
+        from heatmap import heatmap_api as _hm
+        early = (at.hour, at.minute) < (9, 30)
+        src, last, pct = (_hm._ext, "ext_price", "ext_change_pct") if early else (_hm._reg, "last", "change_pct")
+        if str(src.get("trading_date") or "") == day:
+            moves = {t: {"pct": q[pct], "price": q[last], "at": at.isoformat(timespec="minutes")} for t, q in dict(src["tickers"]).items() if t in watch}
+    except Exception as e:
+        print(f"[report] no prices from the stream: {e}")
+    try:
+        got = _rep.quotes(zeus_yf.download, [m[0] for m in _rep.MARKET] + ([] if moves else sorted(watch)), at)
+    except Exception as e:
+        print(f"[report] no prices from Yahoo: {e}")
+        got = {}
+    for t, q in got.items():
+        if t in watch and t not in moves and len(q["at"]) > 10 and q["prev"]:        # a bare date: not traded today
+            moves[t] = {"pct": (q["last"] / q["prev"] - 1) * 100, "price": q["last"], "at": q["at"]}
+    return got, moves
+
+
+def _report_inputs(day: str, at) -> dict:
+    """What news_report.build() needs, from what ZEUS already has. Nothing about the user's account is read."""
+    from history_news_api import _company_name
+    first = (_rep.since(day).date() - datetime.timedelta(days=1)).isoformat()      # day files go by this computer's date
+    watch = _oa_watchlist_set()
+    names = _rep.company_patterns({t: _company_name(t) for t in watch})
+    stories = [s for d in _digest_available_dates() if d >= first for s in _rep.from_benzinga(_digest_day_items(d))]
+    stories += _rep.from_free([_bilingual_marked(a) for a in _bilingual_state.get("articles", []) if isinstance(a, dict)], names)
+    stories += _rep.from_finviz_ai([x for d in (_fvai.list_days() or []) if d >= first for tr in [_digest_tr_load(d)]
+                                     for x in (_fvai_shape_item(e, cache=tr) for e in (_fvai.load_day(d) or [])) if x])
+    cal = {}
+    try:
+        mod = _calendar_events_module()
+        cal = mod.load_cached() or {}
+        got = cal.get("fetched_at")
+        if not got or (datetime.datetime.now() - datetime.datetime.fromisoformat(got)).total_seconds() > 12 * 3600:
+            cal = mod.refresh()
+    except Exception as e:
+        print(f"[report] the calendar was not refreshed: {e}")
+    notes = ""
+    try:
+        from market_brief import runner as _r
+        notes = "\n".join(b["body"] for b in _r._load_premarket(day, days=2) if b["date"] >= _rep.since(day).date().isoformat())
+    except Exception as e:
+        print(f"[report] no pre-market notes: {e}")
+    market, prices = _report_quotes(day, at, watch)
+    return {"stories": stories, "watch": watch, "prices": prices, "market": market, "calendar": cal, "notes": notes}
+
+
+def _report_ai_rests() -> int:
+    """Seconds until the news AI is asked again after a failure (zeus_ai.py), when no other AI can step in."""
+    return _hai.news_status()["resting"] if _hai.provider() == "off" else 0
+
+
+def _report_make(day: str, at) -> str:
+    """Build and save. → what went wrong, or ''. A failed try never replaces a report that has the AI's picks."""
+    rests = _report_ai_rests()
+    ask = (lambda system, user: _hai.complete(system, user, max_tokens=3000, timeout=150, task="news")) if _hai.available("news") else None
+    report, err = _rep.build(day, at, _report_inputs(day, at), ask, _digest_import_tr())
+    if not (err and (_rep.load(day) or {}).get("ai") == "ok"):
+        _rep.save(report)
+    if err and rests:
+        return f"AI 刚才没有答上来，{rests // 60 + 1} 分钟后再试 / The AI did not answer a moment ago; try again in {rests // 60 + 1} min"
+    return err or ""
+
+
+async def _report_run(day: str, at) -> None:
+    _report_job.update(running=True, error="")
+    try:
+        _report_job["error"] = await asyncio.get_event_loop().run_in_executor(None, _report_make, day, at)
+    except Exception as e:
+        _report_job["error"] = f"{type(e).__name__}: {e}"[:300]
+    finally:
+        _report_job["running"] = False
+    print(f"[report] {day}: {_report_job['error'] or 'saved'}")
+
+
+def _report_auto() -> str:
+    """on, off (the AI jobs are switched off, or there is no AI), or paused (the AI button in the top bar)."""
+    return "off" if not _hc.ai_schedules_enabled("news") else "paused" if _AI_PAUSE_PATH.exists() else "on"
+
+
+async def news_report_loop():
+    """Every trading day from 8:00 New York time, or as soon as the computer is on, until the close."""
+    await asyncio.sleep(75)
+    while True:
+        try:
+            at = _rep.now()
+            day = at.date().isoformat()
+            tries = _report_job["tries"].get(day, 0)
+            # a try while the AI rests would only use up one of the six
+            if not _report_job["running"] and not _report_ai_rests() and _rep.due(at, _rep.is_done(day), tries, _report_auto() == "on"):
+                _report_job["tries"] = {day: tries + 1}
+                await _report_run(day, at)
+        except Exception as e:
+            print(f"[report] loop error: {e}")
+        await asyncio.sleep(120)
+
+
+@app.get("/api/digest/report")
+def api_digest_report(date: str = Query(""), lang: str = Query("zh")):
+    """One saved report as HTML for the page, the days there are, and how today's stands. date='' → the newest."""
+    days = _rep.days()
+    at = _rep.now()
+    today = at.date().isoformat()
+    r = None
+    if date or days:
+        try:
+            r = _rep.load(date or days[0])
+        except ValueError:
+            return JSONResponse({"error": "不是日期 / Not a date"}, status_code=400)
+    return {"days": days, "date": r["date"] if r else date, "html": _rep.style() + _rep.fragment(r, lang if lang in ("zh", "en", "bi") else "zh") if r else "",
+            "generated_at": r["generated_at"] if r else "", "today": today, "session": _rep.is_session(today), "start": "%02d:%02d" % _rep.START,
+            "before_start": (at.hour, at.minute) < _rep.START, "auto": _report_auto(), "ai": _hai.available("news"),
+            "running": _report_job["running"], "failed": _report_job["error"], "good": bool(r and r["ai"] == "ok")}
+
+
+@app.post("/api/digest/report/run")
+async def api_digest_report_run():
+    """Make today's report now, again if there is one. The pause and the schedule switch do not stop a click."""
+    at = _rep.now()
+    day = at.date().isoformat()
+    if not _rep.is_session(day):
+        return JSONResponse({"error": "今天休市，没有早报。 / The market is closed today, so there is no report."}, status_code=409)
+    if not _report_job["running"]:
+        _report_job.update(running=True, error="")
+        _report_job["task"] = asyncio.create_task(_report_run(day, at))
+    return {"running": True, "date": day}
+
+
+@app.get("/api/digest/brief")
+def api_digest_brief():
+    """For the reading pane before a story is opened: the tickers held, with how a headline names the company,
+    and the economic data and earnings of today. After the close it is the next day that has any, a week ahead at most."""
+    from history_news_api import _company_name
+    at = _rep.now()
+    held = sorted(_fetch_position_tickers()[0])
+    names = _rep.company_patterns({t: _company_name(t) for t in held})
+    cal = _calendar_events_module().load_cached() or {}
+    watch = _oa_watchlist_set() | set(held)
+    out = {"day": "", "econ": [], "earnings": []}
+    for ahead in range(1 if at.hour >= 16 else 0, 8):
+        day = (at.date() + datetime.timedelta(days=ahead)).isoformat()
+        econ, earnings = _rep.econ_rows(cal, day), _rep.earnings_rows(cal, day, watch)
+        if econ or earnings:
+            out = {"day": day, "econ": econ, "earnings": sorted(earnings, key=lambda e: e["ticker"] not in held)[:8]}
+            break
+    return {"today": at.date().isoformat(), **out,
+            "held": [{"ticker": t, "re": names[t].pattern if t in names else "", "i": bool(t in names and names[t].flags & re.I)} for t in held]}
+
+
+@app.get("/digest/report/{day}.html", response_class=HTMLResponse)
+def digest_report_page(day: str):
+    """The report as a page of its own, the same as the file in ZEUS_HOME/reports."""
+    try:
+        r = _rep.load(day)
+    except ValueError:
+        r = None
+    return HTMLResponse(_rep.page(r)) if r else HTMLResponse("<!DOCTYPE html><meta charset=utf-8><p>这一天没有早报。 / No report for this day.</p>", status_code=404)
 
 
 # ── 双语新文章每日通知(早 8:30 ET + 晚 17:00 ET,受全局 mute 管)──
@@ -17175,6 +18080,24 @@ def _digest_tr_load(date: str) -> dict:
         return {}
 
 
+def _digest_zh_new(en: str, new: str, old: str) -> tuple:
+    """→ (译文, 这次有没有翻成)。翻译服务挂着时给回来的是英文原文或者空的:原来有中文就留着,没有才算空。
+    太短的(代码、数字)本来就可能原样回来,看不出翻没翻成,给 None。"""
+    zh = lambda t: bool(t) and any("一" <= c <= "鿿" for c in t) and not _digest_zh_looks_english(en, t)
+    if zh(new):
+        return new, True
+    short = len(en.strip()) < 10
+    return (old if zh(old) else new if short and new else ""), None if short else False
+
+
+def _digest_zh_of(m: dict, ent: dict) -> tuple:
+    """(中文标题, 中文正文),只在还对得上这一版原文时给。Benzinga 会改稿:同一个 id 换了标题,
+    旧译文就是另一句话了。ent["s"] 记着翻译的是哪个标题;没有这个记录的老缓存照旧用。"""
+    if ent.get("s") not in (None, m.get("title", "")):
+        return "", []
+    return ent.get("t") or "", ent.get("b") or []
+
+
 def _digest_tr_save(date: str, cache: dict) -> None:
     import os as _os
     p = _digest_tr_path(date)
@@ -17237,37 +18160,39 @@ async def api_digest_translate_titles(req: Request):
     假中文过滤: 缓存里的 t 如果被检测为英文原样, 视为未翻, 一并重翻。
     过滤了新译回英文的情况: 不写入缓存 (下次自动再试) 也不回给前端。
     """
-    body = await req.json()
-    date = (body or {}).get("date", "")
-    force = bool((body or {}).get("force", False))
+    body = await _json_object(req, date=str)
+    date = body.get("date") or ""
+    force = bool(body.get("force"))
     if not date:
         return {"titles": {}}
-    metas = _digest_day_metas(date)
+    metas = _digest_day_metas(date) + _fvai_metas(date)
     cache = _digest_tr_load(date)
 
-    def _is_stuck_english(mid: str, en: str) -> bool:
-        cur = cache.get(str(mid), {}).get("t", "") or ""
-        return bool(cur) and _digest_zh_looks_english(en, cur)
+    def _usable(m: dict) -> str:
+        t = _digest_zh_of(m, cache.get(str(m.get("id")), {}))[0]
+        return "" if t and _digest_zh_looks_english(m.get("title", ""), t) else t
 
-    need = [(str(m.get("id")), m.get("title", "")) for m in metas
-            if m.get("title") and (force
-                                   or not cache.get(str(m.get("id")), {}).get("t")
-                                   or _is_stuck_english(m.get("id"), m.get("title", "")))]
-    if need:
+    need = [(str(m.get("id")), m.get("title", "")) for m in metas if m.get("title") and (force or not _usable(m))]
+    # 预翻的缓存没写翻的是哪个标题,补记上,以后改了标题才认得出来
+    unsigned = {str(m.get("id")): m["title"] for m in metas if m.get("title") and _usable(m) and "s" not in cache.get(str(m.get("id")), {})}
+    if need or unsigned:
         loop = asyncio.get_event_loop()
         tr = _digest_import_tr()
-        cn = await loop.run_in_executor(None, tr, [t for _, t in need])
-        # 假中文防漏: 新译回英文的清成空 → 下次刷新自然重试, 不污染缓存
-        pairs = []
-        for (mid, en_ttl), zh in zip(need, cn):
-            if zh and _digest_zh_looks_english(en_ttl, zh):
-                zh = ""
-            pairs.append((mid, zh))
+        cn = await loop.run_in_executor(None, tr, [t for _, t in need]) if need else []
+        # 没翻成的留原来的中文; 原来也没有就清成空 → 下次刷新自然重试, 不污染缓存
+        old = {str(m.get("id")): _usable(m) for m in metas}
+        pairs = [(mid, _digest_zh_new(en_ttl, zh, old.get(mid, ""))[0]) for (mid, en_ttl), zh in zip(need, cn)]
 
         def _mut(c):
-            for mid, v in pairs:
+            for mid, title in unsigned.items():
+                c.setdefault(mid, {}).setdefault("s", title)
+            for (mid, v), (_, title) in zip(pairs, need):
+                e = c.setdefault(mid, {})
+                if e.get("s") not in (None, title):
+                    e.pop("b", None)                 # 标题换了,正文多半也改了,下次点开重翻
+                e["s"] = title
                 if v:
-                    c.setdefault(mid, {})["t"] = v
+                    e["t"] = v
                 else:
                     # 强制重翻时先清掉旧的假中文, 让后续自然重试; 非 force 也清, 保持一致
                     c.setdefault(mid, {}).pop("t", None)
@@ -17275,32 +18200,30 @@ async def api_digest_translate_titles(req: Request):
     # 返回前也过滤: 缓存里可能还有历史遗留的假中文 (旧路径写进去的), 一次性洗白
     out = {}
     for m in metas:
-        mid = str(m.get("id"))
-        t = cache.get(mid, {}).get("t", "") or ""
-        if t and _digest_zh_looks_english(m.get("title", ""), t):
-            t = ""
-        out[mid] = t
+        out[str(m.get("id"))] = _usable(m)
     return {"titles": out}
 
 
 @app.post("/api/digest/translate_article")
 async def api_digest_translate_article(req: Request):
-    """翻译单篇(标题+正文)→中文，缓存。返回 {title_cn, body_cn:[...]}。
+    """翻译单篇(标题+正文)→中文，缓存。返回 {title_cn, body_cn:[...], asked, missed}:这次翻了几段,几段没翻成。
 
     `force=True` → 无视缓存, 标题+正文全部重翻并覆盖 (reload 按钮路径)。
     假中文过滤: 缓存/新译的 t 或 b 段被检测为英文 → 视为未翻, 让下次自动重试
     (老逻辑 "b" in ent 即认为已翻 → 若首次翻回英文的空/英文 body, 永远卡死;
     现在写缓存时会过滤掉这类, 下次请求自动重翻)。
     """
-    body = await req.json()
-    date = (body or {}).get("date", "")
-    aid = str((body or {}).get("id", ""))
-    force = bool((body or {}).get("force", False))
+    body = await _json_object(req, date=str, id=(str, int))
+    date = body.get("date") or ""
+    aid = str(body.get("id") or "")
+    force = bool(body.get("force"))
     if not date or not aid:
-        return {"title_cn": "", "body_cn": []}
+        return {"title_cn": "", "body_cn": [], "asked": 0, "missed": 0}
     cache = _digest_tr_load(date)
     ent = dict(cache.get(aid, {}))
-    m = next((x for x in _digest_day_metas(date) if str(x.get("id")) == aid), None)
+    m = next((x for x in (_fvai_metas if aid.startswith("fvai:") else _digest_day_metas)(date) if str(x.get("id")) == aid), None)
+    if m and ent.get("s") not in (None, m.get("title", "")):
+        ent = {}                             # 改过稿,旧译文作废
     en_ttl = (m or {}).get("title", "") if m else ""
     paras_en = ([(p.get("cn") or p.get("en")) for p in ((m or {}).get("paras") or [])
                  if (p.get("cn") or p.get("en"))] if m else [])
@@ -17321,23 +18244,26 @@ async def api_digest_translate_article(req: Request):
                 break
 
     need_title = force or not t_cached or t_stuck
-    need_body = force or ("b" not in ent) or b_stuck
+    need_body = force or not any(b_cached or []) or b_stuck      # 全空 = 上次翻译服务没给结果,再试一次
+    tried = []                           # 每一段:True 翻成了, False 没翻成, None 太短看不出来
     if m and (need_title or need_body):
         loop = asyncio.get_event_loop()
         tr = _digest_import_tr()
         if need_body:
             new_b = await loop.run_in_executor(None, tr, paras_en) if paras_en else []
-            # 段级假中文过滤: 单段翻回英文就置空 (前端 renderParas 会用 en 兜底)
-            ent["b"] = [(zh if not (zh and _digest_zh_looks_english(paras_en[i] if i < len(paras_en) else "", zh)) else "")
-                        for i, zh in enumerate(new_b)]
+            # 逐段看: 没翻成的一段留原来的中文, 原来也没有就置空 (前端 renderParas 会用 en 兜底, 下次打开再翻)
+            old_b = b_cached if isinstance(b_cached, list) and len(b_cached) == len(paras_en) else [""] * len(paras_en)
+            got = [_digest_zh_new(en, zh, old) for en, zh, old in zip(paras_en, new_b, old_b)]
+            ent["b"] = [zh for zh, _ in got]
+            tried += [ok for _, ok in got]
         if need_title and en_ttl:
-            new_t = (await loop.run_in_executor(None, tr, [en_ttl]))[0] or ""
-            if new_t and _digest_zh_looks_english(en_ttl, new_t):
-                new_t = ""       # 假中文直接丢, 让下次自然重试
-            ent["t"] = new_t
+            new_t = (await loop.run_in_executor(None, tr, [en_ttl]))[0]
+            ent["t"], ok = _digest_zh_new(en_ttl, new_t, t_cached)
+            tried.append(ok)
 
         def _mut(c):
             e = c.setdefault(aid, {})
+            e["s"] = en_ttl
             if need_body:
                 e["b"] = ent["b"]
             if need_title:
@@ -17346,7 +18272,8 @@ async def api_digest_translate_article(req: Request):
                 else:
                     e.pop("t", None)     # 清掉老的假中文, 别再回污染
         await loop.run_in_executor(None, _digest_tr_update, date, _mut)
-    return {"title_cn": ent.get("t", ""), "body_cn": ent.get("b", [])}
+    return {"title_cn": ent.get("t", ""), "body_cn": ent.get("b", []),
+            "asked": max(1, sum(x is not None for x in tried)) if m else 0, "missed": tried.count(False)}
 
 
 # ── 📊 Tickers 视图 ─────────────────────────────────────────────────────
@@ -17369,6 +18296,12 @@ def _digest_meta_stamp(m: dict, date: str) -> str:
     return f"{date} {(m.get('hhmm') or '')}".strip()
 
 
+def _digest_syms(m: dict) -> list:
+    """一篇新闻的股票代码:去掉 $、大写、去重。排行、单票和持仓三处同一个口径,
+    否则「$BTC」进了排行,点开按 BTC 去找却一条都没有;同一篇写了两遍的代码也会算成两条。"""
+    return list(dict.fromkeys(s for s in (str(t or "").strip().lstrip("$").upper() for t in (m.get("tickers") or [])) if s))
+
+
 @app.get("/api/digest/tickers")
 def api_digest_tickers(days: int = 1):
     """聚合最近 days 天的 benzinga digest,按 ticker 出现次数排行。
@@ -17378,20 +18311,15 @@ def api_digest_tickers(days: int = 1):
         days = min(_DIGEST_TK_ALLOWED_DAYS, key=lambda x: abs(x - max(1, days)))
     counts: dict = {}
     latest: dict = {}
+    latest_ts: dict = {}
     for d in _digest_last_n_date_strs(days):
         for m in _digest_day_metas(d):
-            tks = m.get("tickers") or []
-            if not tks:
-                continue
             stamp = _digest_meta_stamp(m, d)
-            for raw in tks:
-                tk = str(raw or "").strip().upper()
-                if not tk:
-                    continue
+            for tk in _digest_syms(m):
                 counts[tk] = counts.get(tk, 0) + 1
                 if stamp > latest.get(tk, ""):
-                    latest[tk] = stamp
-    items = [{"ticker": tk, "count": n, "latest": latest.get(tk, "")}
+                    latest[tk], latest_ts[tk] = stamp, m.get("ts") or ""
+    items = [{"ticker": tk, "count": n, "latest": latest.get(tk, ""), "latest_ts": latest_ts.get(tk, "")}
              for tk, n in counts.items()]
     items.sort(key=lambda x: (-x["count"], x["latest"] and (-1)), reverse=False)
     # 上面 sort 只做了 count 主键, tie-break 用 latest 倒序:
@@ -17426,8 +18354,9 @@ def _fetch_position_tickers() -> tuple:
         if _pos_tickers_cache["ts"] and (now - _pos_tickers_cache["ts"]) < 30:
             return set(_pos_tickers_cache["tickers"]), ""
         client = state.client
-        if client is None:
-            return set(), "TT client 未连"
+        if client is None:              # 别的券商、手动录入的持仓都在 state 里,只有 tastytrade 有 client
+            held = {str(t).strip().upper().lstrip("$") for t in _chain_archive.HELD()}
+            return held, "" if held or _hc.account_source() != "tastytrade" else "TT client 未连"
         try:
             _, acct = client.pick_active_account()
             raw = client.get_positions(acct) or []
@@ -17465,9 +18394,7 @@ def api_digest_positions_news(days: int = 1):
         day_metas = _digest_day_metas(d)
         matched: list = []
         for m in day_metas:
-            tks = [str(x or "").strip().upper().lstrip("$")
-                   for x in (m.get("tickers") or [])]
-            hits = [t for t in tks if t in tickers]
+            hits = [t for t in _digest_syms(m) if t in tickers]
             if hits:
                 matched.append((m, hits))
         if not matched:
@@ -17477,11 +18404,11 @@ def api_digest_positions_news(days: int = 1):
             slim = _digest_slim(m, with_date=d)
             aid = str(slim.get("id", ""))
             e = cache.get(aid) or {}
-            t_zh = e.get("t") or ""
+            t_zh, b_zh = _digest_zh_of(m, e)
             if t_zh and not _digest_zh_looks_english(slim.get("title", ""), t_zh):
                 slim["title_cn"] = t_zh
-            if e.get("b"):
-                slim["body_cn"] = e["b"]
+            if b_zh:
+                slim["body_cn"] = b_zh
             out.append(slim)
             for tk in hits:
                 counts[tk] = counts.get(tk, 0) + 1
@@ -17497,7 +18424,7 @@ def api_digest_by_ticker(ticker: str = "", days: int = 1):
     只有 paras 导致点开只显一句)。塞 _date + title_cn + body_cn (缓存命中且
     非假中文)。
     """
-    tk = (ticker or "").strip().upper()
+    tk = (ticker or "").strip().lstrip("$").upper()
     if not tk:
         return {"ticker": "", "days": days, "items": []}
     if days not in _DIGEST_TK_ALLOWED_DAYS:
@@ -17507,8 +18434,7 @@ def api_digest_by_ticker(ticker: str = "", days: int = 1):
         day_metas = _digest_day_metas(d)
         matched = []
         for m in day_metas:
-            tks = [str(x or "").strip().upper() for x in (m.get("tickers") or [])]
-            if tk in tks:
+            if tk in _digest_syms(m):
                 matched.append(m)
         if not matched:
             continue
@@ -17517,11 +18443,11 @@ def api_digest_by_ticker(ticker: str = "", days: int = 1):
             slim = _digest_slim(m, with_date=d)
             aid = str(slim.get("id", ""))
             e = cache.get(aid) or {}
-            t_zh = e.get("t") or ""
+            t_zh, b_zh = _digest_zh_of(m, e)
             if t_zh and not _digest_zh_looks_english(slim.get("title", ""), t_zh):
                 slim["title_cn"] = t_zh
-            if e.get("b"):
-                slim["body_cn"] = e["b"]
+            if b_zh:
+                slim["body_cn"] = b_zh
             out.append(slim)
     out.sort(key=lambda x: -_ord_stamp(_digest_meta_stamp(x, x.get("_date", ""))))
     return {"ticker": tk, "days": days, "items": out, "count": len(out)}
@@ -17728,22 +18654,92 @@ def _finviz_ai_store_today() -> tuple:
     return (date, idx)
 
 
-def _fvai_shape_item(e: dict, with_date: str = "") -> dict:
+def _et_iso(s: str) -> str:
+    """finviz 的时间是美东时间,但没写时区;浏览器会当成自己的本地时间。补上时区。"""
+    from zoneinfo import ZoneInfo
+    try:
+        dt = datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", str(s)).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    return (dt if dt.tzinfo else dt.replace(tzinfo=ZoneInfo("America/New_York"))).isoformat()
+
+
+def _fvai_id(e: dict) -> str:
+    return str((e.get("ai") or {}).get("id") or ("fvai:" + str(e.get("ticker"))))
+
+
+def _fvai_metas(date: str) -> list:
+    """那天的 Finviz 解读,写成 digest 条目的样子 → translate_titles / translate_article 也能翻它们。"""
+    return [{"id": _fvai_id(e), "title": e["ai"]["title_en"], "paras": [{"en": p} for p in e["ai"].get("paras_en") or []]}
+            for e in (_fvai.load_day(date) or []) if (e.get("ai") or {}).get("title_en")]
+
+
+def _mv_zh(n: dict, ent: dict) -> tuple:
+    """一条异动新闻的 (中文标题, 中文正文)。先看翻译缓存 ent, 再看条目自己带的。翻译服务挂着时存下的
+    英文不算译文:标题给空,正文那一段给空;一段中文都没有就是 []。"""
+    en, paras = n.get("title_en") or "", n.get("paras_en") or []
+    pick = lambda text, *have: next((t for t in have if isinstance(t, str) and _digest_zh_new(text, t, "")[1]), "")
+    fit = lambda b: b if isinstance(b, list) and len(b) == len(paras) else [""] * len(paras)
+    # Benzinga 条目的缓存按 title 记账, 和这里的 title_en 不一定是同一句, 所以不比
+    t, b = (ent.get("t"), []) if n.get("src") == "digest" else _digest_zh_of({"title": en}, ent)
+    zh = [pick(*p) for p in zip(paras, fit(b), fit(n.get("paras_cn")))]
+    return pick(en, t, n.get("title_cn")), zh if any(zh) else []
+
+
+async def _mv_translate(date: str, items: list) -> None:
+    """把还没有中文的标题(✦AI 条目连正文)翻好, 存进这天的 .tr.json。没翻成的不存, 下次抓取或打开时再翻。"""
+    loop = asyncio.get_event_loop()
+    cache = _digest_tr_load(date)
+    titles, bodies = {}, {}
+    for n in items:
+        t, b = _mv_zh(n, cache.get(str(n.get("id"))) or {})
+        paras = n.get("paras_en") or []
+        if not t and len((n.get("title_en") or "").strip()) >= 10:       # 太短的(代码、数字)不用翻
+            titles[str(n.get("id"))] = (n, [n["title_en"]], [""])
+        if n.get("src") == "finviz_ai" and any(not z and len(p.strip()) >= 10 for p, z in zip(paras, b or [""] * len(paras))):
+            bodies[str(n.get("id"))] = (n, paras, b or [""] * len(paras))
+    for key, need in (("t", titles), ("b", bodies)):                     # 标题先存, 正文慢
+        if not need:
+            continue
+        try:
+            new = iter(await loop.run_in_executor(None, _digest_import_tr(), [p for _, ps, _ in need.values() for p in ps]))
+            keep = lambda p, zh, old: zh if _digest_zh_new(p, zh, "")[1] else old
+            got = {i: [keep(p, next(new), old) for p, old in zip(ps, olds)] for i, (_, ps, olds) in need.items()}
+
+            def _mut(c, key=key, need=need, got=got):
+                for i, zh in got.items():
+                    n, e = need[i][0], c.setdefault(i, {})
+                    if n.get("src") != "digest":
+                        if e.get("s") not in (None, n["title_en"]):
+                            e.pop("t", None), e.pop("b", None)           # 标题换了, 旧译文作废
+                        e["s"] = n["title_en"]
+                    if any(zh):
+                        e[key] = zh[0] if key == "t" else zh
+                    elif not re.search(r"[\u4e00-\u9fff]", str(e.get(key) or "")):
+                        e.pop(key, None)                                 # 老版本存下的英文
+            await loop.run_in_executor(None, _digest_tr_update, date, _mut)
+        except Exception as e:
+            print(f"[movers] 翻译出错: {e}")
+
+
+def _fvai_shape_item(e: dict, with_date: str = "", cache: dict | None = None) -> dict:
     """finviz_ai 库条目 → digest-item 形状(给「✦finviz AI」视图)。无 AI 返 None。
-    with_date(跨库日搜索时)→ 写 _date 并把 id 加 @date 后缀(防跨天同 id 撞 renderDigestList)。"""
+    with_date(跨库日搜索时)→ 写 _date 并把 id 加 @date 后缀(防跨天同 id 撞 renderDigestList)。
+    cache = 那天的翻译缓存:抓取之后才翻好的译文在那里。"""
     ai = e.get("ai")
     if not ai or not (ai.get("title_en") or "").strip():
         return None
     chans = ["✦AI"] + (["催化"] if ai.get("catalyst") else [])
-    iid = ai.get("id") or ("fvai:" + str(e.get("ticker")))
+    iid = _fvai_id(e)
+    zh_t, zh_b = _mv_zh(ai, (cache or {}).get(iid) or {})
     it = {
-        "id": (str(iid) + "@" + with_date) if with_date else str(iid),
-        "hhmm": ai.get("hhmm", ""), "ts": ai.get("dt", ""),
-        "title": ai.get("title_en", ""), "title_cn": ai.get("title_cn", ""),
+        "id": (iid + "@" + with_date) if with_date else iid,
+        "hhmm": ai.get("hhmm", ""), "ts": _et_iso(ai.get("dt", "")),
+        "title": ai.get("title_en", ""), "title_cn": zh_t,
         "sentiment": ai.get("sentiment"),
         "tickers": [e.get("ticker")] if e.get("ticker") else [],
         "channels": chans,
-        "body": ai.get("paras_en") or [], "body_cn": ai.get("paras_cn") or [],
+        "body": ai.get("paras_en") or [], "body_cn": zh_b,
         "links": [ai["link"]] if ai.get("link") else [],
         "source": "finviz_ai",
     }
@@ -17756,7 +18752,7 @@ def _fvai_shape_item(e: dict, with_date: str = "") -> dict:
 def api_digest_finviz_ai(date: str = Query(""), q: str = Query("")):
     """finviz AI「为何异动」库视图(数字 digest「✦finviz AI」mode)。
     · q 非空 → 跨所有库日搜 ticker/标题(结果带 _date, 按 日期+时间 倒序)。
-    · 否则 → 返回 date 那天(默认最新)。dates 给前端做「今天/历史」选择。"""
+    · 否则 → 返回 date 那天(不给 = 最新)。那天没有就是空的,不拿最新一天顶替。dates 给前端做「今天/历史」选择。"""
     days = _fvai.list_days() or []
     if not days:
         return {"date": "", "items": [], "count": 0, "dates": []}
@@ -17775,9 +18771,9 @@ def api_digest_finviz_ai(date: str = Query(""), q: str = Query("")):
         out.sort(key=lambda x: (x.get("_date", ""), x.get("ts") or x.get("hhmm") or ""),
                  reverse=True)
         return {"date": "", "q": qq, "items": out, "count": len(out), "dates": days}
-    if not date or date not in days:
-        date = days[0]
-    items = [it for it in (_fvai_shape_item(e) for e in (_fvai.load_day(date) or [])) if it]
+    date = date or days[0]
+    cache = _digest_tr_load(date) if date in days else {}
+    items = [it for it in (_fvai_shape_item(e, cache=cache) for e in ((_fvai.load_day(date) or []) if date in days else [])) if it]
     items.sort(key=lambda x: x.get("ts") or x.get("hhmm") or "", reverse=True)
     return {"date": date, "items": items, "count": len(items), "dates": days}
 
@@ -17916,11 +18912,10 @@ def api_company_profile(ticker: str = Query(..., min_length=1)):
 def api_company_profile_refresh(ticker: str = Query(..., min_length=1)):
     """手动刷新: 重新拉最新 10-Q + Haiku 摘要(~30s)。"""
     try:
-        from narratives.company_profile import build_and_save
-        p = build_and_save(ticker.upper())
-        if p:
-            return p
-        return {"ticker": ticker.upper(), "error": "无法生成(可能该票无 10-Q)"}
+        from narratives.company_profile import NoProfile, build_and_save
+        return build_and_save(ticker.upper())
+    except NoProfile as e:
+        return {"ticker": ticker.upper(), "error": str(e), "error_en": e.en}
     except Exception as e:
         return {"ticker": ticker.upper(), "error": str(e)}
 
@@ -17969,6 +18964,8 @@ def api_positions_ai_get():
         return {"status": "running"}
     if _posai_job.get("status") == "done":
         return {"status": "done", **_posai_job.get("result", {})}
+    if _posai_job.get("status") == "error":              # the reason, not an empty panel
+        return {"status": "error", **_posai_job.get("result", {})}
     try:
         from positions_ai import load_cached
         c = load_cached()
@@ -17986,7 +18983,7 @@ async def api_positions_ai_post():
         return {"status": "running", "msg": "已在运行中"}
     strats = list(state.strategies) if state.strategies else []
     if not strats:
-        return {"status": "error", "error": "无持仓数据, 请先刷新"}
+        return {"status": "error", "error": "现在没有期权持仓", "error_en": "there are no option positions"}
     # 给 AI 塞一份当前 underlying 现价 + 昨收(算今日 %),点分析时的快照
     prev = state.equity_prev_close or {}
     for s in strats:
@@ -18007,9 +19004,13 @@ async def api_positions_ai_post():
     return {"status": "running"}
 
 
+_MV_TR_WAIT = 8          # 秒
+_mv_tr_job = None        # 正在翻异动标题的任务(同时只有一个)
+
+
 async def _build_movers_news(thr: float) -> dict:
-    """当天 ±thr% 异动票 + 双语新闻。finviz AI/新闻读 finviz_ai 每日库(后台定时爬+预译,
-    零网络、已双语);digest 实时匹配、标题按需翻译。movers 取实时快照 → 每次现算。"""
+    """当天 ±thr% 异动票 + 双语新闻。finviz AI/新闻读 finviz_ai 每日库(后台定时爬+预译);digest 实时匹配。
+    还没有中文的标题这时再翻, 最多等 _MV_TR_WAIT 秒。movers 取实时快照 → 每次现算。"""
     loop = asyncio.get_event_loop()
     # 1) movers ← heatmap 实时快照
     try:
@@ -18052,21 +19053,16 @@ async def _build_movers_news(thr: float) -> dict:
             if len(out) >= _MV_DIGEST_PER_TICKER:
                 break
         return out
-    # 3) finviz AI/新闻 ← finviz_ai 每日库(后台定时爬好, 已双语, 零网络)
+    # 3) finviz AI/新闻 ← finviz_ai 每日库(后台定时爬好, 零网络)
     fvai_date, fvai_idx = await loop.run_in_executor(None, _finviz_ai_store_today)
-    # 4) 组装(✦AI 置顶 → digest → finviz 经典);digest 标题待翻, finviz 库条目已双语
+    # 4) 组装(✦AI 置顶 → digest → finviz 经典)
     out_movers = []
-    seen_titles: dict = {}
     for m in movers:
         tk = m["ticker"]
         e = fvai_idx.get(tk.upper()) or {}
         ai_items = [e["ai"]] if e.get("ai") else []
         fv_classic = (e.get("news") or [])[:_MV_FV_PER_TICKER]
-        news = ai_items + _digest_news_for(tk) + fv_classic   # ✦AI → digest → finviz
-        for n in news:
-            # 仅 digest(title_cn 空)需翻译;finviz 库条目已带 cn
-            if n.get("title_en") and not n.get("title_cn") and n["id"] not in seen_titles:
-                seen_titles[n["id"]] = n["title_en"]
+        news = [dict(n) for n in ai_items + _digest_news_for(tk) + fv_classic]   # ✦AI → digest → finviz
         out_movers.append({
             "ticker": tk,
             "change_pct": round(m.get("change_pct") or 0.0, 2),
@@ -18075,27 +19071,18 @@ async def _build_movers_news(thr: float) -> dict:
             "sector": m.get("sector") or "",
             "news": news,
         })
-    # 5) digest 标题翻译(.tr.json 按 id 缓存);finviz 库条目已双语, 不重复翻
+    # 5) 没有中文的再翻(.tr.json 按 id 缓存)。翻译服务挂着时它要等很久才放弃, 列表不跟着等:翻好的下次打开就有
+    global _mv_tr_job
+    if not (_mv_tr_job and not _mv_tr_job.done()):
+        _mv_tr_job = asyncio.ensure_future(_mv_translate(dg_date, [n for mv in out_movers for n in mv["news"]]))
+    await asyncio.wait({_mv_tr_job}, timeout=_MV_TR_WAIT)
+    # 6) 回填中文
     cache = _digest_tr_load(dg_date)
-    need = [(i, t) for i, t in seen_titles.items() if not cache.get(i, {}).get("t")]
-    if need:
-        try:
-            tr = _digest_import_tr()
-            cn = await loop.run_in_executor(None, tr, [t for _, t in need])
-            pairs = list(zip([i for i, _ in need], cn))
-
-            def _mut(c):
-                for i, v in pairs:
-                    if v:
-                        c.setdefault(i, {})["t"] = v
-            cache = await loop.run_in_executor(None, _digest_tr_update, dg_date, _mut)
-        except Exception as e:
-            print(f"[movers] title translate err: {e}")
-    # 6) 回填 digest 标题中文(finviz 库条目 title_cn/paras_cn 已就位, 不覆盖)
     for mv in out_movers:
         for n in mv["news"]:
-            if not n.get("title_cn"):
-                n["title_cn"] = cache.get(n["id"], {}).get("t", "") or ""
+            n["title_cn"], zh = _mv_zh(n, cache.get(str(n.get("id"))) or {})
+            if n.get("src") == "finviz_ai":
+                n["paras_cn"] = zh
     with_news = sum(1 for mv in out_movers if mv["news"])
     ai_movers = sum(1 for mv in out_movers
                     if any(n.get("src") == "finviz_ai" for n in mv["news"]))
@@ -18391,58 +19378,17 @@ async def _finviz_ai_crawl_once() -> int:
     if not fv_map or zeus_shutdown.stopping():   # cut short by Ctrl+C: no translations, no write
         return 0
     date = datetime.date.today().isoformat()
-    # 2) 收集待翻(标题 + AI 正文),复用 .tr.json 按 id 缓存
+    # 2) 翻译(标题 + AI 正文),复用 .tr.json 按 id 缓存
+    await _mv_translate(date, [n for items in fv_map.values() for n in items])
     cache = _digest_tr_load(date)
-    title_need, body_need = {}, {}
-    for items in fv_map.values():
-        for n in items:
-            nid = n.get("id")
-            if n.get("title_en") and not cache.get(nid, {}).get("t"):
-                title_need[nid] = n["title_en"]
-            if n.get("src") == "finviz_ai" and n.get("paras_en") and not cache.get(nid, {}).get("b"):
-                body_need[nid] = n["paras_en"]
-    if title_need:
-        try:
-            tr = _digest_import_tr()
-            cn = await loop.run_in_executor(None, tr, list(title_need.values()))
-            pairs = list(zip(title_need.keys(), cn))
-
-            def _mt(c):
-                for i, v in pairs:
-                    if v:
-                        c.setdefault(i, {})["t"] = v
-            cache = await loop.run_in_executor(None, _digest_tr_update, date, _mt)
-        except Exception as e:
-            print("[finviz_ai] 标题翻译出错:", e)
-    if body_need:
-        try:
-            tr = _digest_import_tr()
-            flat, spans = [], []
-            for nid, paras in body_need.items():
-                spans.append((nid, len(paras)))
-                flat.extend(paras)
-            cn_flat = await loop.run_in_executor(None, tr, flat)
-            by_id, pos = {}, 0
-            for nid, ln in spans:
-                by_id[nid] = cn_flat[pos:pos + ln]
-                pos += ln
-
-            def _mb(c):
-                for nid, arr in by_id.items():
-                    c.setdefault(nid, {})["b"] = arr
-            cache = await loop.run_in_executor(None, _digest_tr_update, date, _mb)
-        except Exception as e:
-            print("[finviz_ai] 正文翻译出错:", e)
     # 3) 组装双语条目(每票:AI 条目 + 经典新闻 top-N, 丢中性)
     entries = []
     for tk, items in fv_map.items():
         ai, news = None, []
         for n in items:
-            nid = n.get("id")
             n2 = dict(n)
-            n2["title_cn"] = cache.get(nid, {}).get("t", "") or n2.get("title_cn", "")
+            n2["title_cn"], n2["paras_cn"] = _mv_zh(n, cache.get(str(n.get("id"))) or {})
             if n.get("src") == "finviz_ai":
-                n2["paras_cn"] = cache.get(nid, {}).get("b", []) or n2.get("paras_cn", [])
                 ai = n2
             elif n.get("sentiment") not in (0, None):
                 news.append(n2)
@@ -18526,7 +19472,7 @@ def _digest_sentiment_badge(s) -> str:
     elif v < 0:
         c, lbl = "#f85149", "▼ Bearish " + str(v)
     else:
-        c, lbl = "#8b949e", "● Neutral"
+        c, lbl = "#a6acc4", "● Neutral"
     return ('<span class="dg-sent" style="color:' + c + ';border-color:' + c
             + '">' + lbl + "</span>")
 
@@ -18543,7 +19489,7 @@ def _digest_ticker_links(tickers, sep: str = " · ") -> str:
             continue
         clean = raw.upper().lstrip("$")
         parts.append('<span class="dg-tk-link" data-ta-tk="' + _h.escape(clean)
-                     + '" style="cursor:pointer;color:#58a6ff" title="点击看 '
+                     + '" style="cursor:pointer;color:#4db5f5" title="点击看 '
                      + _h.escape(clean) + ' 单票详情">' + _h.escape(raw) + "</span>")
     return sep.join(parts)
 
@@ -18620,7 +19566,7 @@ def _digest_search_html(metas: list, filt: dict, scanned_days: int, truncated: b
            + ("，已截断" if truncated else "") + "）</h1>",
            "<blockquote>" + _h.escape(summary) + "  ·  扫描 " + str(scanned_days) + " 天</blockquote>"]
     if not metas:
-        out.append('<div style="color:#8b949e;padding:30px;text-align:center">无匹配结果</div>')
+        out.append('<div style="color:#a6acc4;padding:30px;text-align:center">无匹配结果</div>')
         return "\n".join(out)
     out.append('<a id="toc"></a><h2>📑 目录</h2><ul class="dg-toc">')
     out += [_digest_toc_item(m, (m.get("_date", "") + " " + m.get("hhmm", "")).strip()) for m in metas]
@@ -18713,7 +19659,13 @@ def _bilingual_load() -> dict:
                 base["sections"] = []
             return base
     except Exception as e:
-        print(f"[bilingual] load error: {e}")
+        # 从空的重新开始,下一次保存就会把这个文件盖掉;里面有已读和收藏的标记,先挪到一边
+        kept = _BILINGUAL_PATH.with_name(f"bilingual_news.damaged-{int(time.time())}.json")
+        try:
+            _BILINGUAL_PATH.replace(kept)
+        except OSError:
+            kept = _BILINGUAL_PATH
+        print(f"[bilingual] load error: {e}; the file was kept as {kept.name}")
     return _bilingual_default()
 
 
@@ -18831,12 +19783,29 @@ async def api_bilingual_sync(payload: dict = Body(...)):
     }
 
 
+@lru_cache(maxsize=8192)
+def _headline_mark(title: str) -> tuple:
+    return _mr.classify_headline(title) if _mr is not None else (0, "", "")
+
+
+def _bilingual_marked(a: dict) -> dict:
+    """加上页面要用的两样:必读标记,和这篇算哪一天。Benzinga 的文件按这台机器的日期分,
+    免费源也按它分;浏览器在别的时区时自己算会差一天。"""
+    out = dict(a)
+    try:
+        out["day"] = datetime.datetime.fromtimestamp(float(a["ts"]) / 1000).strftime("%Y-%m-%d")
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        pass
+    mr, bucket, tag = _headline_mark(str(a.get("title") or ""))
+    return {**out, "mr": mr, "mr_b": bucket, "mr_tag": tag} if mr else out
+
+
 @app.get("/api/bilingual/data")
 async def api_bilingual_data():
-    """Return the full cached bilingual state."""
+    """Return the full cached bilingual state. mr / mr_b / mr_tag: the must-read mark, judged from the headline."""
     s = _bilingual_state
     return {
-        "articles": s.get("articles", []),
+        "articles": [_bilingual_marked(a) for a in s.get("articles", []) if isinstance(a, dict)],
         "sections": s.get("sections", []),
         "seen": s.get("seen", {}),
         "saved": s.get("saved", {}),
@@ -19113,7 +20082,7 @@ self.addEventListener('activate', (e) => {{
 // Tailscale Serve a stopped ZEUS answers 502. Everything else (API, streams) is left to the browser.
 const offline = (r) => caches.match('/static/offline.html').then(c => c || r || Response.error());
 self.addEventListener('fetch', (e) => {{
-  if (e.request.mode !== 'navigate') return;
+  if (e.request.mode !== 'navigate' || new URL(e.request.url).pathname.startsWith('/api/')) return;
   e.respondWith(fetch(e.request).then(r => (r.status >= 502 && r.status <= 504) ? offline(r) : r).catch(() => offline()));
 }});
 
@@ -19233,19 +20202,24 @@ async def barchart_screeners_scrape():
     """后台跑 barchart/scrape_screener.py 爬取所有 saved screener。"""
     if _bc_screener_scrape_state["running"]:
         return {"status": "already_running"}
-    _bc_screener_scrape_state.update(running=True, msg="登录 Barchart + 爬取 Screener…")
+    if not _hc.has_barchart():           # the lists are the account's own: nothing to read without it
+        return {"status": "no_login"}
+    _bc_screener_scrape_state.update(running=True, ok=None, msg="登录 Barchart + 爬取 Screener…")
 
     async def _run():
+        t0 = time.time()
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "scrape_screener.py",
                 cwd=str(_BC_DIR),
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             await proc.wait()
-            _bc_screener_scrape_state.update(running=False,
-                msg="✓ 完成", ts=datetime.datetime.now().isoformat())
+            # A refused login also ends with exit code 0, so only lists written by this run count as success.
+            n = sum(f.stat().st_mtime >= t0 for f in (_BC_DIR / "downloads" / "screeners").glob("*_tickers.txt"))
+            _bc_screener_scrape_state.update(running=False, ok=n > 0, n=n,
+                msg="✓ 完成" if n else "✗ 没有拿到榜单", ts=datetime.datetime.now().isoformat())
         except Exception as e:
-            _bc_screener_scrape_state.update(running=False, msg=f"✗ {str(e)[:60]}")
+            _bc_screener_scrape_state.update(running=False, ok=False, msg=f"✗ {str(e)[:60]}")
 
     asyncio.create_task(_run())
     return {"status": "started"}
@@ -19337,6 +20311,8 @@ async def _zeus_refresh_journal():
             sys.executable, str(TRADE_JOURNAL_DIR / "fetch_trades.py"), cwd=str(TRADE_JOURNAL_DIR),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         await proc.wait()
+        # the records too, or Decisions stays empty after an upload until the next full hour
+        await asyncio.to_thread(_journal_entries_module().sync_entries_from_trades_raw)
     except Exception as e:
         print(f"[journal] refresh error: {e}")
 
@@ -19351,8 +20327,8 @@ if _static_dir.exists():
 
 if __name__ == "__main__":
     import os
-    _port = int(os.environ.get("PORT") or _hc.get("port") or 8765)
-    _host = str(os.environ.get("HOST") or _hc.get("host") or "127.0.0.1")
+    _port = int(os.environ.get("PORT") or _hc.listen_port())
+    _host = str(os.environ.get("HOST") or _hc.listen_host())
     print(f"ZEUS Terminal · 宙斯期权终端  →  http://{'localhost' if _host in ('127.0.0.1', '0.0.0.0') else _host}:{_port}")
     print(f"Settings / 设置  →  http://localhost:{_port}/settings   (config: {_hc.config_path()})")
     if _hc.in_container():

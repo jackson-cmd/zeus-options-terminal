@@ -383,31 +383,10 @@ _ADVICE_EN = {"force_tp": "take profit now", "take_profit": "take profit", "near
 
 
 def _stress(strat: dict, an: dict) -> dict:
-    """The Risk view's one-day stress test, VaR 95 % and CVaR 95 % (P/L against entry)."""
-    legs = pf._legs(strat)
-    S = float(strat.get("current_price") or 0)
-    iv = an["iv"] or float(strat.get("iv") or 0)
-    r = float(strat.get("risk_free_rate") or 0)
-    t1 = max(0.0, an["T"] - 1 / 365)
-    daily = iv * math.sqrt(1 / 365)
-
-    def at(price):
-        total = 0.0
-        for l in legs:
-            if t1 > 0:
-                v = pf.bsm_price(price, l["strike"], t1, r, iv, l["type"])
-            else:
-                v = max(0.0, price - l["strike"]) if l["type"] == "C" else max(0.0, l["strike"] - price)
-            total += (v - l["entry"]) * l["qty"] * l["mult"]
-        return total
-
-    def worst(z):
-        m = S * daily * z
-        return min(at(S + m), at(max(0.01, S - m)))
-
-    zs = [1.645 + (3.5 - 1.645) * i / 12 for i in range(1, 13)]
-    return {"one_sd_move": _r(S * daily), "worst_1sd": _r(worst(1)), "worst_2sd": _r(worst(2)),
-            "var95": _r(worst(1.645)), "cvar95": _r(sum(worst(z) for z in zs) / len(zs))}
+    """The Risk view's one-day stress test, VaR 95 % and CVaR 95 % (change from today's value)."""
+    if not float(strat.get("current_price") or 0) > 0:
+        return {}
+    return {k: _r(v) for k, v in pf.stress_tomorrow(strat, an["iv"] or float(strat.get("iv") or 0)).items()}
 
 
 def _leg_out(l: dict) -> dict:
@@ -429,7 +408,7 @@ async def _regime() -> str | None:
       "Every open option strategy and stock position, computed the way the Positions page does: cost basis "
       "(+ debit paid, - credit received), P/L open and today, max profit and max loss ('unlimited' when "
       "unbounded), breakevens, chance of profit, Greeks (delta in shares, theta per day, vega per IV point), "
-      "IV, days to expiration, earnings before expiration, one-day stress (worst P/L after a 1 and 2 standard "
+      "IV, days to expiration, earnings before expiration, one-day stress (worst change after a 1 and 2 standard "
       "deviation move, VaR 95 %, CVaR 95 %), and the exit advice of ZEUS's regime-based take-profit rule. "
       "Ends with portfolio totals and risk per underlying as a share of net liquidating value.",
       {"underlying": {**TICKER, "description": "Only this underlying (optional)"},
@@ -441,6 +420,7 @@ async def t_positions(a):
     nlv = float((data.get("balance") or {}).get("net_liquidating_value") or 0)
     rows, risk_by = [], {}
     tot = {"pnl_open": 0.0, "pnl_today": 0.0, "delta": 0.0, "theta_per_day": 0.0, "vega": 0.0}
+    unpriced = []                              # an unknown number is left out of the totals, and the answer says so
     for s in data.get("strategies") or []:
         und = str(s.get("underlying") or "").upper()
         if want and und != want:
@@ -448,15 +428,17 @@ async def t_positions(a):
         an = pf.analyze(s)
         g = an["greeks"]
         mp, ml = an["max_profit"], an["max_loss"]
+        up = an["unrealized_pnl"]
         exp, earn = s.get("expiration") or "", s.get("earnings_date") or ""
-        advice = ea.evaluate(an["unrealized_pnl"], mp, s.get("dte"), an["unrealized_pct"], regime=regime)
+        advice = {"code": "no_price", "label": "no option price, no advice"} if up is None else \
+            ea.evaluate(up, mp, s.get("dte"), an["unrealized_pct"], regime=regime)
         row = {
             "strategy": s.get("name"), "underlying": und, "spot": _r(s.get("current_price")),
             "opened": (s.get("created_at") or "")[:10] or None, "expiration": exp or None, "dte": s.get("dte"),
-            "cost_basis": _r(an["net_debit"]), "pnl_open": _r(an["unrealized_pnl"]),
+            "cost_basis": _r(an["net_debit"]), "pnl_open": _r(up),
             "pnl_open_pct": _r(an["unrealized_pct"], 1), "pnl_today": _r(an["today_pnl"]),
             "max_profit": _money(mp), "max_loss": _money(ml),
-            "progress_to_max_profit_pct": _r(an["unrealized_pnl"] / mp * 100, 1) if 0 < mp < pf.UNLIMITED else None,
+            "progress_to_max_profit_pct": _r(up / mp * 100, 1) if up is not None and 0 < mp < pf.UNLIMITED else None,
             "breakevens": [_r(b) for b in an["breakevens"]],
             "chance_of_profit_pct": _r(an["chance_of_profit"], 1),
             "greeks": {"delta": _r(g["delta"]), "gamma": _r(g["gamma"], 4), "theta_per_day": _r(g["theta"]),
@@ -471,11 +453,13 @@ async def t_positions(a):
         if a.get("include_legs", True):
             row["legs"] = [_leg_out(l) for l in s.get("legs") or []]
         rows.append(row)
-        tot["pnl_open"] += an["unrealized_pnl"]
-        tot["pnl_today"] += an["today_pnl"]
-        tot["delta"] += g["delta"]
-        tot["theta_per_day"] += g["theta"]
-        tot["vega"] += g["vega"]
+        if up is None or g["delta"] is None:
+            unpriced.append(und)
+        tot["pnl_open"] += up or 0.0
+        tot["pnl_today"] += an["today_pnl"] or 0.0
+        tot["delta"] += g["delta"] or 0.0
+        tot["theta_per_day"] += g["theta"] or 0.0
+        tot["vega"] += g["vega"] or 0.0
         risk = risk_by.setdefault(und, {"legs": [], "spot": 0.0, "iv": 0.0})
         risk["legs"] += [dict(l, exp=l.get("exp") or exp) for l in s.get("legs") or []]
         risk["spot"] = float(s.get("current_price") or 0) or risk["spot"]
@@ -487,15 +471,24 @@ async def t_positions(a):
         sym = str(e.get("symbol") or "").upper()
         if want and sym != want:
             continue
-        sh = int(e.get("quantity") or 0) * (-1 if str(e.get("direction")) == "Short" else 1)
+        sh = float(e.get("quantity") or 0) * (-1 if str(e.get("direction")) == "Short" else 1)
+        sh = int(sh) if sh.is_integer() else sh
         px, entry, pc = float(e.get("current") or 0), float(e.get("entry") or 0), float(prev.get(sym) or 0)
+        if sh and not px > 0:                  # no price: not a loss of everything
+            unpriced.append(sym)
+            stocks.append({"symbol": sym, "shares": sh, "entry": _r(entry), "price": None, "pnl_open": None,
+                           "pnl_open_pct": None, "pnl_today": None, "value": None})
+            risk_by.setdefault(sym, {"legs": [], "spot": 0.0, "iv": 0.0})["legs"].append(
+                {"type": "S", "qty": sh, "entry": entry, "current": 0.0, "mid": 0.0, "mult": 1})
+            continue
         pnl = (px - entry) * sh
+        base = pf._day_base({"qty": sh, "prev_close": pc, "new_qty": e.get("new_qty"), "new_price": float(e.get("new_price") or 0)})
         stocks.append({"symbol": sym, "shares": sh, "entry": _r(entry), "price": _r(px), "pnl_open": _r(pnl),
                        "pnl_open_pct": _r((px / entry - 1) * 100 * (1 if sh > 0 else -1), 1) if entry else None,
-                       "pnl_today": _r((px - pc) * sh) if pc else None,
+                       "pnl_today": None if base is None else _r((px - base) * sh),
                        "value": _r(px * sh)})
         tot["pnl_open"] += pnl
-        tot["pnl_today"] += (px - pc) * sh if pc else 0.0
+        tot["pnl_today"] += 0.0 if base is None else (px - base) * sh
         tot["delta"] += sh
         risk = risk_by.setdefault(sym, {"legs": [], "spot": px, "iv": 0.0})
         risk["legs"].append({"type": "S", "qty": sh, "entry": entry, "current": px, "mid": px, "mult": 1})
@@ -508,7 +501,10 @@ async def t_positions(a):
         combined = {"current_price": g["spot"], "iv": g["iv"] or 0.3, "risk_free_rate": 0.045,
                     "expiration": exps[0] if exps else (_today() + _dt.timedelta(days=365)).isoformat(),
                     "legs": g["legs"]}
-        ml = pf.analyze(combined)["max_loss"] if g["spot"] else 0.0
+        if not g["spot"]:                      # not known is not "no risk"
+            concentration.append({"underlying": und, "max_loss": None, "pct_of_net_liq": None})
+            continue
+        ml = pf.analyze(combined)["max_loss"]
         unlimited = ml <= -pf.UNLIMITED
         concentration.append({"underlying": und, "max_loss": "unlimited" if unlimited else _r(min(0.0, ml)),
                               "pct_of_net_liq": None if unlimited or not nlv else _r(-min(0.0, ml) / nlv * 100, 1)})
@@ -517,12 +513,14 @@ async def t_positions(a):
         "as_of": data.get("generated_at"), "market_regime": regime,
         "net_liquidating_value": _r(nlv),
         "option_strategies": rows, "stocks": stocks,
-        "totals": {k: _r(v) for k, v in tot.items()},
+        "totals": {**{k: _r(v) for k, v in tot.items()},
+                   **({"without": sorted(set(unpriced))} if unpriced else {})},
         "risk_by_underlying": concentration,
         "notes": "cost_basis > 0 is a debit paid, < 0 a credit received. P/L is mark to market at the mid. "
-                 "risk_1d values are P/L against entry after a one-day move. Stock delta counts shares. "
+                 "risk_1d values are the change from today's value after a one-day move. Stock delta counts shares. "
                  "risk_by_underlying is the worst P/L at the front expiration of all options and shares on "
-                 "that underlying together.",
+                 "that underlying together. A figure that is left out is not known (no price); totals.without lists the "
+                 "underlyings whose missing numbers the totals leave out.",
     }
 
 
@@ -607,6 +605,10 @@ def _strategy_name(legs: list) -> str:
             return "Protective Put"
         if long_stock and len(c) == 1 and len(short_calls) == 1 and len(p) == 1 and len(long_puts) == 1:
             return "Collar"
+        return "Custom"
+    if len({l.get("exp") for l in c + p}) > 1:
+        if len(legs) == 2 and len(c) != 1 and legs[0]["qty"] * legs[1]["qty"] < 0:
+            return ("Calendar " if legs[0]["strike"] == legs[1]["strike"] else "Diagonal ") + ("Call Spread" if c else "Put Spread")
         return "Custom"
     lc, sc = [l for l in c if l["qty"] > 0], [l for l in c if l["qty"] < 0]
     lp, sp = [l for l in p if l["qty"] > 0], [l for l in p if l["qty"] < 0]
@@ -721,7 +723,8 @@ async def t_suggest(a):
     for r in (d.get("recommendations") or [])[: a["top"]]:
         recs.append({k: r.get(k) for k in ("exp", "dte", "long", "short", "debit", "max_profit", "max_loss", "rr",
                                            "breakeven", "be_dist_pct", "width_pct", "spread_pct", "oi_min",
-                                           "vol_min", "score", "earnings_in_window", "reason")})
+                                           "vol_min", "score", "earnings_in_window")})
+        recs[-1]["reason"] = r.get("reason_en") or r.get("reason")
     return {"ticker": ticker, "spot": _r(d.get("spot")), "earnings": d.get("earnings_date"),
             "market_regime": d.get("regime"), "vix": d.get("vix"), "strike_rule": _slim(d.get("strike")),
             "spreads": recs,
@@ -1200,7 +1203,10 @@ async def t_ideas(a):
         rows = sorted(rows, key=lambda r: -(r.get("score") or 0))[: a["limit"]]
         out["ta_signals"] = {"as_of": ta.get("ts") or ta.get("asof") or ta.get("generated_at"),
                              "rows": [_slim({k: v for k, v in r.items() if k not in ("score_detail",)}, max_list=8)
-                                      for r in rows]}
+                                      for r in rows],
+                             "fields": "touch.broke = the close fell through that support: no points for it and no dip. "
+                                       "sr_stats = after past touches, within the next 5 trading days: support up 5%, "
+                                       "resistance down 1%."}
     else:
         out["ta_signals"] = ("no scan yet (it runs at 09:40, 10:30, 12:00 and 15:00 New York time on trading days, "
                              "or from the TA screener page)")
@@ -1299,11 +1305,17 @@ def _paper_view(t: dict, marks: dict | None) -> dict:
         if pc > 0:
             today += (px - pc) * float(l.get("qty") or 0) * mult
             have_today = True
+        unreal -= float(l.get("fee") or 0)
         value_legs.append({**l, "current": px, "mid": px, "prev_close": pc})
     out = {"id": t.get("id"), "name": t.get("name"), "underlying": und, "group": t.get("group"),
            "status": "open" if active else "closed", "opened": (t.get("created_at") or "")[:16] or None,
            "closed": (t.get("closed_at") or "")[:16] or None, "expiration": t.get("expiration") or None,
            "legs": [_leg_out(l) for l in value_legs], "notes": t.get("notes") or None}
+    if t.get("closed_legs"):
+        out["closed_earlier"] = [{**_leg_out(l), "close_price": _r(l.get("current")), "closed": (l.get("closed_at") or "")[:16]}
+                                 for l in t["closed_legs"]]
+    if t.get("fees"):
+        out["commission_paid"] = _r(t["fees"])
     cost = sum(float(l.get("entry") or 0) * float(l.get("qty") or 0) * (1 if l.get("type") == "S" else float(l.get("mult") or 100))
                for l in legs)
     out["cost_basis"] = _r(cost)
@@ -1311,16 +1323,19 @@ def _paper_view(t: dict, marks: dict | None) -> dict:
         out["pnl_open"] = _r(unreal)
         out["pnl_open_pct"] = _r(unreal / abs(cost) * 100, 1) if cost else None
         out["pnl_today"] = _r(today) if have_today else None
+        if t.get("closed_legs"):
+            out["realized_pnl"] = _r(t.get("realized") or 0)
         if spot > 0:
             strat = {"current_price": spot, "iv": float(t.get("iv") or 0.3), "risk_free_rate": float(t.get("risk_free_rate") or 0.045),
                      "expiration": t.get("expiration") or (_today() + _dt.timedelta(days=365)).isoformat(), "legs": value_legs}
             an = pf.analyze(strat)
-            mp, ml = pf.expiry_extremes(strat)
+            mp, ml = pf.expiry_extremes(strat) if pf.single_expiration(strat) else (an["max_profit"], an["max_loss"])
             out.update(spot=_r(spot), dte=_r(an["dte"], 0), max_profit=_money(mp), max_loss=_money(ml),
                        breakevens=[_r(b) for b in an["breakevens"]], chance_of_profit_pct=_r(an["chance_of_profit"], 1))
     else:
-        out["realized_pnl"] = _r(unreal)
-        out["realized_pct"] = _r(unreal / abs(cost) * 100, 1) if cost else None
+        total = float(t["realized"]) if t.get("realized") is not None else unreal
+        out["realized_pnl"] = _r(total)
+        out["realized_pct"] = _r(total / abs(cost) * 100, 1) if cost else None
     return out
 
 
@@ -1336,7 +1351,9 @@ async def t_paper_list(a):
     views = [_paper_view(t, marks) for t in trades]
     total = {"pnl_open": _r(sum(v.get("pnl_open") or 0 for v in views)),
              "realized": _r(sum(v.get("realized_pnl") or 0 for v in views))}
-    return {"count": len(views), "groups": d.get("groups"), "totals": total, "trades": views,
+    odd = {"damaged": [{"id": t.get("id"), "underlying": t.get("underlying"), "name": t.get("name"), "note": "Record damaged, not counted"}
+                       for t in d["damaged"]]} if d.get("damaged") else {}
+    return {"count": len(views), "groups": d.get("groups"), "totals": total, "trades": views, **odd,
             "agents_may_trade": paper_allowed()}
 
 
@@ -1348,7 +1365,7 @@ def _need_paper_permission():
 
 @tool("paper_trade_open", "Open a paper trade",
       "Open a simulated trade in ZEUS's Paper Trade tab, filled at the current mid unless a price is given. "
-      "It is never sent to a broker. Option legs must share one expiration. Works only when the user allows "
+      "It is never sent to a broker. Each option leg may have its own expiration. Works only when the user allows "
       "agents to paper trade in ZEUS Settings.",
       {"ticker": TICKER, "legs": LEGS,
        "name": {"type": "string", "description": "Optional name; default is the strategy type"},
@@ -1360,14 +1377,12 @@ async def t_paper_open(a):
     ticker = _ticker(a["ticker"])
     base, legs, warnings = await _priced_legs(ticker, a["legs"])
     exps = sorted({l["exp"] for l in legs if l.get("exp")})
-    if len(exps) > 1:
-        raise ToolError("Paper Trade keeps one expiration per trade; open calendars and diagonals as separate trades.")
     body = {"underlying": ticker, "name": (a.get("name") or _strategy_name(legs))[:60],
             "group": (a.get("group") or "Agents")[:40], "notes": (a.get("notes") or "")[:1000],
             "expiration": exps[0] if exps else "", "current_price": float(base["price"]),
             "iv": float(base.get("iv") or 0.3), "risk_free_rate": 0.045,
             "earnings_date": base.get("earnings_date") or "", "earnings_time": base.get("earnings_time") or "",
-            "legs": [{k: l.get(k) for k in ("type", "strike", "qty", "entry", "symbol", "streamer_symbol")}
+            "legs": [{k: l.get(k) for k in ("type", "strike", "qty", "entry", "exp", "symbol", "streamer_symbol")}
                      for l in legs]}
     trade = await _api("/api/paper-trade/open", method="POST", body=body, write=True)
     view = _paper_view(trade, await _soft(_api("/api/paper-trade/marks", {"id": trade.get("id")}), {}))
@@ -1722,7 +1737,7 @@ async def self_test() -> dict:
 @router.get("/api/zeus/mcp")
 async def mcp_info(request: Request):
     """For the Settings page: the address and copy-paste setup for each client."""
-    port = request.url.port or int(hc.get("port") or 8765)
+    port = request.url.port or hc.listen_port()
     return {"enabled": enabled(), "paper_trades": paper_allowed(),
             "url": f"http://127.0.0.1:{port}/mcp",
             "python": sys.executable, "bridge": str(_ROOT / "zeus_mcp_stdio.py"),

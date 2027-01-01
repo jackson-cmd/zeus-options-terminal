@@ -24,7 +24,7 @@
 pipx install zeus-options-terminal && zeus      # 自动打开 http://localhost:8765（需要 Python 3.10+）
 ```
 
-也可以克隆仓库后运行 `./start.sh`（Windows 双击 `start.bat`），或者用 Docker：`docker run -d --name zeus -p 127.0.0.1:8765:8765 -v zeus-data:/data ghcr.io/jackson-cmd/zeus-options-terminal:latest`。打开后点 **载入示例组合**，用按当天报价生成的示例组合把每个页面试一遍；或者在 **⚙ 设置** 里连 tastytrade、Alpaca 或 Public，或者上传任何券商导出的 CSV。Docker 细节、换端口和手机用法见[完整介绍](docs/TOUR_zh.md#-快速开始)。
+Mac 上还可以[编译成应用](macos/README_zh.md)。也可以克隆仓库后运行 `./start.sh`（Windows 双击 `start.bat`），或者用 Docker：`docker run -d --name zeus -p 127.0.0.1:8765:8765 -v zeus-data:/data ghcr.io/jackson-cmd/zeus-options-terminal:latest`。打开后点 **载入示例组合**，用按当天报价生成的示例组合把每个页面试一遍；或者在 **⚙ 设置** 里连 tastytrade、Alpaca 或 Public，或者上传任何券商导出的 CSV。Docker 细节、换端口和手机用法见[完整介绍](docs/TOUR_zh.md#-快速开始)。
 
 ## 和别的工具有什么不一样
 
@@ -53,6 +53,8 @@ pipx install zeus-options-terminal && zeus      # 自动打开 http://localhost:
 
 | | 最近新增（[全部版本](CHANGELOG_zh.md)） |
 |---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **七个页面全部重做**，左右栏可以隐藏、拉宽和移动；模拟盘重写，带 58 个策略和优化器。→ [0.12.0](CHANGELOG_zh.md#0120--2027-01-01) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **macOS 应用**：下载 ZEUS、替你启动并自动更新，一条命令编译安装。→ [macos/](macos/README_zh.md) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 回测 2005 年以来的 SPY 和 QQQ 期权策略**：新的回测页把价差、铁鹰、宽跨、日历价差或你自己搭的腿放到 2005 年以来的每个收盘日上重放，用的是当天真实的 bid、ask、IV 和希腊值。可设开仓过滤、止盈止损、滑点和按风险定仓位；结果有回撤、夏普比率、每年盈亏和每一笔交易。日终期权链每个交易日收盘后自动抓取更新：仓库里自带 2025 年起的数据，2005 年以来的完整数据[可以申请](data/README.md)；智能体通过 MCP 也能跑同样的回测。[怎么用 →](docs/USER_GUIDE_zh.md#89-用历史期权链回测策略) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🗄 每天存期权链**：在 ⚙ 设置里选持仓、行业分组或任何代码，每天收盘后 ZEUS 就把它们的期权链存进你电脑上的一个文件；有券商用券商的数据，没有券商就免费用 Cboe 和 Yahoo Finance。给回测、IV 和未平仓量攒下历史。[怎么用 →](docs/USER_GUIDE_zh.md#28-每天存期权链) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📞 电话会按发言人分段**：在 ⚙ 设置里填一个可选的 Equibles API key，📞 按钮就打开最新一场财报电话会，每段标出发言人姓名和职务；开单前体检的 IV 层每天拿到 IV Rank，options_vol 清单外的票也有。不填 key 时一切照旧。[怎么用 →](docs/USER_GUIDE_zh.md#103-sec-文件阅读器) |

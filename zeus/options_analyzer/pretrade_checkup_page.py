@@ -1,7 +1,7 @@
 """开单前体检 —— 独立页面(不进主 dashboard tab,直接开 /pretrade-checkup 用)。
 
 自包含单文件 HTML/CSS/JS,深色主题跟 PWA 其它页面对齐
-(#0d1117 背景 / #161b22 卡片 / #30363d 边框 / #c9d1d9 文字 / #58a6ff 链接)。
+(#080a1e 背景 / #0f1230 卡片 / #343a63 边框 / #d6daea 文字 / #4db5f5 链接)。
 本文件只管排版 + 两个 fetch(GET 体检 / POST override),不写判断逻辑 ——
 数据和四层判断全在 pre_trade_checkup/ 引擎里,这里不重复一遍规则。
 
@@ -22,30 +22,30 @@ PRETRADE_CHECKUP_HTML = r"""<!DOCTYPE html>
   * { box-sizing: border-box; }
   body {
     margin: 0; padding: 24px 16px 60px;
-    background: #0d1117; color: #c9d1d9;
+    background: #080a1e; color: #d6daea;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     font-size: 14px; line-height: 1.55;
   }
   .wrap { max-width: 760px; margin: 0 auto; }
   .topbar { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  h1 { font-size: 20px; margin: 0; color: #c9d1d9; }
+  h1 { font-size: 20px; margin: 0; color: #d6daea; }
   .cli-ref {
     font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 11.5px;
-    color: #58a6ff; text-decoration: none; cursor: pointer; white-space: nowrap;
+    color: #4db5f5; text-decoration: none; cursor: pointer; white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis; max-width: 100%;
   }
   .cli-ref:hover { text-decoration: underline; }
-  .subtitle { color: #8b949e; font-size: 12.5px; margin: 6px 0 20px; }
+  .subtitle { color: #a6acc4; font-size: 12.5px; margin: 6px 0 20px; }
 
-  .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .card { background: #0f1230; border: 1px solid #343a63; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
 
   .form-row { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; }
-  .form-row label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #8b949e; }
+  .form-row label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #a6acc4; }
   .form-row input, .form-row select {
-    background: #0d1117; border: 1px solid #30363d; color: #c9d1d9;
+    background: #080a1e; border: 1px solid #343a63; color: #d6daea;
     border-radius: 6px; padding: 7px 10px; font-size: 14px; font-family: inherit;
   }
-  .form-row input:focus, .form-row select:focus { outline: none; border-color: #58a6ff; }
+  .form-row input:focus, .form-row select:focus { outline: none; border-color: #4db5f5; }
   #tkIn { width: 110px; text-transform: uppercase; font-family: ui-monospace, 'SF Mono', Menlo, monospace; }
   #dteIn { width: 80px; }
 
@@ -53,26 +53,26 @@ PRETRADE_CHECKUP_HTML = r"""<!DOCTYPE html>
     border-radius: 6px; font-size: 13.5px; cursor: pointer; font-family: inherit;
   }
   .btn-primary {
-    background: #1f6feb; border: 1px solid #388bfd; color: #fff;
+    background: #1478be; border: 1px solid #2a9ae4; color: #fff;
     padding: 8px 16px; font-weight: 600;
   }
-  .btn-primary:hover { background: #388bfd; }
+  .btn-primary:hover { background: #2a9ae4; }
   .btn-primary:disabled, .btn-icon:disabled { opacity: 0.5; cursor: not-allowed; }
   .btn-icon {
-    background: transparent; border: 1px solid #30363d; color: #c9d1d9;
+    background: transparent; border: 1px solid #343a63; color: #d6daea;
     padding: 8px 12px;
   }
-  .btn-icon:hover { background: #21262d; }
+  .btn-icon:hover { background: #1b1f40; }
   .btn-danger {
     background: transparent; border: 1px solid #f85149; color: #f85149;
     padding: 8px 14px; font-weight: 600;
   }
   .btn-danger:hover { background: rgba(248, 81, 73, 0.12); }
 
-  .spinner-wrap { display: none; align-items: center; gap: 10px; color: #8b949e; padding: 16px 0; }
+  .spinner-wrap { display: none; align-items: center; gap: 10px; color: #a6acc4; padding: 16px 0; }
   .spinner {
     width: 18px; height: 18px; border-radius: 50%;
-    border: 2px solid #30363d; border-top-color: #58a6ff;
+    border: 2px solid #343a63; border-top-color: #4db5f5;
     animation: ptc-spin 0.8s linear infinite;
   }
   @keyframes ptc-spin { to { transform: rotate(360deg); } }
@@ -89,10 +89,10 @@ PRETRADE_CHECKUP_HTML = r"""<!DOCTYPE html>
   }
   .verdict-banner.pass { background: rgba(63, 185, 80, 0.15); border: 1px solid #3fb950; color: #3fb950; }
   .verdict-banner.fail { background: rgba(248, 81, 73, 0.15); border: 1px solid #f85149; color: #f85149; }
-  .asof-note { text-align: center; color: #8b949e; font-size: 12px; margin-bottom: 20px; }
+  .asof-note { text-align: center; color: #a6acc4; font-size: 12px; margin-bottom: 20px; }
 
   .layer-card {
-    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+    background: #0f1230; border: 1px solid #343a63; border-radius: 8px;
     margin-bottom: 10px; overflow: hidden;
   }
   .layer-card summary {
@@ -102,7 +102,7 @@ PRETRADE_CHECKUP_HTML = r"""<!DOCTYPE html>
   }
   .layer-card summary::-webkit-details-marker { display: none; }
   .layer-card summary::before {
-    content: '▸'; display: inline-block; margin-right: 8px; color: #6e7681;
+    content: '▸'; display: inline-block; margin-right: 8px; color: #8088a6;
     transition: transform 0.15s ease;
   }
   .layer-card[open] summary::before { transform: rotate(90deg); }
@@ -113,31 +113,31 @@ PRETRADE_CHECKUP_HTML = r"""<!DOCTYPE html>
   .layer-badge.pass { color: #3fb950; background: rgba(63, 185, 80, 0.12); }
   .layer-badge.fail { color: #f85149; background: rgba(248, 81, 73, 0.12); }
   .layer-body { padding: 2px 16px 14px; }
-  .layer-body .line { padding: 3px 0; font-size: 13.5px; color: #c9d1d9; }
+  .layer-body .line { padding: 3px 0; font-size: 13.5px; color: #d6daea; }
   .layer-body .line.warn { color: #d29922; }
   .layer-body .line.hot-title { color: #d29922; font-weight: 600; margin-top: 4px; }
   .layer-body .line.hot-item {
     font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 12.5px; color: #e6a94c;
   }
 
-  .suggestion-card { border-left: 4px solid #58a6ff; font-size: 13.5px; }
-  .suggestion-card b { color: #58a6ff; }
+  .suggestion-card { border-left: 4px solid #4db5f5; font-size: 13.5px; }
+  .suggestion-card b { color: #4db5f5; }
 
-  .override-card { border: 1px solid #30363d; border-left: 4px solid #d29922; display: none; }
+  .override-card { border: 1px solid #343a63; border-left: 4px solid #d29922; display: none; }
   .override-title { color: #d29922; font-weight: 600; margin-bottom: 10px; }
   .override-card textarea {
-    width: 100%; background: #0d1117; border: 1px solid #30363d; color: #c9d1d9;
+    width: 100%; background: #080a1e; border: 1px solid #343a63; color: #d6daea;
     border-radius: 6px; padding: 10px; font-family: inherit; font-size: 13.5px; resize: vertical;
   }
   .override-card textarea:focus { outline: none; border-color: #d29922; }
   .override-row { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; gap: 10px; }
-  .reason-counter { font-size: 12px; color: #8b949e; }
+  .reason-counter { font-size: 12px; color: #a6acc4; }
   .reason-counter.ok { color: #3fb950; }
   .override-msg { margin-top: 10px; font-size: 13px; min-height: 18px; }
   .override-msg.ok { color: #3fb950; }
   .override-msg.err { color: #f85149; }
   .override-footnote {
-    margin-top: 12px; font-size: 11px; color: #6e7681;
+    margin-top: 12px; font-size: 11px; color: #8088a6;
     font-family: ui-monospace, 'SF Mono', Menlo, monospace;
   }
 </style>

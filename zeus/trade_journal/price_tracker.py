@@ -34,6 +34,7 @@ import math
 import os
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 # Risk-free rate used for BSM computations. Approximation of current 3-month
 # T-bill yield — refined occasionally is fine; the impact on Greeks is small.
@@ -192,7 +193,6 @@ def is_market_open(now_utc: Optional[datetime.datetime] = None) -> bool:
     `snapshot_now` endpoint bypasses this check intentionally.
     """
     try:
-        from zoneinfo import ZoneInfo
         et_zone = ZoneInfo("America/New_York")
     except Exception:
         # Last-ditch fallback — assume EDT (UTC-4); only wrong for ~4 winter months
@@ -207,6 +207,12 @@ def is_market_open(now_utc: Optional[datetime.datetime] = None) -> bool:
         return False
     minutes = et.hour * 60 + et.minute
     return 9 * 60 + 30 <= minutes < 16 * 60        # 09:30 ≤ now < 16:00
+
+
+def stock_of(sym: str) -> str:
+    """'AAPL  261218C00200000' → AAPL. A contract that a split changed is written AAPL1, and its stock is AAPL."""
+    root = (sym or "").split()[0] if (sym or "").split() else ""
+    return root[:-1] if root[-1:].isdigit() else root
 
 
 def _exp_to_date(yymmdd: str) -> Optional[datetime.date]:
@@ -236,7 +242,9 @@ def tracked_symbols(open_entries: list[dict],
     being closed in the journal doesn't stop tracking; only expiration
     does, so the user can replay how a trade *would have* worked out.
     """
-    today = datetime.date.today()
+    # New York's day: in Asia the local date moves on during the last session, and the snapshots of a
+    # contract used to stop hours before it expired.
+    today = datetime.datetime.now(ZoneInfo("America/New_York")).date()
     seen: set[str] = set()
     for src in (open_entries or []) + (close_entries or []):
         for leg in (src.get("legs") or src.get("close_legs") or []):
@@ -285,7 +293,7 @@ def snapshot_to_parquet(marks: dict[str, dict],
         s = (sym or "").strip()
         if not s:
             continue
-        underlying = s.split()[0] if s.split() else ""
+        underlying = stock_of(s)
         mark_val = float(data.get("mark") or 0)
         spot = float(spots.get(underlying) or 0)
         # Compute Greeks if we have both mark and spot

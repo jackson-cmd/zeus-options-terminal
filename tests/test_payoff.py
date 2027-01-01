@@ -1,7 +1,7 @@
 """zeus_payoff: the Python port of the page's option math that MCP agents read.
 
 Textbook cases always run; the cross-check runs the page's own JavaScript (analyzeStrategy
-from optionstrat_analyzer.py, _extremes from paper_trade.py) under node on the same
+from optionstrat_analyzer.py, PM.extremes from paper_page/math.js) under node on the same
 strategies and requires the same numbers. Skipped when node is not installed."""
 import json
 import math
@@ -95,6 +95,7 @@ def test_exact_extremes_with_stock_legs():
 
 # ------------------------------------------------------------------ same numbers as the page
 JS_CASES = r"""
+const NOW = Date.now(); Date.now = () => NOW;          // one moment for both versions
 const D = n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
 const e7 = D(7), e30 = D(30), e60 = D(60);
 const leg = (type, strike, qty, entry, o) => Object.assign(
@@ -116,14 +117,20 @@ const cases = {
                         exp: e30, iv: 0}, leg('C', 105, -1, 1.5)]),
   far_otm: strat([leg('C', 8, 1, 0.5, {iv: 0.9}), leg('C', 10, -1, 0.2, {iv: 0.95})], {current_price: 5.67, iv: 0.9}),
   no_iv: strat([leg('C', 100, 1, 4, {iv: 0})], {iv: 0}),
+  spin_off: strat([leg('C', 90, 1, 12, {mult: 104.6}), leg('C', 100, -3, 5, {mult: 104.6}), leg('C', 105, 2, 3, {mult: 104.6})]),
 };
 const fin = v => v === Infinity ? 'inf' : (v === -Infinity ? '-inf' : v);
-const out = {analysis: {}, extremes: {}};
+const out = {now: NOW, analysis: {}, extremes: {}, pricer: {}};
 for (const k in cases) {
   const a = analyzeStrategy(cases[k]);
   out.analysis[k] = {strat: cases[k], a: {netDebit: a.netDebit, maxProfit: a.maxProfit, maxLoss: a.maxLoss,
     breakevens: a.breakevens, cop: a.cop, unrealizedPnl: a.unrealizedPnl, unrealizedPct: a.unrealizedPct,
     todayPnl: a.todayPnl, greeks: a.greeks, iv: a.iv, dte: a.dte}};
+}
+for (const k of ['bull_call', 'iron_condor', 'short_put', 'calendar', 'diagonal']) for (const iv of [0.3, 0.45]) {
+  const at = makePnlPricer(cases[k], iv), rows = [];
+  for (const p of [0.5, 60, 92, 100, 108, 150, 5000]) for (const d of [0, 3, 6.5, 20]) rows.push([p, NOW + d * 86400000, at(p, NOW + d * 86400000)]);
+  out.pricer[k + ' ' + iv] = {strat: cases[k], iv, rows};
 }
 const ov = analyzeStrategy(cases.bull_call, 0.45);
 out.override = {maxProfit: ov.maxProfit, maxLoss: ov.maxLoss, breakevens: ov.breakevens, cop: ov.cop};
@@ -137,7 +144,7 @@ const pt = {
   short_put: {legs: [{type: 'P', strike: 50, qty: -1, entry: 1.2, mult: 100}]},
   ratio: {legs: [{type: 'C', strike: 100, qty: 1, entry: 5, mult: 100}, {type: 'C', strike: 110, qty: -2, entry: 2, mult: 100}]},
 };
-for (const k in pt) { const e = _extremes(pt[k]); out.extremes[k] = {s: pt[k], max: fin(e.max), min: fin(e.min)}; }
+for (const k in pt) { const e = PM.extremes(PM.model({current_price: 100, expiration: '2099-12-18', ...pt[k]})); out.extremes[k] = {s: pt[k], max: fin(e.max), min: fin(e.min)}; }
 console.log(JSON.stringify(out));
 """
 
@@ -147,9 +154,9 @@ def page(tmp_path_factory):
     if NODE is None:
         pytest.skip("node is not installed")
     analyzer = (ROOT / "options_analyzer" / "optionstrat_analyzer.py").read_text(encoding="utf-8")
-    paper = (ROOT / "options_analyzer" / "paper_trade.py").read_text(encoding="utf-8")
+    paper = (ROOT / "options_analyzer" / "paper_page" / "math.js").read_text(encoding="utf-8")
     script = tmp_path_factory.mktemp("js") / "payoff_cases.js"
-    script.write_text(_extract(analyzer, ["analyzeStrategy"]) + "\n" + _extract(paper, ["_extremes"]) + "\n"
+    script.write_text(_extract(analyzer, ["analyzeStrategy", "makePnlPricer", "nyClose"]) + "\n" + paper + "\n"
                       + JS_CASES, encoding="utf-8")
     run = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr
@@ -157,13 +164,13 @@ def page(tmp_path_factory):
 
 
 CASE_NAMES = ["bull_call", "bear_put", "iron_condor", "short_put", "long_call", "short_call", "call_backspread",
-              "calendar", "diagonal", "covered_call", "far_otm", "no_iv"]
+              "calendar", "diagonal", "covered_call", "far_otm", "no_iv", "spin_off"]
 
 
 @pytest.mark.parametrize("name", CASE_NAMES)
 def test_same_numbers_as_the_page(page, name):
     case = page["analysis"][name]
-    js, py = case["a"], pf.analyze(case["strat"])
+    js, py = case["a"], pf.analyze(case["strat"], now_ms=page["now"])
     assert py["net_debit"] == pytest.approx(js["netDebit"], abs=1e-9)
     assert py["unrealized_pnl"] == pytest.approx(js["unrealizedPnl"], abs=1e-9)
     assert py["unrealized_pct"] == pytest.approx(js["unrealizedPct"], abs=1e-9)
@@ -177,6 +184,14 @@ def test_same_numbers_as_the_page(page, name):
     assert py["dte"] == pytest.approx(js["dte"], abs=0.01)
     for k in ("delta", "gamma", "theta", "vega", "rho"):
         assert py["greeks"][k] == pytest.approx(js["greeks"][k], rel=1e-3, abs=1e-6), k
+
+
+def test_price_and_date_table_matches_the_page(page):
+    assert len(page["pricer"]) == 10
+    for name, case in page["pricer"].items():
+        at = pf.pnl_pricer(case["strat"], case["iv"], page["now"])
+        for price, when, value in case["rows"]:
+            assert at(price, when) == pytest.approx(value, abs=1e-6), (name, price)
 
 
 def test_iv_override_matches_the_page(page):

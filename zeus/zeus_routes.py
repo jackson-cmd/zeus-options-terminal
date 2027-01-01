@@ -22,13 +22,31 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.routing import APIRoute
 
 import zeus_config as hc
 import zeus_ai
 import zeus_news
 import local_broker as lb
 
-router = APIRouter()
+
+class _Route(APIRoute):
+    """A damaged trades.json or config.json is not written over: the page gets the reason."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def run(request: Request):
+            try:
+                return await handle(request)
+            except (lb.TradesDamaged, hc.ConfigDamaged) as e:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=409)
+            except hc.BadSetting as e:
+                return JSONResponse({"ok": False, "error": str(e), "error_zh": e.zh}, status_code=400)
+        return run
+
+
+router = APIRouter(route_class=_Route)
 HOOKS: dict[str, Callable] = {}
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
@@ -96,6 +114,8 @@ async def settings_post(request: Request, payload: dict = Body(...)):
         zeus_remote.sync_keep_awake()   # phone access / keep awake switched
     except Exception:
         pass
+    if any(k.startswith("news_ai") for k in (payload.get("values") or {})):
+        zeus_ai.news_reset()        # a corrected address is used at once, not after the rest
     lb._invalidate()
     after_mode = (hc.account_source(), hc.market_source())
     restart = any(k in (payload.get("values") or {}) for k in ("host", "port"))
@@ -139,6 +159,11 @@ async def test_connection(what: str, request: Request):
                                                    model="haiku", max_tokens=20, timeout=90)
             return {"ok": not err and bool(text), "provider": zeus_ai.provider(),
                     "model": zeus_ai.resolve_model("haiku"), "reply": (text or "")[:60], "error": err}
+        if what == "news_ai":
+            if not zeus_ai.news_ready():
+                return {"ok": False, "error": "fill in the base URL, the API key and the model of the news AI, then save"}
+            text, usage, err = zeus_ai._news_chat("You are a connectivity check.", "Reply with the single word OK.", 60, retry=True)
+            return {"ok": not err, "model": hc.get("news_ai_model"), "reply": (text or "")[:60], "error": err}
         if what == "news":
             out = {}
             for src in zeus_news.enabled_sources():

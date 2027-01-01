@@ -10,6 +10,7 @@ import datetime as dt
 import json
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -42,12 +43,17 @@ _EMPTY_OHLC_COLUMNS = ["Open", "High", "Low", "Close", "Volume", "ticker"]
 def _load_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
+    # A line that cannot be read stays in the file (trade_journal/journal_entries.py keeps it), so every
+    # reader has to step over it; here it used to stop the whole review page.
     out = []
-    with path.open(encoding="utf-8") as f:
+    with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
-            line = line.strip()
-            if line:
-                out.append(json.loads(line))
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                out.append(row)
     return out
 
 
@@ -106,8 +112,8 @@ def _load_mtm_lookup(open_positions: list[dict]) -> dict:
 
 
 def build_review(today: Optional[str] = None) -> dict:
-    """today: 'YYYY-MM-DD' 或 None(=用系统今天)。"""
-    today_date = dt.date.fromisoformat(today) if today else dt.date.today()
+    """today: 'YYYY-MM-DD' 或 None(=美东的今天,记录里的日期都是美东日期)。"""
+    today_date = dt.date.fromisoformat(today) if today else dt.datetime.now(ZoneInfo("America/New_York")).date()
     today_str = today_date.isoformat()
     yesterday_date = prev_business_day(today_date)
     yesterday_str = yesterday_date.isoformat()

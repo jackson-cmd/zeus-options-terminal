@@ -3,71 +3,92 @@
 Mirrors heatmap.py: two strings spliced into optionstrat_server.py — the pane
 markup at the Events-tab placeholder, and the JS into the injection block.
 
-The Events tab owns a small sub-nav (📅 Calendar | 📄 SEC) that toggles between
-#evCalPane (the existing calendar) and #evSecPane (this). evSubTab() drives it.
+The Events tab's sub-tabs switch between #evCalPane (the calendar) and #evSecPane (this).
+evSubTab() drives it. Colors, buttons and the .ev-* rules come from zeus_ui.css and the server page.
 """
 
 SEC_PANE_HTML = r"""
 <style>
 /* the box upper-cases a typed ticker; its hint stays in normal case, or the English one is cut off */
+#secTicker { width: 190px; text-transform: uppercase; }
+#evSecPane #secStatus { flex-basis: 60px; }          /* gives way first, so the buttons stay on one line at 1280 px */
 #secTicker::placeholder { text-transform: none; font-weight: 400; }
 /* a filing is a white page, but an empty frame was a large white block on the dark page */
-#secFrame:not([src]):not([srcdoc]) { background: #0d1117 !important; }
+#secFrame:not([src]):not([srcdoc]), #secFrame.wait { background: var(--bg) !important; }
+#secFrame { flex: 1; min-width: 0; border: 0; background: #fff; }
+#secBody { flex: 1; min-height: 0; display: flex; }
+.sec-row { flex: 1; min-width: 0; display: flex; }
+#secToc { width: 200px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); }
+#secFilingSel { max-width: 272px; }
+.sec-h { position: sticky; top: 0; z-index: 1; padding: 8px 14px; background: var(--bg2); border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 600; color: var(--text); }
+.sec-note { padding: 14px; color: var(--text3); font-size: 12px; line-height: 1.6; }
+.sec-note.err { color: var(--yellow); }
+.sec-doc-item, .sec-toc-item { padding: 6px 14px 6px 12px; border-left: 2px solid transparent; color: var(--text2); font-size: 12px; line-height: 1.4; cursor: pointer; }
+.sec-doc-item { display: flex; gap: 8px; }
+.sec-doc-item span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sec-doc-item span + span { color: var(--text3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sec-toc-item.part { margin-top: 4px; color: var(--text); font-weight: 600; }
+.sec-doc-item:hover, .sec-toc-item:hover { background: var(--bg3); color: var(--text); }
+.sec-doc-item.on, .sec-toc-item.on { border-left-color: var(--blue); background: var(--sel); color: var(--text); }
+#secProfilePane { flex: none; max-height: 45vh; overflow-y: auto; border-bottom: 1px solid var(--line); background: var(--bg2); padding: 10px 14px 14px; }
+#secProfilePane .hd { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+#secProfileMeta { flex: 1; color: var(--text3); font-size: 11px; }
+#secProfileBody { max-width: 980px; color: var(--text); font-size: 13px; line-height: 1.75; white-space: pre-wrap; }
+#secPicks { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+@media (max-width: 1000px) {
+  #secTicker { flex: 1 1 200px; }
+}
+@media (max-width: 600px) {
+  /* on a phone the table of contents is a short list above the filing */
+  .sec-row { flex-direction: column; }
+  #secToc { width: auto; max-height: 30%; border-right: 0; border-bottom: 1px solid var(--line); }
+  #secFilingSel { max-width: 100%; }
+}
 </style>
-<div id="evSecPane" style="display:none;flex-direction:column;gap:10px">
-  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-    <input id="secTicker" type="text" placeholder="输入 ticker，回车拉取（如 AAPL）"
-      onkeydown="if(event.key==='Enter')secLoad()"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px 10px;font-size:13px;width:240px;text-transform:uppercase;font-weight:600">
-    <select id="secFormSel" onchange="secLoad()"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px 8px;font-size:12px">
+<div id="evSecPane" class="ev-pane" style="display:none">
+  <div class="ztool">
+    <input id="secTicker" class="zin" type="text" placeholder="输入 ticker，回车拉取（如 AAPL）"
+      onkeydown="if(event.key==='Enter')secLoad()">
+    <select id="secFormSel" class="zin" onchange="secLoad()" title="只看哪种财报">
       <option value="10-Q,10-K" selected>10-Q + 10-K</option>
       <option value="10-Q">仅 10-Q（季报）</option>
       <option value="10-K">仅 10-K（年报）</option>
     </select>
-    <select id="secCountSel" onchange="secLoad()" title="拉取多少份历史"
-      style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px 8px;font-size:12px">
+    <select id="secCountSel" class="zin" onchange="secLoad()" title="拉取多少份历史">
       <option value="12">近 12 份</option>
       <option value="25" selected>近 25 份</option>
       <option value="50">近 50 份</option>
     </select>
-    <button onclick="secLoad()"
-      style="background:#1f6feb;color:#fff;border:none;border-radius:4px;padding:6px 14px;cursor:pointer;font-size:12px;font-weight:600">拉取</button>
-    <select id="secFilingSel" onchange="secOpenFromSel()" title="选择具体哪一份财报"
-      style="display:none;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px 8px;font-size:12px;max-width:230px"></select>
-    <button id="secBiToggle" onclick="secToggleBilingual()" title="滚到哪翻到哪：正文 + 表格文字下插中文（数字/日期不翻）"
-      style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:6px 12px;cursor:pointer;font-size:12px;font-weight:600">双语 EN/中</button>
+    <button class="zb primary" onclick="secLoad()">拉取</button>
+    <select id="secFilingSel" class="zin" onchange="secOpenFromSel()" title="选择具体哪一份财报" style="display:none"></select>
+    <button id="secBiToggle" class="zb" aria-pressed="false" onclick="secToggleBilingual()" title="滚到哪翻到哪：正文 + 表格文字下插中文（数字/日期不翻）">双语 EN/中</button>
     <!-- ⚠️ 文案别承诺「当前财报对应的电话会」。get_transcript_html() 只按 ticker
          搜 YouTube 取**最近一期**并按 ticker 缓存, 拿不到指定季度 —— 选 2020 年的
          10-Q 点开, 出来的仍是最新一期(实测 AAPL 选 2020-05-01 的 10-Q, 显示的是
          Q2 FY26 2026-04-30 的电话会, 差了 6 年)。原 title 写「↔ 当前财报」会让人
          以为两者对应。技术上无法按季回溯, 那就把话说准。 -->
-    <button id="secTrToggle" onclick="secToggleTranscript()" title="切换：YouTube 上该公司「最近一期」财报电话会字幕 ↔ 当前财报（注意：字幕永远是最新一期，不随左侧选中的财报期变化；双语，首次约 10-30s）"
-      style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:6px 10px;cursor:pointer;font-size:12px">📞 电话会<span style="opacity:.6;font-size:10px">·最近期</span></button>
-    <button onclick="secOpenCache()" title="打开翻译缓存文件夹，可删掉不想要的 ticker"
-      style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:6px 10px;cursor:pointer;font-size:12px">🗂 缓存</button>
-    <button id="secProfileBtn" onclick="secToggleProfile()" title="查看/生成公司简介（基于最新10-Q MD&A + Risk Factors）"
-      style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:6px 10px;cursor:pointer;font-size:12px">📋 简介</button>
-    <span id="secStatus" style="color:#8b949e;font-size:11px"></span>
+    <button id="secTrToggle" class="zb" aria-pressed="false" onclick="secToggleTranscript()"></button>
+    <button id="secProfileBtn" class="zb" aria-pressed="false" onclick="secToggleProfile()" title="查看/生成公司简介（基于最新10-Q MD&A + Risk Factors）">简介</button>
+    <button class="zb" onclick="secOpenCache()" title="打开翻译缓存文件夹，可删掉不想要的 ticker">缓存</button>
+    <span id="secStatus" class="ev-status"></span>
   </div>
-  <div id="secProfilePane" style="display:none;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:14px 18px;max-height:50vh;overflow-y:auto">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-      <span id="secProfileMeta" style="color:#6e7681;font-size:11px"></span>
-      <div style="display:flex;gap:6px">
-        <button id="secProfileRefresh" onclick="secRefreshProfile()" style="background:#1f6feb;color:#fff;border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-size:11px;font-weight:600;display:none">🔄 重新生成</button>
-        <button onclick="secToggleProfile()" style="background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:4px;padding:4px 10px;cursor:pointer;font-size:11px">收起</button>
-      </div>
+  <div id="secProfilePane" style="display:none">
+    <div class="hd">
+      <span id="secProfileMeta"></span>
+      <button id="secProfileRefresh" class="zb" onclick="secRefreshProfile()" style="display:none"><i class="zi zi-refresh"></i>重新生成</button>
+      <button class="zb" onclick="secToggleProfile()">收起</button>
     </div>
-    <div id="secProfileBody" style="color:#c9d1d9;font-size:13px;line-height:1.8;white-space:pre-wrap"></div>
+    <div id="secProfileBody"></div>
   </div>
-  <div style="display:flex;gap:10px;min-height:0">
-    <div id="secToc" style="width:230px;flex:none;overflow-y:auto;height:78vh;border:1px solid #21262d;border-radius:6px;background:#0d1117">
+  <div id="secEmpty" class="zempty"></div>
+  <!-- secBody hides and shows; the side panel lays out the row inside it -->
+  <div id="secBody" style="display:none"><div class="sec-row">
+    <div id="secToc" data-zside="events-sec" data-zside-name="目录|Contents" data-zside-w="250" data-zside-min="180" data-zside-max="480">
       <div id="secDocs"></div>
-      <div id="secTocList"><div style="padding:16px;color:#6e7681;font-size:12px">拉取财报后，这里显示这份文件的目录，点击可跳转。</div></div>
+      <div id="secTocList"></div>
     </div>
-    <iframe id="secFrame" title="SEC filing"
-      style="flex:1;min-width:0;height:78vh;border:1px solid #21262d;border-radius:6px;background:#fff"></iframe>
-  </div>
+    <iframe id="secFrame" title="SEC filing"></iframe>
+  </div></div>
 </div>
 """
 
@@ -86,21 +107,80 @@ SEC_JS = r"""
     var sec = document.getElementById('evSecPane');
     var isSec = (name === 'sec');
     if (cal) cal.style.display = isSec ? 'none' : '';
-    if (sec) sec.style.display = isSec ? 'flex' : 'none';
+    if (sec) sec.style.display = isSec ? '' : 'none';
     var nav = document.getElementById('evSubNav');
     if (nav) nav.querySelectorAll('button[data-ev]').forEach(function (b) {
-      var a = (b.dataset.ev === (isSec ? 'sec' : 'cal'));
-      b.style.background = a ? '#1f6feb' : 'transparent';
-      b.style.color = a ? '#fff' : '#8b949e';
+      b.classList.toggle('active', b.dataset.ev === (isSec ? 'sec' : 'cal'));
     });
+    if (isSec && !window.__secShown) _showEmpty('');
   };
 
   function _setStatus(msg, err) {
     var el = document.getElementById('secStatus');
-    if (el) { el.textContent = msg || ''; el.style.color = err ? '#f85149' : '#8b949e'; }
+    if (el) { el.textContent = msg || ''; el.title = msg || ''; el.classList.toggle('err', !!err); }
   }
+  // Every press starts a new turn; an answer to an earlier press is dropped. A slow one used to
+  // arrive last and put the previous company's filing under the new ticker.
+  var _turn = 0;
+  // A key pressed in the filing stays in its frame: hand on the two that hide and show the contents.
+  function _panelKeys() {
+    _secDoc().addEventListener('keydown', function (e) {
+      if ((e.key === '[' || e.key === ']') && !e.ctrlKey && !e.metaKey && !e.altKey) document.dispatchEvent(new KeyboardEvent('keydown', { key: e.key, cancelable: true }));
+    });
+  }
+  // The frame got the server's error (plain JSON) or the browser's own error page, not a document.
+  function _frameFailed() { var d = _secDoc(); return !d || d.contentType === 'application/json'; }
+
+  function _note(msg, err) { return '<div class="sec-note' + (err ? ' err' : '') + '">' + _esc(msg) + '</div>'; }
+
+  // Until a filing is open the page says what to do, with the stocks you hold one click away.
+  // Funds file no 10-Q or 10-K, so only holdings that report earnings are offered.
+  // the SEC's answer as data, or an error that says what went wrong. Only a 502 is the SEC's silence,
+  // and only that is worth asking again; "final" leaves the button out.
+  function _secAnswer(r) {
+    return r.json().catch(function () { return {}; }).then(function (j) {
+      if (r.ok) return j;
+      if (r.status === 502) throw new Error(zt('连不上 SEC，检查网络后再试', 'the SEC cannot be reached, check the network and try again'));
+      if (r.status === 404) throw Object.assign(new Error(zt('SEC 名单里没有这个代码', 'the SEC has no such ticker')), { final: true });
+      throw Object.assign(new Error(zt('ZEUS 出错了（' + r.status + '）', 'ZEUS had an error (' + r.status + ')')), { final: true, path: j.path });
+    });
+  }
+  function _showEmpty(err, again) {          // again: the ticker to ask for once more
+    window.__secShown = false;
+    var el = document.getElementById('secEmpty'), body = document.getElementById('secBody');
+    if (!el || !body) return;
+    var held = [];
+    var mine = typeof RAW_DATA !== 'undefined' ? RAW_DATA : {};
+    (mine.strategies || []).forEach(function (s) {
+      if (s.earnings_date && held.indexOf(s.underlying) < 0) held.push(s.underlying);
+    });
+    var funds = (typeof _evData !== 'undefined' && _evData && _evData.funds) || [];
+    (mine.equities || []).forEach(function (e) {
+      if (e.quantity !== 0 && funds.indexOf(e.symbol) < 0 && held.indexOf(e.symbol) < 0) held.push(e.symbol);
+    });
+    el.innerHTML = '<i class="zi zi-file l"></i>'
+      + (err ? '<b>' + _esc(err) + '</b>' : '')
+      + (again ? '<button class="zb" data-again="' + _esc(again) + '" onclick="secPick(this.dataset.again)"><i class="zi zi-refresh"></i>' + zt('再试一次', 'Try again') + '</button>' : '')
+      + '<div>' + (held.length ? zt('输入股票代码按回车，读它的季报和年报，或者选一只你持有的：', 'Type a ticker and press Enter to read its quarterly and annual reports, or pick one you hold:')
+                               : zt('输入股票代码按回车，读它的季报和年报。', 'Type a ticker and press Enter to read its quarterly and annual reports.')) + '</div>'
+      + (held.length ? '<div id="secPicks">' + held.slice(0, 12).map(function (t) {
+          return '<button class="zb" data-tk="' + _esc(t) + '" onclick="secPick(this.dataset.tk)">' + _esc(t) + '</button>'; }).join('') + '</div>' : '');
+    el.style.display = ''; body.style.display = 'none';
+  }
+  function _showBody() {
+    window.__secShown = true;
+    var el = document.getElementById('secEmpty'), body = document.getElementById('secBody');
+    if (el) el.style.display = 'none';
+    if (body) body.style.display = '';
+  }
+  window.secPick = function (tk) {
+    var inp = document.getElementById('secTicker');
+    if (inp) inp.value = tk;
+    secLoad();
+  };
 
   window.secOpen = function (cik, accession, doc, idx) {
+    var turn = ++_turn;
     window.__secMode = 'filing';            // opening a filing leaves transcript mode
     _setTrBtn();
     window.__secCur = { cik: cik, accession: accession, primary: doc };
@@ -109,12 +189,14 @@ SEC_JS = r"""
     var docsEl = document.getElementById('secDocs');
     if (docsEl) docsEl.innerHTML = '';
     var tocEl = document.getElementById('secTocList');
-    if (tocEl) tocEl.innerHTML = '<div style="padding:14px;color:#6e7681;font-size:12px">加载…</div>';
+    if (tocEl) tocEl.innerHTML = _note(zt('加载中…', 'Loading…'));
+    _showBody();
     // Fetch the filing's document list. 8-K earnings content lives in the EX-99.1
     // exhibit (bigger than the thin cover), so default-open the biggest doc.
     fetch('/api/sec/docs?cik=' + encodeURIComponent(cik) + '&accession=' + encodeURIComponent(accession))
       .then(function (r) { return r.json(); })
       .then(function (j) {
+        if (turn !== _turn) return;
         var docs = (j && j.docs) || [];
         window.__secDocs = docs;
         var best = docs.length ? docs[0].name : doc;
@@ -122,6 +204,7 @@ SEC_JS = r"""
         secLoadDoc(best);
       })
       .catch(function () {
+        if (turn !== _turn) return;
         window.__secDocs = [];
         _renderDocList([], doc, doc);
         secLoadDoc(doc);
@@ -134,9 +217,17 @@ SEC_JS = r"""
     window.__secActiveDoc = name;           // remember which doc so we can return to it
     var frame = document.getElementById('secFrame');
     var tocEl = document.getElementById('secTocList');
-    if (tocEl) tocEl.innerHTML = '<div style="padding:14px;color:#6e7681;font-size:12px">加载目录…</div>';
+    if (tocEl) tocEl.innerHTML = _note(zt('加载目录…', 'Loading the table of contents…'));
     if (frame) {
+      frame.classList.add('wait');
       frame.onload = function () {
+        frame.classList.remove('wait');
+        if (_frameFailed()) {
+          _clearFrame();
+          if (tocEl) tocEl.innerHTML = _note(zt('没打开这份文件，SEC 没有回答。再选一次，或换一份。', 'This file did not open: no answer from the SEC. Choose it again, or another one.'), true);
+          return;
+        }
+        _panelKeys();
         try { secBuildToc(); } catch (e) {}
         if (_biOn()) { try { secInitTranslate(); } catch (e) {} }
       };
@@ -146,24 +237,32 @@ SEC_JS = r"""
     }
   }
 
+  // "msft-ex31_2.htm" → 31.2, and "a10-qexhibit31103282026.htm" (the number, then a date) → 31.1
+  function _exhibit(nm) {
+    var m = nm.replace(/\d{8}(?=[.]htm)/i, '').match(/ex(?:hibit)?\D?(\d+)(?:\D(\d+))?/i);
+    if (!m) return '';
+    var n = m[1], sub = m[2] || '', two = +n.slice(0, 2);
+    if (n.length > 2 || (n.length === 2 && !(two >= 10 && two <= 35) && two < 95)) {
+      var k = (two >= 10 && two <= 35) || two >= 95 ? 2 : 1;      // exhibits are numbered 1–10, 13–35 and 95–101
+      sub = n.slice(k); n = n.slice(0, k);
+    }
+    return n + (sub ? '.' + sub : '');
+  }
   function _renderDocList(docs, primary, active) {
     var el = document.getElementById('secDocs');
     if (!el) return;
     if (!docs || docs.length <= 1) { el.innerHTML = ''; return; }   // single doc → no chooser
     function kb(n) { return n >= 1024 ? Math.round(n / 1024) + 'KB' : (n || 0) + 'B'; }
     function label(nm) {
-      if (nm === primary) return '主文档（封面）';
-      if (/ex.?99/i.test(nm)) return '业绩稿 / 新闻稿 (EX-99)';
-      var m = nm.match(/ex.?(\d{1,2})/i);
-      return m ? ('附件 EX-' + m[1]) : nm;
+      if (nm === primary) return zt('主文档', 'Main document');
+      var x = _exhibit(nm);
+      if (/^99/.test(x)) return '业绩稿 / 新闻稿 (EX-99)';
+      return x ? zt('附件 EX-' + x, 'Exhibit ' + x) : nm;
     }
-    el.innerHTML = '<div style="padding:8px 10px;font-size:11px;color:#6e7681;border-bottom:1px solid #21262d;background:#0d1117">本份文档 · 点击切换</div>'
+    el.innerHTML = '<div class="sec-h">' + zt('这份文件的附件', 'Files in this filing') + '</div>'
       + docs.map(function (d) {
-        var on = (d.name === active);
-        return '<div class="sec-doc-item" data-doc="' + _esc(d.name) + '" onclick="secDocClick(this)" '
-          + 'style="padding:6px 10px;cursor:pointer;border-bottom:1px solid #161b22;border-left:3px solid '
-          + (on ? '#58a6ff' : 'transparent') + ';font-size:11px;color:' + (on ? '#e6edf3' : '#9da7b3') + '">'
-          + _esc(label(d.name)) + ' <span style="color:#6e7681">· ' + kb(d.size) + '</span></div>';
+        return '<div class="sec-doc-item' + (d.name === active ? ' on' : '') + '" data-doc="' + _esc(d.name) + '" title="' + _esc(d.name) + '" onclick="secDocClick(this)">'
+          + '<span>' + _esc(label(d.name)) + '</span><span>' + kb(d.size) + '</span></div>';
       }).join('');
   }
 
@@ -177,36 +276,47 @@ SEC_JS = r"""
   window.secLoad = function () {
     var input = document.getElementById('secTicker');
     var ticker = (input && input.value || '').trim().toUpperCase();
-    if (!ticker) { _setStatus('请输入 ticker', true); return; }
+    if (!ticker) { _setStatus(zt('先输入股票代码', 'Type a ticker first'), true); if (input) input.focus(); return; }
+    var turn = ++_turn;
     window.__secMode = 'filing'; _setTrBtn();   // fresh pull → filing browsing
     window.__secTicker = ticker;
+    // the filing of the company before is no longer "the filing you were viewing"
+    window.__secCur = {}; window.__secFilingState = null;
+    _secStopDrain();
+    if ((document.getElementById('secProfilePane') || { style: {} }).style.display === '') {
+      document.getElementById('secProfileMeta').textContent = '';
+      _setProfileBody(zt('加载中…', 'Loading…'));
+    }
     var forms = (document.getElementById('secFormSel') || {}).value || '10-Q,10-K';
     var count = (document.getElementById('secCountSel') || {}).value || '25';
     var sel = document.getElementById('secFilingSel');
     var toc = document.getElementById('secTocList');   // inner TOC area — NOT #secToc (that would wipe #secDocs/#secTocList)
     var docsEl = document.getElementById('secDocs');
-    _setStatus('拉取中…');
+    _setStatus(zt('正在从 SEC 取 ' + ticker + ' 的文件…', 'Getting ' + ticker + ' filings from the SEC…'));
     if (sel) sel.style.display = 'none';
     if (docsEl) docsEl.innerHTML = '';
-    if (toc) toc.innerHTML = '<div style="padding:16px;color:#8b949e;font-size:12px">拉取中…</div>';
+    if (toc) toc.innerHTML = _note(zt('加载中…', 'Loading…'));
 
     fetch('/api/sec/filings?ticker=' + encodeURIComponent(ticker)
           + '&forms=' + encodeURIComponent(forms) + '&limit=' + encodeURIComponent(count))
-      .then(function (r) { return r.json().then(function (j) {
-        if (!r.ok) throw new Error(j.detail || r.statusText); return j; }); })
+      .then(_secAnswer)
       .then(function (data) {
+        if (turn !== _turn) return;
         var fs = data.filings || [];
         window.__secFilings = fs;
         if (!fs.length) {
-          _setStatus('未找到 10-Q/10-K', true);
-          if (toc) toc.innerHTML = '<div style="padding:16px;color:#6e7681;font-size:12px">没有符合条件的财报文件。</div>';
+          _setStatus('');
+          _clearFrame();
+          _closeProfile();
+          _showEmpty(zt(ticker + ' 在 SEC 没有这类文件。外国公司交的是 20-F 和 6-K，基金也没有季报年报。',
+                        'The SEC has no such filing for ' + ticker + '. Foreign companies file 20-F and 6-K instead, and funds file neither.'));
           return;
         }
-        _setStatus((data.company || ticker) + ' · ' + fs.length + ' 份');
+        _setStatus(zt((data.company || ticker) + '，' + fs.length + ' 份', (data.company || ticker) + ', ' + fs.length + ' filings'));
         if (sel) {
           sel.innerHTML = fs.map(function (f, i) {
-            return '<option value="' + i + '">' + _esc(f.form) + ' · ' + _esc(f.filing_date)
-              + ' (报告期 ' + _esc(f.report_date || '—') + ')</option>';
+            return '<option value="' + i + '">' + _esc(f.form) + ' ' + _esc(f.filing_date)
+              + _esc(zt('（报告期 ' + (f.report_date || '—') + '）', ' (period ' + (f.report_date || '—') + ')')) + '</option>';
           }).join('');
           sel.style.display = '';
           sel.value = '0';
@@ -220,22 +330,23 @@ SEC_JS = r"""
         }
       })
       .catch(function (e) {
-        _setStatus('失败: ' + e.message, true);
-        if (toc) toc.innerHTML = '<div style="padding:16px;color:#f85149;font-size:12px">' + _esc(e.message) + '</div>';
-        // ⚠️ 也要清右边的正文。原来只改状态栏和左侧目录, #secFrame 保持不动 ——
+        if (turn !== _turn) return;
+        _setStatus('');
+        _closeProfile();
+        // ⚠️ 也要清掉正文。原来只改状态栏和左侧目录, #secFrame 保持不动 ——
         //    于是搜一个不存在的 ticker 后, 上一只票的 10-Q/电话会字幕还整版挂在
         //    右边, 看着就像是这个 ticker 的搜索结果(错误提示很容易被忽略)。
-        var _fr = document.getElementById('secFrame');
-        if (_fr) {
-          try { _fr.removeAttribute('src'); } catch (_) {}
-          _fr.srcdoc = '<div style="padding:40px;text-align:center;color:#8b949e;'
-            + 'font-family:-apple-system,sans-serif;font-size:13px">'
-            + _esc(e.message) + '</div>';
-        }
+        _clearFrame();
+        _showEmpty(zt('没取到 ' + ticker + '：' + e.message, 'Could not get ' + ticker + ': ' + e.message), e.final ? '' : ticker);
         var _sel = document.getElementById('secFilingSel');
         if (_sel) _sel.innerHTML = '';
       });
   };
+
+  function _clearFrame() {
+    var fr = document.getElementById('secFrame');
+    if (fr) { try { fr.onload = null; fr.removeAttribute('src'); fr.removeAttribute('srcdoc'); } catch (_) {} }
+  }
 
   window.secOpenFromSel = function () {
     var sel = document.getElementById('secFilingSel');
@@ -261,10 +372,7 @@ SEC_JS = r"""
 
   function _renderBiBtn(on) {
     var b = document.getElementById('secBiToggle');
-    if (!b) return;
-    b.style.background = on ? '#1f6feb' : 'transparent';
-    b.style.color = on ? '#fff' : '#8b949e';
-    b.style.borderColor = on ? '#1f6feb' : '#30363d';
+    if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 
   window.secToggleBilingual = function () {
@@ -276,12 +384,13 @@ SEC_JS = r"""
 
   window.secOpenCache = function () {
     fetch('/api/sec/cache/open', { method: 'POST' })
-      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.statusText); return j; }); })
-      .then(function () { _setStatus('已在 Finder 打开缓存文件夹'); })
-      .catch(function (e) { _setStatus('打开缓存失败: ' + e.message, true); });
+      .then(_secAnswer)
+      .then(function () { _setStatus(zt('已在 Finder 打开缓存文件夹', 'Opened the cache folder in Finder')); })
+      .catch(function (e) { _setStatus(e.path ? zt('这台电脑不能从网页打开文件夹，它在 ' + e.path, 'This computer cannot open a folder from the page; it is at ' + e.path)
+                                              : zt('打开缓存失败：' + e.message, 'Could not open the cache: ' + e.message), true); });
   };
 
-  // 📞 Earnings-call transcript (from YouTube) ↔ the filing you were viewing.
+  // Earnings-call transcript (from YouTube) ↔ the filing you were viewing.
   // The button is a TOGGLE: click once → transcript; click again → back to the
   // exact filing/doc you came from (state saved on the way out, so the return is
   // instant, no re-fetch). Transcript loads into the same iframe and reuses the
@@ -292,12 +401,10 @@ SEC_JS = r"""
     var b = document.getElementById('secTrToggle');
     if (!b) return;
     var inTr = (window.__secMode === 'transcript');
-    b.textContent = inTr ? '📄 返回财报' : '📞 电话会';
-    b.style.background = inTr ? '#1f6feb' : 'transparent';
-    b.style.color = inTr ? '#fff' : '#8b949e';
-    b.style.borderColor = inTr ? '#1f6feb' : '#30363d';
+    b.textContent = inTr ? '返回财报' : '电话会';
+    b.setAttribute('aria-pressed', inTr ? 'true' : 'false');
     b.title = inTr ? '点此切回刚才那份财报'
-                   : '切换：YouTube 财报电话会字幕 ↔ 当前财报（双语，首次约 10-30s）';
+                   : '切换：该公司「最近一期」财报电话会字幕 ↔ 当前财报（字幕永远是最新一期，不随选中的财报期变化；首次约 10-30s）';
   }
 
   window.secToggleTranscript = function () {
@@ -311,7 +418,8 @@ SEC_JS = r"""
     var st = window.__secFilingState;
     window.__secMode = 'filing';
     _setTrBtn();
-    if (!st || !st.cur || !st.cur.cik) { _setStatus('没有可返回的财报，请先拉取一份'); return; }
+    if (!st || !st.cur || !st.cur.cik) { secLoad(); return; }      // the call was opened before any filing
+    ++_turn;
     window.__secCur = st.cur;
     window.__secDocs = st.docs || [];
     _renderDocList(window.__secDocs, st.cur.primary, st.doc || st.cur.primary);
@@ -321,7 +429,7 @@ SEC_JS = r"""
 
   window.secOpenTranscript = function () {
     var tk = (window.__secTicker || (document.getElementById('secTicker') || {}).value || '').trim().toUpperCase();
-    if (!tk) { _setStatus('先输入 ticker', true); return; }
+    if (!tk) { _setStatus(zt('先输入股票代码', 'Type a ticker first'), true); return; }
     // Stash the filing we're leaving so the button can switch straight back to it.
     if ((window.__secCur || {}).cik) {
       window.__secFilingState = {
@@ -330,18 +438,39 @@ SEC_JS = r"""
         docs: window.__secDocs || []
       };
     }
+    ++_turn;
     window.__secMode = 'transcript';
     _setTrBtn();
-    _setStatus('找电话会视频 + 抓字幕中…（首次约 10–30s）');
+    _setStatus(zt('正在找 ' + tk + ' 的电话会，约 10 到 30 秒', 'Looking for the ' + tk + ' call, 10 to 30 s'));
+    _showBody();
     window.__secCur = { cik: '', accession: '', primary: '' };
     var docsEl = document.getElementById('secDocs');
     if (docsEl) docsEl.innerHTML = '';
     var tocEl = document.getElementById('secTocList');
-    if (tocEl) tocEl.innerHTML = '<div style="padding:14px;color:#6e7681;font-size:12px">📞 电话会 transcript（来自 YouTube，无目录）。点上方「📄 返回财报」切回财报。</div>';
+    if (tocEl) tocEl.innerHTML = _note(zt('电话会文字稿没有目录。点上方「返回财报」切回财报。', 'A call transcript has no table of contents. Press “Back to filing” above to return.'));
     var frame = document.getElementById('secFrame');
     if (frame) {
+      _clearFrame();                        // the filing would stay there, as if it were the call
+      frame.classList.add('wait');
       frame.onload = function () {
-        _setStatus(tk + ' 电话会 transcript 已加载');
+        frame.classList.remove('wait');
+        if (_frameFailed()) {
+          _clearFrame();
+          _setStatus(zt('没取到 ' + tk + ' 的电话会，ZEUS 出错或没在运行', 'Could not get the ' + tk + ' call: ZEUS had an error or is not running'), true);
+          return;
+        }
+        _panelKeys();
+        var none = (_secDoc().body || {}).dataset || {};
+        if (none.empty === 'again') {
+          _setStatus(zt('这次没取到电话会，可以再试一次', 'Could not get the call this time, you can try again'), true);
+          // through the page's own code, so the status line says it is looking again
+          var again = _secDoc().getElementById('again');
+          if (again) again.onclick = function (e) { e.preventDefault(); secOpenTranscript(); };
+          return;
+        }
+        if (none.empty === 'setup') { _setStatus(zt('还不能读电话会，原因和做法写在下面', 'Calls cannot be read yet; why and what to do is below'), true); return; }
+        if (none.empty) { _setStatus(zt(tk + ' 没有可读的电话会字幕', 'No readable captions of a ' + tk + ' call'), true); return; }
+        _setStatus(zt(tk + ' 最近一期电话会', tk + ', latest earnings call'));
         if (_biOn()) { try { secInitTranslate(); } catch (e) {} }
       };
       frame.src = '/api/sec/transcript?ticker=' + encodeURIComponent(tk);
@@ -403,11 +532,7 @@ SEC_JS = r"""
     if (!el) return;
     var orig = btn ? btn.textContent : '';
     if (btn) { btn.textContent = '⟳'; btn.style.opacity = '0.5'; }
-    // Remove existing Chinese output (both sibling .zh-tr and in-cell .zh-tr-c).
-    var nx = el.nextSibling;
-    if (nx && nx.classList && nx.classList.contains('zh-tr')) nx.remove();
-    el.querySelectorAll(':scope > .zh-tr-c').forEach(function (n) { n.remove(); });
-    el.removeAttribute('data-sec-tr');
+    // The translation already there stays until the new one arrives: a failed retry used to leave nothing.
     var text = _elText(el);
     if (!text) { if (btn) { btn.textContent = orig; btn.style.opacity = ''; } return; }
     fetch('/api/sec/translate', {
@@ -415,6 +540,7 @@ SEC_JS = r"""
       body: JSON.stringify({ ticker: window.__secTicker || '', texts: [text], force: true })
     }).then(function (r) { return r.json(); }).then(function (j) {
       var zh = ((j && j.zh) || [])[0] || '';
+      if (!zh) throw new Error('no translation');
       _secInject(el, zh);
       if (btn) { btn.textContent = orig || '↻'; btn.style.opacity = ''; }
     }).catch(function () {
@@ -451,8 +577,8 @@ SEC_JS = r"""
       st.id = '__zhTrStyle';
       st.textContent = '.zh-tr{color:#1d4ed8;border-left:3px solid #93c5fd;padding-left:8px;margin:2px 0 8px;font-size:0.95em;line-height:1.5;display:block;font-family:inherit}'
         + '.zh-tr-c{color:#1d4ed8;font-size:0.85em;line-height:1.3;display:block;margin-top:1px;font-weight:normal}'
-        + '.zh-tr-btn{display:inline-block;margin-left:6px;padding:0 5px;font-size:11px;line-height:1.2;color:#8b949e;background:transparent;border:1px solid #d0d7de;border-radius:3px;cursor:pointer;user-select:none;vertical-align:middle;font-family:sans-serif;opacity:.55;transition:opacity .15s,color .15s,border-color .15s}'
-        + '.zh-tr-btn:hover{opacity:1;color:#1f6feb;border-color:#1f6feb}';
+        + '.zh-tr-btn{display:inline-block;margin-left:6px;padding:0 5px;font-size:11px;line-height:1.2;color:#a6acc4;background:transparent;border:1px solid #d0d7de;border-radius:3px;cursor:pointer;user-select:none;vertical-align:middle;font-family:sans-serif;opacity:.55;transition:opacity .15s,color .15s,border-color .15s}'
+        + '.zh-tr-btn:hover{opacity:1;color:#1478be;border-color:#1478be}';
       (d.head || d.body).appendChild(st);
     }
     var cand = [];
@@ -525,6 +651,12 @@ SEC_JS = r"""
     }
   }
 
+  var _trFailed = false;
+  function _noTranslation() {
+    _trFailed = true;
+    _setStatus(zt('翻译没成功，在右上角换一个翻译源', 'No translation; try another source, top right'), true);
+  }
+
   // Translate one batch → inject. Resolves to the server's cache-hit count so the
   // prefetch drainer can speed up when a re-opened filing is already fully cached.
   // `force` bypasses the server cache (reload-button path).
@@ -536,11 +668,14 @@ SEC_JS = r"""
     return fetch('/api/sec/translate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
-    }).then(function (r) { return r.json(); }).then(function (j) {
+    }).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (j) {
       var zh = (j && j.zh) || [];
       batch.forEach(function (el, i) { _secInject(el, zh[i]); });
+      if (zh.some(Boolean)) { if (_trFailed) { _trFailed = false; _setStatus(''); } }
+      else if (batch.length > 3) _noTranslation();
       return (j && j.cached) || 0;
     }).catch(function () {
+      _noTranslation();
       batch.forEach(function (el) { if (el.getAttribute('data-sec-tr') === 'q') el.removeAttribute('data-sec-tr'); });
       return -1;
     });
@@ -653,7 +788,7 @@ SEC_JS = r"""
     var d = _secDoc();
     var rail = document.getElementById('secTocList');
     if (!rail) return;
-    if (!d || !d.body) { rail.innerHTML = '<div style="padding:14px;color:#6e7681;font-size:12px">无法读取此文件目录。</div>'; return; }
+    if (!d || !d.body) { rail.innerHTML = _note(zt('读不出这份文件的目录。', 'The table of contents of this file cannot be read.')); return; }
     var order = [], byId = {};
     var links = d.querySelectorAll('a[href^="#"]');
     Array.prototype.forEach.call(links, function (a) {
@@ -668,17 +803,13 @@ SEC_JS = r"""
       return { id: e.id, label: e.parts.join(' ').replace(/\s+/g, ' ').trim() };
     }).filter(function (e) { return e.label.length > 1 && e.label.length < 160; });
     if (!toc.length) {
-      rail.innerHTML = '<div style="padding:14px;color:#6e7681;font-size:12px">这份文件没有可识别的目录。</div>';
+      rail.innerHTML = _note(zt('这份文件没有目录。', 'This file has no table of contents.'));
       return;
     }
-    rail.innerHTML = '<div style="padding:8px 10px;font-size:11px;color:#6e7681;border-bottom:1px solid #21262d;position:sticky;top:0;background:#0d1117">目录 · 点击跳转</div>'
+    rail.innerHTML = '<div class="sec-h">' + zt('目录', 'Contents') + '</div>'
       + toc.map(function (e) {
         var isPart = /^part\s+[ivx]/i.test(e.label);
-        var pad = isPart ? '7px 10px;margin-top:2px;font-weight:700;color:#e6edf3;background:#10161f' : '6px 10px 6px 16px;color:#9da7b3';
-        return '<div class="sec-toc-item" data-target="' + _esc(e.id) + '" onclick="secTocJump(this)" '
-          + 'style="padding:' + pad + ';font-size:' + (isPart ? '12px' : '11px')
-          + ';cursor:pointer;border-bottom:1px solid #161b22;border-left:3px solid transparent;line-height:1.35">'
-          + _esc(e.label) + '</div>';
+        return '<div class="sec-toc-item' + (isPart ? ' part' : '') + '" data-target="' + _esc(e.id) + '" onclick="secTocJump(this)">' + _esc(e.label) + '</div>';
       }).join('');
   };
 
@@ -692,16 +823,9 @@ SEC_JS = r"""
     if (t && t.scrollIntoView) t.scrollIntoView({ behavior: 'smooth', block: 'start' });
     var rail = document.getElementById('secToc');
     if (rail) rail.querySelectorAll('.sec-toc-item').forEach(function (it) {
-      it.style.borderLeftColor = (it === el) ? '#58a6ff' : 'transparent';
+      it.classList.toggle('on', it === el);
     });
   };
-
-  if (!document.getElementById('__secTocStyle')) {
-    var _ts = document.createElement('style');
-    _ts.id = '__secTocStyle';
-    _ts.textContent = '.sec-toc-item:hover,.sec-doc-item:hover{background:#1f2a3d !important}';
-    document.head.appendChild(_ts);
-  }
 
   // ─── Company profile panel ──────────────────────────────────────────────────
   var _secProfileCache = {};
@@ -714,25 +838,38 @@ SEC_JS = r"""
     pane.style.display = '';
     _renderProfileBtn(true);
     var tk = (window.__secTicker || '').toUpperCase();
-    if (!tk) { _setProfileBody('请先输入 ticker 并拉取财报'); return; }
+    if (!tk) { _setProfileBody(zt('先输入股票代码，点「拉取」。', 'Type a ticker and press Fetch first.')); return; }
     if (_secProfileCache[tk]) { _showProfile(_secProfileCache[tk]); return; }
     _secFetchProfile(tk);
   };
 
+  // Writing a profile takes up to a minute, and another ticker may be open by then.
+  function _profileOf(tk) { return tk === (window.__secTicker || '').toUpperCase(); }
+  function _closeProfile() {
+    var pane = document.getElementById('secProfilePane');
+    if (pane) pane.style.display = 'none';
+    _renderProfileBtn(false);
+  }
   function _secFetchProfile(tk) {
-    _setProfileBody('加载中…');
+    var meta = document.getElementById('secProfileMeta');
+    if (meta) meta.textContent = '';
+    _setProfileBody(zt('加载中…', 'Loading…'));
     fetch('/api/company_profile?ticker=' + encodeURIComponent(tk))
-      .then(function (r) { return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) {
-        if (d && d.summary) { _secProfileCache[tk] = d; _showProfile(d); }
-        else { _setProfileBody('暂无简介'); _showGenBtn(tk); }
+        if (d && d.summary) _secProfileCache[tk] = d;
+        if (!_profileOf(tk)) return;
+        if (d && d.error) throw new Error(d.error);
+        if (d && d.summary) _showProfile(d);
+        else _showGenBtn(tk);
       })
-      .catch(function () { _setProfileBody('加载失败'); });
+      .catch(function () { if (_profileOf(tk)) _setProfileBody(zt('没读到简介，收起再打开试一次。', 'Could not read the profile; close this and open it again.')); });
   }
 
   function _showProfile(d) {
     var meta = document.getElementById('secProfileMeta');
-    if (meta) meta.textContent = (d.company || '') + ' · ' + (d.filing_date || '') + ' · 生成 ' + (d.generated_at || '').slice(0, 16);
+    if (meta) meta.textContent = zt((d.company || '') + '，依据 ' + (d.filing_date || '') + ' 的文件，生成于 ' + (d.generated_at || '').slice(0, 16),
+      (d.company || '') + ', from the filing of ' + (d.filing_date || '') + ', written ' + (d.generated_at || '').slice(0, 16));
     _setProfileBody(d.summary);
     var btn = document.getElementById('secProfileRefresh');
     if (btn) btn.style.display = '';
@@ -741,8 +878,8 @@ SEC_JS = r"""
   function _showGenBtn(tk) {
     var body = document.getElementById('secProfileBody');
     if (!body) return;
-    body.innerHTML = '<div style="text-align:center;padding:20px"><div style="color:#6e7681;margin-bottom:12px">该 ticker 尚未生成公司简介（基于最新 10-Q）</div>'
-      + '<button onclick="secGenProfile()" style="background:#1f6feb;color:#fff;border:none;border-radius:6px;padding:8px 24px;cursor:pointer;font-size:13px;font-weight:600">📋 生成简介</button></div>';
+    body.innerHTML = _esc(zt(tk + ' 还没有简介，可以让 AI 根据最新的 10-Q 写一份。', tk + ' has no profile yet; AI can write one from its latest 10-Q.'))
+      + ' <button class="zb" onclick="secGenProfile()" style="margin-left:8px">' + zt('写一份', 'Write it') + '</button>';
     var btn = document.getElementById('secProfileRefresh');
     if (btn) btn.style.display = 'none';
   }
@@ -752,16 +889,18 @@ SEC_JS = r"""
   window.secRefreshProfile = function () {
     var tk = (window.__secTicker || '').toUpperCase();
     if (!tk) return;
-    _setProfileBody('正在从 SEC 拉取最新 10-Q 并生成中文简介，约需 30-60 秒…');
+    _setProfileBody(zt('正在从 SEC 取最新的 10-Q 并写简介，约 30 到 60 秒…', 'Reading the latest 10-Q from the SEC and writing the profile, about 30 to 60 s…'));
     var btn = document.getElementById('secProfileRefresh');
     if (btn) btn.style.display = 'none';
     fetch('/api/company_profile/refresh?ticker=' + encodeURIComponent(tk), { method: 'POST' })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (d && d.summary) { _secProfileCache[tk] = d; _showProfile(d); }
-        else { _setProfileBody('生成失败（可能该 ticker 没有 10-Q 文件）'); }
+        if (d && d.summary) _secProfileCache[tk] = d;
+        if (!_profileOf(tk)) return;
+        if (d && d.summary) _showProfile(d);
+        else { if (btn) btn.style.display = ''; _setProfileBody(zt('没写成：' + ((d && d.error) || '没有说明原因'), 'No profile: ' + ((d && (d.error_en || d.error)) || 'no reason was given'))); }
       })
-      .catch(function (e) { _setProfileBody('生成失败: ' + e.message); });
+      .catch(function (e) { if (_profileOf(tk)) { if (btn) btn.style.display = ''; _setProfileBody(zt('没写成：' + e.message, 'No profile: ' + e.message)); } });
   };
 
   function _setProfileBody(text) {
@@ -771,7 +910,7 @@ SEC_JS = r"""
 
   function _renderProfileBtn(on) {
     var b = document.getElementById('secProfileBtn');
-    if (b) { b.style.background = on ? '#1f6feb' : 'transparent'; b.style.color = on ? '#fff' : '#8b949e'; }
+    if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 
   _renderBiBtn(_biOn());

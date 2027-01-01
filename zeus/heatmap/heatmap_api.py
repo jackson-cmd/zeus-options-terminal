@@ -728,15 +728,15 @@ def _build_response() -> dict:
 router = APIRouter(prefix="/api/heatmap", tags=["heatmap"])
 
 
-# ─── 定时弹窗(每日 4 档异动新闻 Mover News 必看) ─────────────────────────────
+# ─── 定时提醒(每日 4 档, 打开选股页的 K 线图墙) ─────────────────────────────
 # 服务端调度器(optionstrat_server.heatmap_popup_loop)在本地 9/11/14/20 点触发:
 #   ① 原生通知(terminal-notifier 可点 → 打开 PWA 深链 ?mvnews=slot / osascript 兜底)
-#   ② 这里记一笔「待弹」状态;打开着的 PWA 轮询 /popup_state,新鲜未看过就自动跳到
-#      Mover News 视图(±2% 异动票 + digest/finviz 双语新闻)。FRESH_SECS 内有效。
+#   ② 这里记一笔「待弹」状态;打开着的 PWA 轮询 /popup_state,新鲜未看过就弹一条
+#      提示, 用户点了才去 K 线图墙(kind 仍叫 movernews, 页面不再看它)。FRESH_SECS 内有效。
 #   kind 标明该开哪个视图(当前只有 movernews);向后兼容默认 movernews。
 _POPUP_STATE: dict = {"slot": None, "label": None, "kind": None,
                       "fired_at": 0.0, "date": None}
-_POPUP_FRESH_SECS = 90 * 60   # 触发后 90 分钟内打开 PWA 仍自动弹;超时算错过
+_POPUP_FRESH_SECS = 90 * 60   # 触发后 90 分钟内打开 PWA 仍弹提示;超时算错过
 
 
 def set_popup_due(slot: str, label: str, kind: str = "movernews") -> None:

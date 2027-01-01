@@ -25,7 +25,7 @@ The options tools that paid websites charge for, such as every position's P/L an
 pipx install zeus-options-terminal && zeus      # opens http://localhost:8765 (Python 3.10+)
 ```
 
-Or clone and run `./start.sh` (Windows: `start.bat`), or with Docker: `docker run -d --name zeus -p 127.0.0.1:8765:8765 -v zeus-data:/data ghcr.io/jackson-cmd/zeus-options-terminal:latest`. Then press **Load the sample** to try every page on a sample portfolio priced from today's quotes, or connect tastytrade, Alpaca or Public in **⚙ Settings**, or upload a CSV from any broker. Docker details, other ports and the phone app: [full tour](docs/TOUR.md#-quick-start).
+On a Mac you can also [build the app](macos/README.md). Or clone and run `./start.sh` (Windows: `start.bat`), or with Docker: `docker run -d --name zeus -p 127.0.0.1:8765:8765 -v zeus-data:/data ghcr.io/jackson-cmd/zeus-options-terminal:latest`. Then press **Load the sample** to try every page on a sample portfolio priced from today's quotes, or connect tastytrade, Alpaca or Public in **⚙ Settings**, or upload a CSV from any broker. Docker details, other ports and the phone app: [full tour](docs/TOUR.md#-quick-start).
 
 ## Why it is different
 
@@ -54,6 +54,8 @@ Brokers: tastytrade (smoothest, real-time streaming), Alpaca (free, with paper t
 
 | | Latest additions ([all releases](CHANGELOG.md)) |
 |---|---|
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **All seven pages redesigned**, with panels you can hide, resize and move, and Paper Trade rebuilt with 58 strategies and an optimizer. → [0.12.0](CHANGELOG.md#0120--2027-01-01) |
+| <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **A Mac app** that downloads ZEUS, starts it and keeps it up to date. Build it with one command. → [macos/](macos/README.md) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📈 Backtest options strategies on SPY and QQQ back to 2005**: a new tab replays spreads, iron condors, strangles, calendars or legs of your own on every close since 2005, with the real bid, ask, IV and Greeks of each day. Entry filters, profit and loss exits, slippage and risk-based sizing; results with drawdown, Sharpe, P/L by year and every trade. End-of-day option chains are fetched automatically after every trading day: the repository has 2025 on, and the full history since 2005 is [on request](data/README.md). Agents run the same backtests over MCP. [How it works →](docs/USER_GUIDE.md#89-backtest-a-strategy-on-past-chains) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **🗄 Save option chains every day**: pick your positions, industry groups or any tickers in ⚙ Settings, and after every close ZEUS saves their option chains to one file on your computer, from your broker or, with no broker, from Cboe and Yahoo Finance for free. Build the history for backtests, IV and open interest. [How it works →](docs/USER_GUIDE.md#28-save-option-chains-every-day) |
 | <img src="https://img.shields.io/badge/NEW!-e5534b" alt="NEW!"> | **📞 Earnings calls by speaker**: with an optional Equibles API key in ⚙ Settings, the 📞 button opens the latest earnings call turn by turn with each speaker's name and role, and the pre-trade checkup's IV layer gets a daily IV rank, also for tickers outside the options_vol list. With no key nothing changes. [How it works →](docs/USER_GUIDE.md#103-sec-filings-reader) |

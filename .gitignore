@@ -84,3 +84,6 @@ node_modules/
 .DS_Store
 Thumbs.db
 .ruff_cache/
+
+# the macOS app, built by macos/build.sh
+macos/build/

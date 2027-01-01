@@ -216,6 +216,34 @@ def classify(article: dict, universe: set) -> tuple:
                 return (1, "B", tag)
     return (0, "", "")
 
+# 免费源(Finviz / WSJ / MarketWatch)只有标题,没有频道、代码和正文,上面的规则用不上。
+# 关键词按整词匹配:没有频道把关,"fed" 不能命中 FedEx、federal。
+_HEADLINE_MACRO = [
+    ("利率", r"\bfed\b|fomc|powell|(?:rate|interest[- ]rate) (?:cut|hike|increase|decision)s?|central banks?|\becb\b|bank of (?:japan|england)|"
+             r"\bboj\b|(?:treasury|bond) yields?"),
+    ("通胀", r"\bcpi\b|\bpce\b|\bppi\b|inflation|consumer prices?"),
+    ("就业", r"jobs report|payrolls?|unemployment|jobless claims|hiring slow"),
+    ("关税", r"\btariffs?\b|trade war"),
+    ("地缘", r"\bopec\b|crude|oil (?:price|shock|jump|surge|climb|rise|fall|drop|slide)s?|\bbrent\b|hormuz"),
+    ("增长", r"\bgdp\b|recession"),
+]
+_HEADLINE_MACRO = [(tag, re.compile(p, re.I)) for tag, p in _HEADLINE_MACRO]
+
+
+def classify_headline(title: str) -> tuple:
+    """只有标题时的必读判定 → (mr, bucket, tag),格式同 classify。"""
+    title = title or ""
+    if _NOISE_RE.search(title) or _WRAP_RE.search(title):
+        return (0, "", "")
+    cat = _match_catalyst(title)
+    if cat:
+        return (1, "A", cat)
+    for tag, pat in _HEADLINE_MACRO:
+        if pat.search(title):
+            return (1, "B", tag)
+    return (0, "", "")
+
+
 def _primary_ticker(item: dict, universe: set):
     for t in (item.get("tickers") or []):
         u = str(t).upper().lstrip("$")

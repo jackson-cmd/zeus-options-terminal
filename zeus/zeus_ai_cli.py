@@ -9,6 +9,7 @@ OpenAI-compatible endpoint without being rewritten.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -48,7 +49,8 @@ def main(argv: list[str]) -> int:
     if prompt_args:
         user = (" ".join(prompt_args) + ("\n\n" + user if user else ""))
     sys_prompt = system + (("\n\n" + append) if append else "")
-    text, usage, err = zeus_ai.complete(sys_prompt, user, model=model)
+    # ZEUS_AI_TASK=news: set by the modules that summarise news, which may have an AI of their own
+    text, usage, err = zeus_ai.complete(sys_prompt, user, model=model, task=os.environ.get("ZEUS_AI_TASK", ""))
     if err:
         if fmt == "json":
             print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": err}))
@@ -56,7 +58,7 @@ def main(argv: list[str]) -> int:
         return 1
     if fmt == "json":
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text,
-                          "usage": usage or {}, "total_cost_usd": 0}, ensure_ascii=False))
+                          "usage": usage or {}, "model": (usage or {}).get("model"), "total_cost_usd": 0}, ensure_ascii=False))
     else:
         sys.stdout.write(text or "")
     return 0
